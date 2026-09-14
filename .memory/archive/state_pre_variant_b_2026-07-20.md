@@ -1,4 +1,12 @@
-# Ortec abapGit opt-rework persistent state
+# Ortec abapGit opt-rework persistent state (archived historical snapshot)
+
+```text
+RECORD_STATUS=ARCHIVED_HISTORICAL_ONLY
+NO_RESUME_ALLOWED=TRUE
+```
+
+This snapshot is retained for historical evidence only. It is superseded by
+`.memory/state.md` and must not be used as a work queue.
 
 ## Working conventions
 - Commit messages: describe functionality/technical changes only. Do not reference local
@@ -18,12 +26,12 @@
 - Historical fast-but-wrong baseline: `b4f41e38372a0fe9f67483f71e968b1885b594c1`
 - Current HEAD analyzed: workspace snapshot from the discovery pass
 
-## Current phase
+## Historical phase snapshot
 - Phase: implementation-phase-7-complete (Phases 1, 3, 4, 4b, 5a, 5b.1, 5b.2, 6, and 7 all implemented/validated and committed; the crash-fix commit `46b3f398` is also landed. All planned phases are now done. Remaining open item: an empirical large-repo latency benchmark once Michael has a live environment available - everything else is closed.)
 - Owner agent: orchestrator (direct implementation) + ortec-abapgit-regression + ortec-abapgit-performance (validation)
-- Productive ABAP changes allowed: yes, phase-by-phase per approved design
+- Productive ABAP changes allowed: no; this is an archived historical snapshot
 
-## Active topic
+## Historical topic snapshot
 
 - Topic ID: variant-b-partial-clone
 - Status: APPROVED_PENDING_RECONCILIATION

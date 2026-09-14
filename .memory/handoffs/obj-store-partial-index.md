@@ -1,15 +1,20 @@
-# OBJ_PERF_FINAL — Program handoff (general)
+# OBJ_PERF_FINAL — superseded program handoff (historical)
 
-Consolidated resume-point summary for the integrated demand-driven partial `ZAOG_OBJ_INDEX` +
+Historical summary for the integrated demand-driven partial `ZAOG_OBJ_INDEX` +
 `ZAOG_OBJ_STORE` performance program. For the detailed IT8 owner validation plan, see
 `.memory/handoffs/obj-store-partial-index-it8.md`. For narrative implementation detail, see
 `.memory/logs/obj_index_partial_implementation.md`.
 
+This file is retained for provenance only. It is not a resume point, execution plan, or authorization
+for additional IT8 or productive work. The current canonical state is `.memory/state.md`.
+
 ## Status
 
 ```text
-OBJ_PERF_FINAL=LOCAL_COMPLETE_AWAITING_IT8
-OBJ_INDEX_SLICE_1=LOCAL_COMPLETE_AWAITING_IT8
+RECORD_STATUS=SUPERSEDED_HISTORICAL_ONLY
+NO_RESUME_ALLOWED=TRUE
+OBJ_PERF_FINAL=SUPERSEDED_BY_FINAL_OWNER_CLOSEOUT
+OBJ_INDEX_SLICE_1=SUPERSEDED_BY_FINAL_OWNER_CLOSEOUT
 OBJ_STORE_SLICE_1=NO_CHANGE_JUSTIFIED
 PUSHED=NO
 ```

@@ -1,10 +1,11 @@
-# PARKED — OS4 parallel-serialization worker computes a wrong SHA1 for otherwise byte-identical content ("Bug A")
+# HISTORICAL — OS4 parallel-serialization worker computes a wrong SHA1 for otherwise byte-identical content ("Bug A")
 
 ```text
-STATUS=PARKED_FOR_DEV_SYSTEM_REPRODUCTION
+STATUS=SUPERSEDED_HISTORICAL_ONLY
+NO_RESUME_ALLOWED=TRUE
 OWNER_DECISION=2026-07-31 owner asked to park this and resume it in the
   development system if reproducible there.
-ROOT_CAUSE=NOT FOUND. Reproduced twice (same exact wrong hash both times)
+ROOT_CAUSE=NOT_RESOLVED; retained as historical evidence only. Reproduced twice (same exact wrong hash both times)
   but not yet isolated at the byte/mechanism level. This is the harder,
   still-genuinely-open half of the "false MODIFIED" investigation.
 RELATED_PARKED_ISSUE=.memory/future/false_modified_os4_checksum_baseline.md

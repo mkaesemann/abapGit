@@ -1,14 +1,15 @@
-# PARKED — OS4 false MODIFIED/MODIFIED: near-empty checksum baseline
+# HISTORICAL — OS4 false MODIFIED/MODIFIED: near-empty checksum baseline
 
 ```text
-STATUS=PARKED_FOR_DEV_SYSTEM_REPRODUCTION
+STATUS=SUPERSEDED_HISTORICAL_ONLY
+NO_RESUME_ALLOWED=TRUE
 OWNER_DECISION=2026-07-31 owner asked to park this and resume it in the
   development system if reproducible there, instead of applying the fix
   directly on IT8 right now.
 ROOT_CAUSE=ROOT_CAUSED_WITH_HIGH_CONFIDENCE (see below) — this is NOT a
   content/serialization bug. It is a status-calculation bug triggered by
   a persisted checksum baseline that was never populated for this repo.
-FIX_IDENTIFIED=YES, standard (unmodified) abapGit feature, NOT YET APPLIED.
+FIX_IDENTIFIED=YES, standard (unmodified) abapGit feature; not applied and out of current scope.
 RELATED_PARKED_ISSUE=.memory/future/false_modified_os4_parallel_sha1_defect.md
   (a separate, still-unresolved defect that can TRIGGER the symptom this
   baseline gap turns into a permanent blanket MM — read both files, they

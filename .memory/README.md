@@ -11,11 +11,17 @@ Every agent reads only:
 3. latest decision/review/handoff files linked for the active slice;
 4. exact productive source named by the task.
 
+When `state.md` contains `RECORD_STATUS=FINALIZED`, `NO_ACTIVE_TOPIC=TRUE`, or
+`NO_RESUME_ALLOWED=TRUE`, there is no resumable repository work. Treat every other
+memory artifact as historical evidence unless the owner explicitly opens a new topic;
+do not infer work from `NEXT`, `PENDING`, `PARKED`, `DEFERRED`, or `ENTRY CONDITION`
+text inside historical logs and handoffs.
+
 Do not load all logs or `.memory/archive` by default.
 
 ## Directory responsibilities
 
-- `state.md` - concise active topic, current phase, gates, links, and next action.
+- `state.md` - canonical active topic when work is open, or terminal closeout when finalized.
 - `decisions/` - owner-approved or pending decisions.
 - `reviews/` - correctness and performance gate verdicts.
 - `handoffs/` - one focused implementation/regression handoff per slice.

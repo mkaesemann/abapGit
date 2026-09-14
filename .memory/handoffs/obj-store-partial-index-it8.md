@@ -1,10 +1,11 @@
-# OBJ_PERF_FINAL — IT8 validation handoff
+# OBJ_PERF_FINAL — superseded IT8 validation handoff
 
-Status: `LOCAL_COMPLETE_AWAITING_IT8`. All source changes are committed locally on
-`ortec/abapgit_1_133-opt-rework`, **not pushed**. No live SAP/ADT connectivity was available in
-this session (the connected system does not have `ZAOG_OBJ_COVER`/`ZAOG_OBJ_PIDX` at all — confirmed
-via `SAPDiagnose`/`SAPRead` during Slice 1c). Everything below is a plan for the owner to execute on
-the real IT8 system; nothing in this document claims live validation already happened.
+Status: `SUPERSEDED_HISTORICAL_ONLY`. This handoff is retained as evidence and is not an execution plan.
+The owner-confirmed current abapGit version is finalized; do not resume this handoff or treat its
+remaining validation checklist as an open task. All source changes were committed locally on
+`ortec/abapgit_1_133-opt-rework`, **not pushed**. The connectivity and validation notes below are
+historical observations from that phase. They are retained for provenance only; this document is
+not a plan for the owner to execute and does not authorize any additional IT8 work.
 
 ## Checkpoint commits (local only, in order)
 
@@ -146,7 +147,7 @@ rejected with source proof).
   `SAP_VALIDATED_COMPLETE`, per the launch spec's own allowance ("do not require a production-scale
   full-repository run before providing the first IT8 handoff").
 
-## Sign-off criteria for `SAP_VALIDATED_COMPLETE`
+## Historical sign-off criteria for `SAP_VALIDATED_COMPLETE`
 
 - ABAP Unit PASS for all four classes above.
 - ATC PASS (no new findings) for all new/changed objects.
