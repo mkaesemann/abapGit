@@ -45,6 +45,7 @@ CLASS zcl_abapgit_git_porcelain DEFINITION
         !iv_parent       TYPE zif_abapgit_git_definitions=>ty_sha1
         !iv_url          TYPE string
         !iv_branch_name  TYPE string
+        !it_old_files    TYPE zif_abapgit_git_definitions=>ty_files_tt OPTIONAL
       RETURNING
         VALUE(rs_result) TYPE ty_push_result
       RAISING
@@ -594,7 +595,8 @@ CLASS zcl_abapgit_git_porcelain IMPLEMENTATION.
         it_old_objects = it_old_objects
         iv_parent      = iv_parent
         iv_url         = iv_url
-        iv_branch_name = iv_branch_name ).
+        iv_branch_name = iv_branch_name
+        it_old_files   = it_old_files ).
       RETURN.
     ENDIF.
 

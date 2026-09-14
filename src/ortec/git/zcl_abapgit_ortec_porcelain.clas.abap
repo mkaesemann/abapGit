@@ -57,6 +57,7 @@ CLASS zcl_abapgit_ortec_porcelain DEFINITION
                 iv_parent        TYPE zif_abapgit_git_definitions=>ty_sha1
                 iv_url           TYPE string
                 iv_branch_name   TYPE string
+                it_old_files     TYPE zif_abapgit_git_definitions=>ty_files_tt OPTIONAL
                 ii_progress      TYPE REF TO zif_abapgit_progress OPTIONAL
       RETURNING VALUE(rs_result) TYPE zcl_abapgit_git_porcelain=>ty_push_result
       RAISING   zcx_abapgit_exception.
@@ -147,6 +148,16 @@ CLASS zcl_abapgit_ortec_porcelain DEFINITION
                 it_blob_manifest TYPE zif_abapgit_git_definitions=>ty_expanded_tt
                 ii_progress      TYPE REF TO zif_abapgit_progress OPTIONAL
       CHANGING  ct_files         TYPE zif_abapgit_git_definitions=>ty_files_tt
+      RAISING   zcx_abapgit_exception.
+
+    CLASS-METHODS build_new_files
+      IMPORTING it_expanded      TYPE zif_abapgit_git_definitions=>ty_expanded_tt
+                it_blobs         TYPE zif_abapgit_git_definitions=>ty_files_tt
+                it_old_files     TYPE zif_abapgit_git_definitions=>ty_files_tt OPTIONAL
+                it_old_objects   TYPE zif_abapgit_definitions=>ty_objects_tt
+                iv_repo_key      TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
+                ii_progress      TYPE REF TO zif_abapgit_progress OPTIONAL
+      RETURNING VALUE(rt_files)  TYPE zif_abapgit_git_definitions=>ty_files_tt
       RAISING   zcx_abapgit_exception.
 ENDCLASS.
 
@@ -338,6 +349,126 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
       report_progress( ii_progress = ii_progress
         iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_extract
         iv_text = |Git: materialized { lines( ct_files ) } files| ).
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD build_new_files.
+    TYPES: BEGIN OF ty_pending,
+             sha1  TYPE zif_abapgit_git_definitions=>ty_sha1,
+             index TYPE i,
+           END OF ty_pending.
+
+    DATA lt_pending         TYPE SORTED TABLE OF ty_pending WITH NON-UNIQUE KEY sha1.
+    DATA lt_staged_by_sha1  TYPE HASHED TABLE OF zif_abapgit_definitions=>ty_object WITH UNIQUE KEY sha1.
+    DATA lt_missing_sha1    TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lt_remaining_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lt_unresolved_sha1 TYPE HASHED TABLE OF zif_abapgit_git_definitions=>ty_sha1 WITH UNIQUE KEY table_line.
+    DATA lt_batch_objects   TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA ls_object          TYPE zif_abapgit_definitions=>ty_object.
+    DATA ls_exp             LIKE LINE OF it_expanded.
+    DATA ls_old             TYPE zif_abapgit_git_definitions=>ty_file.
+    DATA ls_file            LIKE LINE OF rt_files.
+    DATA ls_pending         LIKE LINE OF lt_pending.
+    DATA lv_sha1            LIKE LINE OF lt_missing_sha1.
+    DATA lv_resolved_count  TYPE i.
+
+    FIELD-SYMBOLS <ls_blob> LIKE LINE OF it_blobs.
+    FIELD-SYMBOLS <ls_row>  TYPE zif_abapgit_git_definitions=>ty_file.
+
+    LOOP AT it_blobs ASSIGNING <ls_blob>.
+      CLEAR ls_object.
+      ls_object-type = zif_abapgit_git_definitions=>c_type-blob.
+      ls_object-sha1 = zcl_abapgit_hash=>sha1_blob( <ls_blob>-data ).
+      ls_object-data = <ls_blob>-data.
+      INSERT ls_object INTO TABLE lt_staged_by_sha1.
+    ENDLOOP.
+
+    LOOP AT it_expanded INTO ls_exp WHERE chmod = zif_abapgit_git_definitions=>c_chmod-file.
+      CLEAR ls_file.
+      ls_file-path     = ls_exp-path.
+      ls_file-filename = ls_exp-name.
+      ls_file-sha1     = ls_exp-sha1.
+
+      READ TABLE lt_staged_by_sha1 INTO ls_object WITH TABLE KEY sha1 = ls_exp-sha1.
+      IF sy-subrc = 0.
+        ls_file-data = ls_object-data.
+        APPEND ls_file TO rt_files.
+        CONTINUE.
+      ENDIF.
+
+      READ TABLE it_old_files INTO ls_old
+           WITH TABLE KEY file_path COMPONENTS path = ls_exp-path filename = ls_exp-name.
+      IF sy-subrc = 0 AND ls_old-sha1 = ls_exp-sha1.
+        ls_file-data = ls_old-data.
+        APPEND ls_file TO rt_files.
+        CONTINUE.
+      ENDIF.
+
+      APPEND ls_file TO rt_files.
+      ls_pending-sha1  = ls_exp-sha1.
+      ls_pending-index = lines( rt_files ).
+      INSERT ls_pending INTO TABLE lt_pending.
+    ENDLOOP.
+
+    IF lt_pending IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    LOOP AT lt_pending INTO ls_pending.
+      APPEND ls_pending-sha1 TO lt_missing_sha1.
+    ENDLOOP.
+    SORT lt_missing_sha1.
+    DELETE ADJACENT DUPLICATES FROM lt_missing_sha1.
+
+    LOOP AT lt_missing_sha1 INTO lv_sha1.
+      INSERT lv_sha1 INTO TABLE lt_unresolved_sha1.
+    ENDLOOP.
+
+    LOOP AT lt_missing_sha1 INTO lv_sha1.
+              READ TABLE it_old_objects INTO ls_object
+                WITH TABLE KEY sha COMPONENTS sha1 = lv_sha1.
+      IF sy-subrc = 0 AND ls_object-type = zif_abapgit_git_definitions=>c_type-blob.
+        LOOP AT lt_pending INTO ls_pending WHERE sha1 = lv_sha1.
+          READ TABLE rt_files INDEX ls_pending-index ASSIGNING <ls_row>.
+          <ls_row>-data = ls_object-data.
+        ENDLOOP.
+        DELETE TABLE lt_unresolved_sha1 WITH TABLE KEY table_line = lv_sha1.
+      ELSE.
+        APPEND lv_sha1 TO lt_remaining_sha1s.
+      ENDIF.
+    ENDLOOP.
+
+    WHILE lt_remaining_sha1s IS NOT INITIAL.
+      TRY.
+          lt_batch_objects = zcl_abapgit_ortec_walk_prep=>fetch_blobs_bulk(
+                               EXPORTING
+                                 iv_repo_key        = iv_repo_key
+                                 it_sha1s           = lt_remaining_sha1s
+                               CHANGING
+                                 ct_remaining_sha1s = lt_remaining_sha1s ).
+        CATCH zcx_abapgit_ortec_git INTO DATA(lx_fetch_blobs).
+          zcx_abapgit_exception=>raise_with_text( lx_fetch_blobs ).
+      ENDTRY.
+
+      LOOP AT lt_batch_objects INTO ls_object WHERE type = zif_abapgit_git_definitions=>c_type-blob.
+        LOOP AT lt_pending INTO ls_pending WHERE sha1 = ls_object-sha1.
+          READ TABLE rt_files INDEX ls_pending-index ASSIGNING <ls_row>.
+          <ls_row>-data = ls_object-data.
+        ENDLOOP.
+        DELETE TABLE lt_unresolved_sha1 WITH TABLE KEY table_line = ls_object-sha1.
+      ENDLOOP.
+
+      lv_resolved_count = lv_resolved_count + lines( lt_batch_objects ).
+      IF lv_resolved_count > 0 AND ( lv_resolved_count MOD 1000 = 0 OR lt_remaining_sha1s IS INITIAL ).
+        report_progress( ii_progress = ii_progress
+          iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_extract
+          iv_text = |Git: resolving { lv_resolved_count } changed/unbuffered files| ).
+      ENDIF.
+    ENDWHILE.
+
+    IF lt_unresolved_sha1 IS NOT INITIAL.
+      zcx_abapgit_exception=>raise( |{ zcl_abapgit_ortec_git_switch=>c_walk_error_prefix } blob not found| ).
     ENDIF.
   ENDMETHOD.
 
@@ -918,16 +1049,13 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
     IF rs_result IS SUPPLIED.
       APPEND LINES OF it_old_objects TO rs_result-new_objects.
 
-      " Buffer-aware WALK (not the plain one) - the new tree only carries
-      " NEWLY created tree/blob objects (see RECEIVE_PACK_PUSH); every
-      " unchanged sibling file's blob still only exists in ZAOG_OBJ_STORE
-      " when the base tree came from FULL_TREE's buffer fallback above.
-      walk( EXPORTING it_objects  = rs_result-new_objects
-                      iv_sha1     = lv_new_tree
-                      iv_path     = '/'
-                      iv_repo_key = lv_repo_key
-                      ii_progress = li_progress
-            CHANGING  ct_files    = rs_result-new_files ).
+      rs_result-new_files = build_new_files(
+        it_expanded    = lt_expanded
+        it_blobs       = lt_blobs
+        it_old_files   = it_old_files
+        it_old_objects = rs_result-new_objects
+        iv_repo_key    = lv_repo_key
+        ii_progress    = li_progress ).
     ENDIF.
   ENDMETHOD.
 

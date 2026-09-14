@@ -356,13 +356,21 @@ CLASS zcl_abapgit_repo_online IMPLEMENTATION.
       lv_parent = get_selected_commit( ).
     ENDIF.
 
+    DATA(lt_old_objects) = get_objects( ).
+    DATA lt_old_files TYPE zif_abapgit_git_definitions=>ty_files_tt.
+
+    IF zcl_abapgit_ortec_git_switch=>is_active_for_repo( get_url( ) ) = abap_true.
+      lt_old_files = get_files_remote( ).
+    ENDIF.
+
     ls_push = zcl_abapgit_git_porcelain=>push(
       is_comment     = is_comment
       io_stage       = io_stage
       iv_branch_name = get_selected_branch( )
       iv_url         = get_url( )
       iv_parent      = lv_parent
-      it_old_objects = get_objects( ) ).
+      it_old_objects = lt_old_objects
+      it_old_files   = lt_old_files ).
 
     set_objects( ls_push-new_objects ).
     set_files_remote( ls_push-new_files ).
