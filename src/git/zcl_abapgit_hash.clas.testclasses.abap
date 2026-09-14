@@ -1,4 +1,3 @@
-
 CLASS ltcl_test DEFINITION FOR TESTING
   DURATION SHORT
   RISK LEVEL HARMLESS FINAL.
@@ -6,6 +5,11 @@ CLASS ltcl_test DEFINITION FOR TESTING
   PRIVATE SECTION.
     METHODS:
       adler32 FOR TESTING,
+      adler32_overflow_regression FOR TESTING,
+      build_repeated_bytes
+        IMPORTING iv_pattern        TYPE xstring
+                  iv_length         TYPE i
+        RETURNING VALUE(rv_xstring) TYPE xstring,
       sha1 FOR TESTING RAISING zcx_abapgit_exception,
       sha1_raw_valid FOR TESTING RAISING zcx_abapgit_exception,
       sha1_raw_empty FOR TESTING RAISING zcx_abapgit_exception.
@@ -26,6 +30,36 @@ CLASS ltcl_test IMPLEMENTATION.
       exp = '08000265' ).
 
   ENDMETHOD.
+
+
+  METHOD adler32_overflow_regression.
+
+    DATA lv_payload TYPE xstring.
+
+    lv_payload = build_repeated_bytes(
+      iv_pattern = 'FF'
+      iv_length  = 5552 ).
+
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_hash=>adler32( lv_payload )
+      exp = 'F18F9B8C' ).
+
+  ENDMETHOD.
+
+
+  METHOD build_repeated_bytes.
+
+    DATA lv_chunk TYPE xstring.
+
+    lv_chunk = iv_pattern.
+    WHILE xstrlen( lv_chunk ) < iv_length.
+      CONCATENATE lv_chunk lv_chunk INTO lv_chunk IN BYTE MODE.
+    ENDWHILE.
+
+    rv_xstring = lv_chunk(iv_length).
+
+  ENDMETHOD.
+
 
   METHOD sha1.
 
@@ -55,6 +89,7 @@ CLASS ltcl_test IMPLEMENTATION.
       exp = '0ec2eba75071f87988ced3237cae5ec7c5efd795' ).
 
   ENDMETHOD.
+
 
   METHOD sha1_raw_empty.
 

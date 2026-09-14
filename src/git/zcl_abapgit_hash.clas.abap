@@ -72,13 +72,11 @@ CLASS zcl_abapgit_hash IMPLEMENTATION.
 
     " RFC 1950 Adler-32 checksum — optimized with 4-byte chunked processing.
     " Reduces loop iterations by ~4× compared to byte-by-byte loop.
-    " MOD is deferred until lv_b approaches TYPE i overflow (max 2,147,483,647).
-    " Worst case per iteration: lv_b grows by at most 4*255 + accumulated lv_a.
-    " With batch limit of 5552 bytes (per zlib spec for unsigned 32-bit), we use
-    " a conservative threshold check every 4 bytes to stay safe with signed TYPE i.
+    " MOD is deferred until each signed TYPE i accumulator remains below overflow.
+    " The zlib NMAX of 5552 assumes unsigned 32-bit arithmetic and is unsafe here.
 
     CONSTANTS: lc_adler  TYPE i VALUE 65521,
-               lc_nmax   TYPE i VALUE 5552. " max bytes before mandatory MOD (zlib spec)
+               lc_nmax   TYPE i VALUE 3800. " signed-safe max bytes before MOD
 
     DATA: lv_a     TYPE i VALUE 1,
           lv_b     TYPE i VALUE 0,
