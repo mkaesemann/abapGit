@@ -9,6 +9,7 @@ CLASS zcl_abapgit_persistence_ortec DEFINITION
       END OF ty_user_settings.
 
     CONSTANTS c_type_ortec TYPE zif_abapgit_persistence=>ty_type VALUE 'ORTEC' ##NO_TEXT.
+    CONSTANTS c_shared_repo_config TYPE zif_abapgit_persistence=>ty_value VALUE '#REPO_CONFIG' ##NO_TEXT.
 
     CLASS-METHODS get_instance
       IMPORTING iv_user        TYPE sy-uname DEFAULT sy-uname
@@ -29,8 +30,8 @@ CLASS zcl_abapgit_persistence_ortec DEFINITION
                 iv_branch TYPE string
       RAISING   zcx_abapgit_exception.
 
-    "! Reads the cache usage flag for one repository in the current user's
-    "! persistence partition. Missing entries are normalized to ABAP_FALSE.
+    "! Reads the repository-shared cache usage flag. Missing entries are
+    "! normalized to ABAP_FALSE.
     "! @parameter iv_url |
     "! Repository URL.
     "! @parameter rv_use_cache |
@@ -40,9 +41,7 @@ CLASS zcl_abapgit_persistence_ortec DEFINITION
       RETURNING VALUE(rv_use_cache)   TYPE abap_bool
       RAISING   zcx_abapgit_exception.
 
-    "! Persists the cache usage flag for one repository in the current user's
-    "! persistence partition. The value is normalized to ABAP_TRUE or
-    "! ABAP_FALSE before save.
+    "! Persists the repository-shared cache usage flag.
     "! @parameter iv_url |
     "! Repository URL.
     "! @parameter iv_use_cache |
@@ -52,8 +51,8 @@ CLASS zcl_abapgit_persistence_ortec DEFINITION
                 iv_use_cache TYPE csequence
       RAISING   zcx_abapgit_exception.
 
-    "! Reads the per-repository ORTEC adaptive batch serialization flag for
-    "! the current user. Missing entries are normalized to ABAP_FALSE.
+    "! Reads the repository-shared ORTEC adaptive batch serialization flag.
+    "! Missing entries are normalized to ABAP_FALSE.
     "! @parameter iv_url |
     "! Repository URL.
     "! @parameter rv_use_serial_batch |
@@ -63,9 +62,7 @@ CLASS zcl_abapgit_persistence_ortec DEFINITION
       RETURNING VALUE(rv_use_serial_batch) TYPE abap_bool
       RAISING   zcx_abapgit_exception.
 
-    "! Persists the per-repository ORTEC adaptive batch serialization flag
-    "! for the current user. The value is normalized to ABAP_TRUE or
-    "! ABAP_FALSE before save.
+    "! Persists the repository-shared ORTEC adaptive batch serialization flag.
     "! @parameter iv_url |
     "! Repository URL.
     "! @parameter iv_use_serial_batch |
@@ -123,6 +120,13 @@ CLASS zcl_abapgit_persistence_ortec DEFINITION
       END OF ty_repo_config.
     TYPES ty_repo_configs TYPE STANDARD TABLE OF ty_repo_config WITH DEFAULT KEY.
     TYPES:
+      BEGIN OF ty_shared_repo_config,
+        url              TYPE zif_abapgit_persistence=>ty_repo-url,
+        use_cache        TYPE abap_bool,
+        use_serial_batch TYPE abap_bool,
+      END OF ty_shared_repo_config.
+    TYPES ty_shared_repo_configs TYPE STANDARD TABLE OF ty_shared_repo_config WITH DEFAULT KEY.
+    TYPES:
       BEGIN OF ty_user,
         repo_config TYPE ty_repo_configs,
         settings    TYPE ty_user_settings,
@@ -146,6 +150,10 @@ CLASS zcl_abapgit_persistence_ortec DEFINITION
       RETURNING VALUE(rs_repo_config) TYPE ty_repo_config
       RAISING   zcx_abapgit_exception.
 
+    METHODS read_shared_repo_configs
+      RETURNING VALUE(rt_repo_configs) TYPE ty_shared_repo_configs
+      RAISING   zcx_abapgit_exception.
+
     METHODS to_xml
       IMPORTING is_user       TYPE ty_user
       RETURNING VALUE(rv_xml) TYPE string.
@@ -156,6 +164,10 @@ CLASS zcl_abapgit_persistence_ortec DEFINITION
     METHODS update_repo_config
       IMPORTING iv_url         TYPE zif_abapgit_persistence=>ty_repo-url
                 is_repo_config TYPE ty_repo_config
+      RAISING   zcx_abapgit_exception.
+
+    METHODS update_shared_repo_configs
+      IMPORTING it_repo_configs TYPE ty_shared_repo_configs
       RAISING   zcx_abapgit_exception.
 
 ENDCLASS.
@@ -229,6 +241,25 @@ CLASS ZCL_ABAPGIT_PERSISTENCE_ORTEC IMPLEMENTATION.
     READ TABLE ms_user-repo_config INTO rs_repo_config WITH KEY url = lv_url.
   ENDMETHOD.
 
+  METHOD read_shared_repo_configs.
+
+    DATA lv_xml TYPE string.
+
+    TRY.
+        lv_xml = zcl_abapgit_persistence_db=>get_instance( )->read(
+                     iv_type  = c_type_ortec
+                     iv_value = c_shared_repo_config ).
+      CATCH zcx_abapgit_not_found.
+        RETURN.
+    ENDTRY.
+
+    CALL TRANSFORMATION id
+         OPTIONS value_handling = 'accept_data_loss'
+         SOURCE XML lv_xml
+         RESULT repo_config = rt_repo_configs.
+
+  ENDMETHOD.
+
 
   METHOD to_xml.
     CALL TRANSFORMATION id
@@ -274,6 +305,23 @@ CLASS ZCL_ABAPGIT_PERSISTENCE_ORTEC IMPLEMENTATION.
 
   ENDMETHOD.
 
+  METHOD update_shared_repo_configs.
+
+    DATA lv_xml TYPE string.
+
+    CALL TRANSFORMATION id
+         SOURCE repo_config = it_repo_configs
+         RESULT XML lv_xml.
+
+    zcl_abapgit_persistence_db=>get_instance( )->modify(
+        iv_type  = c_type_ortec
+        iv_value = c_shared_repo_config
+        iv_data  = lv_xml ).
+
+    COMMIT WORK AND WAIT.
+
+  ENDMETHOD.
+
 
   METHOD get_repo_user_branch.
 
@@ -299,52 +347,88 @@ CLASS ZCL_ABAPGIT_PERSISTENCE_ORTEC IMPLEMENTATION.
 
   METHOD get_repo_use_cache.
 
-    rv_use_cache = SWITCH #( read_repo_config( iv_url )-use_cache
-                             WHEN abap_true
-                             THEN abap_true
-                             ELSE abap_false ).
+    DATA lv_url TYPE zif_abapgit_persistence=>ty_repo-url.
+
+    lv_url = to_lower( iv_url ).
+    READ TABLE read_shared_repo_configs( ) INTO DATA(ls_repo_config)
+      WITH KEY url = lv_url.
+    IF sy-subrc = 0.
+      rv_use_cache = SWITCH #( ls_repo_config-use_cache
+                               WHEN abap_true THEN abap_true
+                               ELSE abap_false ).
+    ENDIF.
 
   ENDMETHOD.
 
 
   METHOD set_repo_use_cache.
 
-    DATA ls_repo_config TYPE ty_repo_config.
+    DATA lo_db TYPE REF TO zcl_abapgit_persistence_db.
+    DATA lv_url TYPE zif_abapgit_persistence=>ty_repo-url.
+    DATA lt_repo_configs TYPE ty_shared_repo_configs.
 
-    ls_repo_config = read_repo_config( iv_url ).
-    ls_repo_config-use_cache = SWITCH #( iv_use_cache
-                                         WHEN abap_true
-                                         THEN abap_true
-                                         ELSE abap_false ).
-    update_repo_config(
-        iv_url         = iv_url
-        is_repo_config = ls_repo_config ).
+    lv_url = to_lower( iv_url ).
+    lo_db = zcl_abapgit_persistence_db=>get_instance( ).
+    lo_db->lock(
+      iv_type  = c_type_ortec
+      iv_value = c_shared_repo_config ).
+
+    lt_repo_configs = read_shared_repo_configs( ).
+    READ TABLE lt_repo_configs ASSIGNING FIELD-SYMBOL(<ls_repo_config>)
+      WITH KEY url = lv_url.
+    IF sy-subrc <> 0.
+      APPEND INITIAL LINE TO lt_repo_configs ASSIGNING <ls_repo_config>.
+      <ls_repo_config>-url = lv_url.
+    ENDIF.
+    <ls_repo_config>-use_cache = SWITCH #( iv_use_cache
+                                            WHEN abap_true THEN abap_true
+                                            ELSE abap_false ).
+
+    update_shared_repo_configs( lt_repo_configs ).
 
   ENDMETHOD.
 
 
   METHOD get_repo_use_serial_batch.
 
-    rv_use_serial_batch = SWITCH #( read_repo_config( iv_url )-use_serial_batch
-                                    WHEN abap_true
-                                    THEN abap_true
-                                    ELSE abap_false ).
+    DATA lv_url TYPE zif_abapgit_persistence=>ty_repo-url.
+
+    lv_url = to_lower( iv_url ).
+    READ TABLE read_shared_repo_configs( ) INTO DATA(ls_repo_config)
+      WITH KEY url = lv_url.
+    IF sy-subrc = 0.
+      rv_use_serial_batch = SWITCH #( ls_repo_config-use_serial_batch
+                                      WHEN abap_true THEN abap_true
+                                      ELSE abap_false ).
+    ENDIF.
 
   ENDMETHOD.
 
 
   METHOD set_repo_use_serial_batch.
 
-    DATA ls_repo_config TYPE ty_repo_config.
+    DATA lo_db TYPE REF TO zcl_abapgit_persistence_db.
+    DATA lv_url TYPE zif_abapgit_persistence=>ty_repo-url.
+    DATA lt_repo_configs TYPE ty_shared_repo_configs.
 
-    ls_repo_config = read_repo_config( iv_url ).
-    ls_repo_config-use_serial_batch = SWITCH #( iv_use_serial_batch
-                                                WHEN abap_true
-                                                THEN abap_true
-                                                ELSE abap_false ).
-    update_repo_config(
-        iv_url         = iv_url
-        is_repo_config = ls_repo_config ).
+    lv_url = to_lower( iv_url ).
+    lo_db = zcl_abapgit_persistence_db=>get_instance( ).
+    lo_db->lock(
+      iv_type  = c_type_ortec
+      iv_value = c_shared_repo_config ).
+
+    lt_repo_configs = read_shared_repo_configs( ).
+    READ TABLE lt_repo_configs ASSIGNING FIELD-SYMBOL(<ls_repo_config>)
+      WITH KEY url = lv_url.
+    IF sy-subrc <> 0.
+      APPEND INITIAL LINE TO lt_repo_configs ASSIGNING <ls_repo_config>.
+      <ls_repo_config>-url = lv_url.
+    ENDIF.
+    <ls_repo_config>-use_serial_batch = SWITCH #( iv_use_serial_batch
+                                                   WHEN abap_true THEN abap_true
+                                                   ELSE abap_false ).
+
+    update_shared_repo_configs( lt_repo_configs ).
 
   ENDMETHOD.
 

@@ -57,6 +57,7 @@ CLASS ltcl_serial_batch_setting DEFINITION
   PRIVATE SECTION.
     CONSTANTS:
       c_abap_user TYPE sy-uname VALUE 'ABAPGIT_TEST',
+      c_abap_user_b TYPE sy-uname VALUE 'ABAPGIT_TEST_B',
       c_url_a       TYPE string VALUE 'https://test-serial-batch-a.example.com/repo.git',
       c_url_b       TYPE string VALUE 'https://test-serial-batch-b.example.com/repo.git',
       c_cache_url_a TYPE string VALUE 'https://test-cache-a.example.com/repo.git',
@@ -69,6 +70,8 @@ CLASS ltcl_serial_batch_setting DEFINITION
       cache_roundtrip_set_get FOR TESTING RAISING zcx_abapgit_exception,
       cache_default_off FOR TESTING RAISING zcx_abapgit_exception,
       cache_repo_isolated FOR TESTING RAISING zcx_abapgit_exception,
+      shared_settings_cross_user FOR TESTING RAISING zcx_abapgit_exception,
+      serial_stats_remain_personal FOR TESTING RAISING zcx_abapgit_exception,
       serial_stats_roundtrip FOR TESTING RAISING zcx_abapgit_exception,
       teardown RAISING zcx_abapgit_exception.
 
@@ -186,6 +189,60 @@ CLASS ltcl_serial_batch_setting IMPLEMENTATION.
 
   ENDMETHOD.
 
+  METHOD shared_settings_cross_user.
+
+    DATA lo_user_a TYPE REF TO zcl_abapgit_persistence_ortec.
+    DATA lo_user_b TYPE REF TO zcl_abapgit_persistence_ortec.
+
+    lo_user_a = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user ).
+    lo_user_b = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user_b ).
+
+    lo_user_a->set_repo_use_cache(
+      iv_url       = c_cache_url_a
+      iv_use_cache = abap_true ).
+    lo_user_a->set_repo_use_serial_batch(
+      iv_url              = c_cache_url_a
+      iv_use_serial_batch = abap_true ).
+
+    cl_abap_unit_assert=>assert_equals(
+      act = lo_user_b->get_repo_use_cache( to_upper( c_cache_url_a ) )
+      exp = abap_true ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lo_user_b->get_repo_use_serial_batch( c_cache_url_a )
+      exp = abap_true ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lo_user_b->get_repo_use_cache( c_cache_url_b )
+      exp = abap_false ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lo_user_b->get_repo_use_serial_batch( c_cache_url_b )
+      exp = abap_false ).
+
+  ENDMETHOD.
+
+  METHOD serial_stats_remain_personal.
+
+    DATA lo_user_a TYPE REF TO zcl_abapgit_persistence_ortec.
+    DATA lo_user_b TYPE REF TO zcl_abapgit_persistence_ortec.
+
+    lo_user_a = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user ).
+    lo_user_b = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user_b ).
+
+    lo_user_a->set_repo_use_serial_stats(
+      iv_url              = c_url_a
+      iv_use_serial_stats = abap_true ).
+    lo_user_b->set_repo_use_serial_stats(
+      iv_url              = c_url_a
+      iv_use_serial_stats = abap_false ).
+
+    cl_abap_unit_assert=>assert_equals(
+      act = lo_user_a->get_repo_use_serial_stats( c_url_a )
+      exp = abap_true ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lo_user_b->get_repo_use_serial_stats( c_url_a )
+      exp = abap_false ).
+
+  ENDMETHOD.
+
 
   METHOD serial_stats_roundtrip.
 
@@ -219,7 +276,13 @@ CLASS ltcl_serial_batch_setting IMPLEMENTATION.
     " ltcl_user teardown above which deletes the wrong DB type).
     zcl_abapgit_persistence_db=>get_instance( )->delete(
       iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
+      iv_value = zcl_abapgit_persistence_ortec=>c_shared_repo_config ).
+    zcl_abapgit_persistence_db=>get_instance( )->delete(
+      iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
       iv_value = c_abap_user ).
+    zcl_abapgit_persistence_db=>get_instance( )->delete(
+      iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
+      iv_value = c_abap_user_b ).
     CALL FUNCTION 'DB_COMMIT'.
   ENDMETHOD.
 
