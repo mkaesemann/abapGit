@@ -297,17 +297,18 @@ CLASS ltcl_scope IMPLEMENTATION.
 
     ls_scope-type    = `Objects`.
     ls_scope-objects = VALUE #( ( type = `clas` name = `zcl_mcp_x` )
-                                ( type = `CLAS` name = `ZCL_MCP_X` ) ).
+                                ( type = `CLAS` name = ` ZCL_MCP_X ` )
+                                ( type = `sicf` name = ` zmcp_api       ABCDEFGHIJKLMNOPQRSTUVWXY ` ) ).
     lo_scope = zcl_abapgit_ortec_mcp_scope=>create( is_scope   = ls_scope
                                                     iv_package = c_root ).
 
     lt_filter = lo_scope->get_filter( )->get_filter( ).
     cl_abap_unit_assert=>assert_equals( act = lines( lt_filter )
-                                        exp = 1 ).
-    cl_abap_unit_assert=>assert_equals( act = lt_filter[ 1 ]-object
-                                        exp = 'CLAS' ).
-    cl_abap_unit_assert=>assert_equals( act = lt_filter[ 1 ]-obj_name
-                                        exp = 'ZCL_MCP_X' ).
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_true( xsdbool( line_exists( lt_filter[ object = 'CLAS' obj_name = 'ZCL_MCP_X' ] ) ) ).
+    " SICF names keep their inner blanks (name padded to 15 characters, then the parent GUID)
+    cl_abap_unit_assert=>assert_true(
+      xsdbool( line_exists( lt_filter[ object = 'SICF' obj_name = 'ZMCP_API       ABCDEFGHIJKLMNOPQRSTUVWXY' ] ) ) ).
 
     cl_abap_unit_assert=>assert_true( lo_scope->contains( iv_obj_type = 'CLAS' iv_obj_name = 'ZCL_MCP_X'
                                                           iv_path = `/src/` iv_filename = `zcl_mcp_x.clas.xml` ) ).

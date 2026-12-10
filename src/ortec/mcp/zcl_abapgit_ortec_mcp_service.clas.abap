@@ -623,8 +623,10 @@ CLASS zcl_abapgit_ortec_mcp_service IMPLEMENTATION.
           rt_files = zcl_abapgit_ortec_git_facade=>resolve_filtered_remote( ii_repo_online = ii_repo
                                                                             ii_obj_filter  = li_filter ).
         CATCH cx_root.
-          " Same fallback as the stage logic
-          rt_files = ii_repo->zif_abapgit_repo~get_files_remote( li_filter ).
+          " Same fallback as the stage logic: ignored files (e.g. outside the starting folder) are removed before the
+          " object filter maps the file names to objects
+          rt_files = ii_repo->zif_abapgit_repo~get_files_remote( ii_obj_filter   = li_filter
+                                                                 iv_ignore_files = abap_true ).
       ENDTRY.
     ENDIF.
 

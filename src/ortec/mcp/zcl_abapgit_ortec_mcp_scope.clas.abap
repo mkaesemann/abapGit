@@ -365,7 +365,11 @@ CLASS zcl_abapgit_ortec_mcp_scope IMPLEMENTATION.
 
     LOOP AT it_objects ASSIGNING <ls_object>.
       ls_key-obj_type = to_upper( condense( <ls_object>-type ) ).
-      ls_key-obj_name = to_upper( condense( <ls_object>-name ) ).
+      " Trim only: some names (SICF: name, blanks, GUID) contain significant inner blanks
+      ls_key-obj_name = to_upper( replace( val  = <ls_object>-name
+                                           pcre = `^\s+|\s+$`
+                                           with = ``
+                                           occ  = 0 ) ).
       IF ls_key-obj_type IS INITIAL OR ls_key-obj_name IS INITIAL.
         bad_request( `Every scope object needs type and name` ).
       ENDIF.
