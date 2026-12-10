@@ -555,9 +555,12 @@ CLASS ltcl_mat_publication DEFINITION
     CONSTANTS c_url TYPE string
       VALUE 'https://unit.example.com/mat-state.git'.
 
+    "! ABAP SQL test doubles: every read and write of the state tables goes to the doubles, never to the live DB
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
-    METHODS cleanup.
 
     METHODS publish_requires_full
       FOR TESTING
@@ -580,28 +583,20 @@ ENDCLASS.
 
 CLASS ltcl_mat_publication IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' ) ) ).
+  ENDMETHOD.
+
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+
   METHOD setup.
-    cleanup( ).
-  ENDMETHOD.
-
-
-  METHOD teardown.
-    cleanup( ).
-  ENDMETHOD.
-
-
-  METHOD cleanup.
-
-    ROLLBACK WORK.
-
-    DELETE FROM zaog_commit_hist
-      WHERE repo_key = c_repo.
-
-    DELETE FROM zaog_repo_state
-      WHERE repo_key = c_repo.
-
-    COMMIT WORK.
-
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
 
 
@@ -883,9 +878,11 @@ CLASS ltcl_mat_state_guards DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION 
       VALUE '3333333333333333333333333333333333333333'.
     CONSTANTS c_branch TYPE string VALUE 'refs/heads/unit-mat-guards'.
 
+    "! ABAP SQL test doubles: every read and write of the state tables goes to the doubles, never to the live DB
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
-    METHODS cleanup.
     METHODS reach_graph
       RETURNING VALUE(rv_attempt) TYPE zcl_abapgit_ortec_mat_state=>ty_attempt_id
       RAISING   zcx_abapgit_ortec_git.
@@ -897,19 +894,18 @@ CLASS ltcl_mat_state_guards DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION 
 ENDCLASS.
 
 CLASS ltcl_mat_state_guards IMPLEMENTATION.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    cleanup( ).
-  ENDMETHOD.
-
-  METHOD teardown.
-    cleanup( ).
-  ENDMETHOD.
-
-  METHOD cleanup.
-    ROLLBACK WORK.
-    DELETE FROM zaog_commit_hist WHERE repo_key = c_repo.
-    DELETE FROM zaog_repo_state WHERE repo_key = c_repo.
-    COMMIT WORK.
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
 
   METHOD reach_graph.
@@ -1032,9 +1028,13 @@ CLASS ltcl_mat_state_faults DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION 
       VALUE '4444444444444444444444444444444444444444'.
     CONSTANTS c_branch TYPE string VALUE 'refs/heads/unit-mat-faults'.
 
+    "! ABAP SQL test doubles: every read and write of the state tables goes to the doubles, never to the live DB
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
-    METHODS cleanup.
+    METHODS reset_seams.
     METHODS reach_full
       RETURNING VALUE(rv_attempt) TYPE zcl_abapgit_ortec_mat_state=>ty_attempt_id
       RAISING   zcx_abapgit_ortec_git.
@@ -1051,22 +1051,29 @@ CLASS ltcl_mat_state_faults DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION 
 ENDCLASS.
 
 CLASS ltcl_mat_state_faults IMPLEMENTATION.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    cleanup( ).
+    reset_seams( ).
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
 
   METHOD teardown.
-    cleanup( ).
+    reset_seams( ).
   ENDMETHOD.
 
-  METHOD cleanup.
+  METHOD reset_seams.
     CLEAR zcl_abapgit_ortec_mat_state=>gv_test_fail_uuid.
     CLEAR zcl_abapgit_ortec_mat_state=>gv_test_fail_hist.
     CLEAR zcl_abapgit_ortec_mat_state=>gv_test_fail_repo.
-    ROLLBACK WORK.
-    DELETE FROM zaog_commit_hist WHERE repo_key = c_repo.
-    DELETE FROM zaog_repo_state WHERE repo_key = c_repo.
-    COMMIT WORK.
   ENDMETHOD.
 
   METHOD reach_full.
