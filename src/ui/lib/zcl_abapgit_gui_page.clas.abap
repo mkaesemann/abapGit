@@ -162,7 +162,8 @@ CLASS zcl_abapgit_gui_page IMPLEMENTATION.
 
     DATA lo_frontend_serv TYPE REF TO zif_abapgit_frontend_services.
 
-    rv_version = zif_abapgit_version=>c_abap_version.
+    " ORTEC: <upstream version>+ortec.<extension version>
+    rv_version = zcl_abapgit_ortec_version=>get_display_version( ).
 
     IF zcl_abapgit_factory=>get_environment( )->is_merged( ) = abap_true.
       rv_version = rv_version && ` - Standalone Version`.
