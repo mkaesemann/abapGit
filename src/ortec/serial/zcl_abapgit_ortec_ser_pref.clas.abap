@@ -311,7 +311,6 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
     DATA lv_object TYPE dokil-object.
     DATA lv_object_high TYPE dokil-object.
     DATA lv_object_len TYPE i.
-    DATA lv_object_type_len TYPE i.
 
     " Extract MSAG data for this object
     IF is_tadir-object = 'MSAG'.
@@ -327,32 +326,24 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
       lv_object = is_tadir-obj_name.
       lv_object_len = strlen( lv_object ).
       IF lv_object_len > 0.
-        DESCRIBE FIELD lv_object_high LENGTH lv_object_type_len IN CHARACTER MODE.
+        " TADIR-OBJ_NAME (40) is always shorter than DOKIL-OBJECT (60), so the
+        " prefix always leaves room for the exclusive upper bound character.
+        lv_object_high = lv_object.
+        " Build an exclusive upper bound for object prefix range selection
+        lv_object_high+lv_object_len(1) = cl_abap_char_utilities=>maxchar.
 
-        IF lv_object_len < lv_object_type_len.
-          lv_object_high = lv_object.
-          " Build an exclusive upper bound for object prefix range selection
-          lv_object_high+lv_object_len(1) = cl_abap_char_utilities=>maxchar.
-
-          " Position on the first entry >= prefix via binary search and read forward
-          " on the sorted secondary key. A range WHERE (object >= x AND object < y)
-          " is not accepted for USING KEY on S/4HANA 2021 (756), only equality is.
-          DATA(lv_start) = find_first_object_ge( lv_object ).
-          LOOP AT mt_dokil INTO DATA(ls_dokil)
-               USING KEY object_prefix
-               FROM lv_start.
-            IF ls_dokil-object >= lv_object_high.
-              EXIT.
-            ENDIF.
-            INSERT ls_dokil INTO TABLE lt_dokil.
-          ENDLOOP.
-        ELSE.
-          LOOP AT mt_dokil INTO ls_dokil
-               USING KEY object_prefix
-               WHERE object = lv_object.
-            INSERT ls_dokil INTO TABLE lt_dokil.
-          ENDLOOP.
-        ENDIF.
+        " Position on the first entry >= prefix via binary search and read forward
+        " on the sorted secondary key. A range WHERE (object >= x AND object < y)
+        " is not accepted for USING KEY on S/4HANA 2021 (756), only equality is.
+        DATA(lv_start) = find_first_object_ge( lv_object ).
+        LOOP AT mt_dokil INTO DATA(ls_dokil)
+             USING KEY object_prefix
+             FROM lv_start.
+          IF ls_dokil-object >= lv_object_high.
+            EXIT.
+          ENDIF.
+          INSERT ls_dokil INTO TABLE lt_dokil.
+        ENDLOOP.
       ENDIF.
     ENDIF.
 
@@ -381,9 +372,6 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
            language = lv_language
            dokil_prepared = lv_dokil_prepared
       FROM DATA BUFFER iv_buffer.                       "#EC CI_SUBRC
-    IF sy-subrc <> 0.
-      RETURN.
-    ENDIF.
 
     " Merge into session-local caches. CLEAR first: a parallel RFC worker
     " session can be reused across many unrelated dispatches over its
@@ -481,9 +469,6 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
         zcx_abapgit_exception=>raise(
           |ORTEC MSAG batch prefetch buffer is corrupt: { lx_import->get_text( ) }| ).
     ENDTRY.
-    IF sy-subrc <> 0.
-      zcx_abapgit_exception=>raise( 'ORTEC MSAG batch prefetch buffer: IMPORT failed' ).
-    ENDIF.
 
     IF ls_hdr-wire_format_version <> 1.
       zcx_abapgit_exception=>raise(
@@ -598,11 +583,9 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
 
     WHILE lv_low <= lv_high.
       lv_mid = ( lv_low + lv_high ) / 2.
+      " lv_low <= lv_mid <= lv_high <= lines( mt_dokil ): the index always exists
       READ TABLE mt_dokil INDEX lv_mid USING KEY object_prefix
         ASSIGNING FIELD-SYMBOL(<ls_dokil>).
-      IF sy-subrc <> 0.
-        EXIT.
-      ENDIF.
       IF <ls_dokil>-object >= iv_object.
         rv_index = lv_mid.
         lv_high  = lv_mid - 1.

@@ -23,6 +23,8 @@ CLASS ltcl_blob_buffer DEFINITION FOR TESTING
     METHODS save_overwrites FOR TESTING.
     METHODS read_unknown_branch FOR TESTING.
     METHODS drop_removes_rows FOR TESTING.
+    METHODS compression_error_skips_save FOR TESTING.
+    METHODS digest_error_gives_empty_key FOR TESTING.
 ENDCLASS.
 
 
@@ -35,6 +37,8 @@ CLASS ltcl_blob_buffer IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD teardown.
+    zcl_abapgit_blob_buffer=>gv_test_fail_compression = abap_false.
+    zcl_abapgit_blob_buffer=>gv_test_fail_digest      = abap_false.
     zcl_abapgit_blob_buffer=>drop_remote_branch( zcl_abapgit_blob_buffer=>get_db_key( ms_branch ) ).
   ENDMETHOD.
 
@@ -116,6 +120,28 @@ CLASS ltcl_blob_buffer IMPLEMENTATION.
     zcl_abapgit_blob_buffer=>drop_remote_branch( zcl_abapgit_blob_buffer=>get_db_key( ms_branch ) ).
 
     cl_abap_unit_assert=>assert_initial( zcl_abapgit_blob_buffer=>get_remote_branch_key( ms_branch ) ).
+  ENDMETHOD.
+
+  METHOD compression_error_skips_save.
+    " A compression failure while packing the payload skips the cache write
+    " (buffering is an optimization) and leaves the previous rows untouched.
+    save( c_sha_1 ).
+
+    zcl_abapgit_blob_buffer=>gv_test_fail_compression = abap_true.
+    save( c_sha_2 ).
+    zcl_abapgit_blob_buffer=>gv_test_fail_compression = abap_false.
+
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_blob_buffer=>get_remote_branch_key( ms_branch )
+                                        exp = c_sha_1 ).
+  ENDMETHOD.
+
+  METHOD digest_error_gives_empty_key.
+    " A message digest failure yields an empty key instead of an exception.
+    zcl_abapgit_blob_buffer=>gv_test_fail_digest = abap_true.
+    DATA(lv_key) = zcl_abapgit_blob_buffer=>get_db_key( ms_branch ).
+    zcl_abapgit_blob_buffer=>gv_test_fail_digest = abap_false.
+
+    cl_abap_unit_assert=>assert_initial( lv_key ).
   ENDMETHOD.
 
 ENDCLASS.

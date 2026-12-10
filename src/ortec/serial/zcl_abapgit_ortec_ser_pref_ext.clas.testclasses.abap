@@ -1257,6 +1257,9 @@ CLASS ltcl_prepare_lookup DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SH
     METHODS dd_batch_partial_and_lang FOR TESTING RAISING zcx_abapgit_exception.
     METHODS batch_all_miss_is_initial FOR TESTING.
     METHODS prepare_wider_ddic_set    FOR TESTING.
+    METHODS prepare_failure_drops_all FOR TESTING.
+    METHODS tfdir_gate_keeps_fallback FOR TESTING.
+    METHODS tabl_texts_per_language   FOR TESTING.
 
 ENDCLASS.
 
@@ -1265,9 +1268,13 @@ CLASS ltcl_prepare_lookup IMPLEMENTATION.
 
   METHOD setup.
     zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+    CLEAR: zcl_abapgit_ortec_ser_pref_ext=>gv_test_fail_prepare,
+           zcl_abapgit_ortec_ser_pref_ext=>gv_test_fail_tfdir.
   ENDMETHOD.
 
   METHOD teardown.
+    CLEAR: zcl_abapgit_ortec_ser_pref_ext=>gv_test_fail_prepare,
+           zcl_abapgit_ortec_ser_pref_ext=>gv_test_fail_tfdir.
     zcl_abapgit_ortec_ser_pref_ext=>clear( ).
   ENDMETHOD.
 
@@ -1762,6 +1769,74 @@ CLASS ltcl_prepare_lookup IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = lines( lt_dd07v ) exp = 2 ).
     cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_areat(
       iv_area = 'SUNI' iv_language = 'Z' ) ).
+  ENDMETHOD.
+
+  METHOD prepare_failure_drops_all.
+    " Any exception while reading the prefetch data drops the WHOLE prefetch
+    " (caches and language cleared), so every getter falls back to a MISS.
+    zcl_abapgit_ortec_ser_pref_ext=>gv_test_fail_prepare = abap_true.
+
+    prepare_all_types( ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mv_language ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_dtel ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_areat ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_tabl_extras ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_data(
+      iv_rollname = 'MANDT' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD tfdir_gate_keeps_fallback.
+    " Release without TFDIR-RFCSCOPE/RFCVERS (dynamic SELECT fails): the
+    " group and its function modules stay prefetched, but every metadata row
+    " keeps RFC_FIELDS_VALID = false so the consumer uses its own fallback.
+    zcl_abapgit_ortec_ser_pref_ext=>gv_test_fail_tfdir = abap_true.
+
+    zcl_abapgit_ortec_ser_pref_ext=>prepare(
+      it_tadir    = VALUE #( ( object = 'FUGR' obj_name = 'SUNI' ) )
+      iv_language = 'E' ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_enlfdir( iv_area = 'SUNI' ) ).
+    cl_abap_unit_assert=>assert_not_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_func_meta ).
+    LOOP AT zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_func_meta INTO DATA(ls_meta).
+      cl_abap_unit_assert=>assert_false( act = ls_meta-rfc_fields_valid msg = |{ ls_meta-funcname }| ).
+      cl_abap_unit_assert=>assert_initial( act = ls_meta-rfcvers msg = |{ ls_meta-funcname }| ).
+    ENDLOOP.
+
+    " without the fault the same group gets valid RFC fields
+    zcl_abapgit_ortec_ser_pref_ext=>gv_test_fail_tfdir = abap_false.
+    zcl_abapgit_ortec_ser_pref_ext=>prepare(
+      it_tadir    = VALUE #( ( object = 'FUGR' obj_name = 'SUNI' ) )
+      iv_language = 'E' ).
+    cl_abap_unit_assert=>assert_true( xsdbool( line_exists(
+      zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_func_meta[ rfc_fields_valid = abap_true ] ) ) ).
+  ENDMETHOD.
+
+  METHOD tabl_texts_per_language.
+    DATA lt_langs TYPE zcl_abapgit_ortec_ser_pref=>ty_langu_tt.
+    DATA lt_texts TYPE zif_abapgit_object_tabl=>ty_dd02_texts.
+
+    " main language without DD02T rows ('Z'): T100's D and E texts are both
+    " extra languages, collected under ONE text cache row
+    zcl_abapgit_ortec_ser_pref_ext=>prepare(
+      it_tadir    = VALUE #( ( object = 'TABL' obj_name = 'T100' ) )
+      iv_language = 'Z' ).
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_ser_pref_ext=>mt_tabl_text ) exp = 1 ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_tabl_i18n(
+      EXPORTING iv_tabname    = 'T100' iv_language = 'Z'
+      IMPORTING et_i18n_langs = lt_langs et_dd02_texts = lt_texts ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lines( lt_langs ) >= 2 ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_texts ) exp = lines( lt_langs ) ).
+
+    " unknown table: no DD02T/TDDAT rows, but still a checked (empty) HIT
+    zcl_abapgit_ortec_ser_pref_ext=>prepare(
+      it_tadir    = VALUE #( ( object = 'TABL' obj_name = c_unknown ) )
+      iv_language = 'E' ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_tabl_text ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_tabl_i18n(
+      EXPORTING iv_tabname    = CONV #( c_unknown ) iv_language = 'E'
+      IMPORTING et_i18n_langs = lt_langs ) ).
+    cl_abap_unit_assert=>assert_initial( lt_langs ).
   ENDMETHOD.
 
 ENDCLASS.

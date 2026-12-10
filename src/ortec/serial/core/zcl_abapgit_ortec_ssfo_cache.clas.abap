@@ -36,6 +36,9 @@ CLASS zcl_abapgit_ortec_ssfo_cache DEFINITION
     " C_MAX_SIGNATURE_* constants in production, lowered only by ABAP Unit tests.
     CLASS-DATA gv_max_signature_rows TYPE i VALUE c_max_signature_rows.
     CLASS-DATA gv_max_signature_bytes TYPE int8 VALUE c_max_signature_bytes.
+    " Unit test fault injection only: 0 (production) = off; n > 0 makes the
+    " n-th following RAISE_IF_TEST_FAIL call raise (simulated DB/runtime error).
+    CLASS-DATA gv_test_fail_countdown TYPE i.
 
     CLASS-METHODS resolve_effective_language
       IMPORTING iv_formname TYPE tdsfname
@@ -73,6 +76,8 @@ CLASS zcl_abapgit_ortec_ssfo_cache DEFINITION
       RETURNING VALUE(rv_bytes)  TYPE int8.
     CLASS-METHODS get_timestamp
       RETURNING VALUE(rv_ts) TYPE tzntstmpl.
+    CLASS-METHODS raise_if_test_fail
+      RAISING zcx_abapgit_exception.
 ENDCLASS.
 
 
@@ -97,6 +102,7 @@ CLASS zcl_abapgit_ortec_ssfo_cache IMPLEMENTATION.
     lv_formname = is_item-obj_name.
 
     TRY.
+        raise_if_test_fail( ).
         resolve_effective_language(
           EXPORTING iv_formname = lv_formname
           IMPORTING eo_form     = lo_form
@@ -142,6 +148,7 @@ CLASS zcl_abapgit_ortec_ssfo_cache IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_if_test_fail( ).
         resolve_effective_language(
           EXPORTING iv_formname = lv_formname
           IMPORTING eo_form     = lo_form
@@ -210,6 +217,7 @@ CLASS zcl_abapgit_ortec_ssfo_cache IMPLEMENTATION.
     ls_context-i18n_params     = is_i18n_params.
     ls_context-language        = iv_language.
     TRY.
+        raise_if_test_fail( ).
         EXPORT context = ls_context TO DATA BUFFER lv_buffer.
         rv_hash = to_upper( zcl_abapgit_hash=>sha1_blob( lv_buffer ) ).
       CATCH cx_root.
@@ -247,6 +255,7 @@ CLASS zcl_abapgit_ortec_ssfo_cache IMPLEMENTATION.
 
     CLEAR: rv_signature, ev_row_count, ev_input_bytes.
     TRY.
+        raise_if_test_fail( ).
         SELECT SINGLE * FROM stxfadm INTO @ls_adm
           WHERE formname = @iv_formname.
         IF sy-subrc <> 0.
@@ -332,6 +341,7 @@ CLASS zcl_abapgit_ortec_ssfo_cache IMPLEMENTATION.
 
     CLEAR es_serialization.
     TRY.
+        raise_if_test_fail( ).
         SELECT SINGLE payload FROM zaog_ssfo_cache INTO @lv_payload
           WHERE formname         = @iv_formname
             AND form_lang        = @iv_language
@@ -391,6 +401,7 @@ CLASS zcl_abapgit_ortec_ssfo_cache IMPLEMENTATION.
       RETURN.
     ENDIF.
     TRY.
+        raise_if_test_fail( ).
         ls_payload-payload_version  = c_payload_version.
         ls_payload-formname         = iv_formname.
         ls_payload-form_language    = iv_language.
@@ -429,6 +440,7 @@ CLASS zcl_abapgit_ortec_ssfo_cache IMPLEMENTATION.
     DATA lv_batch TYPE i.
 
     TRY.
+        raise_if_test_fail( ).
         SELECT SINGLE COUNT( * ) FROM zaog_ssfo_cache INTO @lv_count.
         SELECT SINGLE SUM( payload_size ) FROM zaog_ssfo_cache INTO @lv_total_bytes.
         WHILE ( lv_count > c_max_cache_rows OR lv_total_bytes > c_max_cache_total_bytes )
@@ -463,5 +475,15 @@ CLASS zcl_abapgit_ortec_ssfo_cache IMPLEMENTATION.
 
   METHOD get_timestamp.
     GET TIME STAMP FIELD rv_ts.
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail.
+    IF gv_test_fail_countdown <= 0.
+      RETURN.
+    ENDIF.
+    gv_test_fail_countdown = gv_test_fail_countdown - 1.
+    IF gv_test_fail_countdown = 0.
+      zcx_abapgit_exception=>raise( 'Simulated failure (unit test)' ).
+    ENDIF.
   ENDMETHOD.
 ENDCLASS.

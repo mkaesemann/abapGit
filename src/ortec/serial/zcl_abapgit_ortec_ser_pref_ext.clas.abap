@@ -516,6 +516,18 @@ CLASS zcl_abapgit_ortec_ser_pref_ext DEFINITION
     CLASS-DATA mt_tabl_extras TYPE ty_tabl_extras_cache_tt.
     CLASS-DATA mv_language TYPE spras.
 
+    "! Unit-test fault injection only (never set in production): force the
+    "! CATCH of PREPARE (whole prefetch dropped) resp. the TFDIR release gate
+    "! CATCH of PREPARE_FUGR. Set and reset by the local test classes.
+    CLASS-DATA gv_test_fail_prepare TYPE abap_bool.
+    CLASS-DATA gv_test_fail_tfdir TYPE abap_bool.
+
+    CLASS-METHODS raise_if_test_fail
+      IMPORTING
+        iv_fail TYPE abap_bool
+      RAISING
+        cx_sy_dynamic_osql_semantics.
+
     CLASS-METHODS collect_keys
       IMPORTING
         it_tadir TYPE zif_abapgit_definitions=>ty_tadir_tt
@@ -892,6 +904,7 @@ CLASS zcl_abapgit_ortec_ser_pref_ext IMPLEMENTATION.
         et_tabl  = lt_tabl ).
 
     TRY.
+        raise_if_test_fail( gv_test_fail_prepare ).
         prepare_dtel( lt_dtel ).
         prepare_doma(
           it_names         = lt_doma
@@ -1112,12 +1125,11 @@ CLASS zcl_abapgit_ortec_ser_pref_ext IMPLEMENTATION.
       WHERE spras = @mv_language
         AND area = @it_areas-table_line.
 
+    " every TLIBT row belongs to a pre-inserted area marker (FOR ALL ENTRIES
+    " on IT_AREAS); MODIFY TABLE only updates an existing key row
     LOOP AT lt_tlibt INTO DATA(ls_tlibt).
-      READ TABLE mt_fugr_areat ASSIGNING FIELD-SYMBOL(<ls_areat>)
-        WITH TABLE KEY area = ls_tlibt-area.
-      IF sy-subrc = 0.
-        <ls_areat>-areat = ls_tlibt-areat.
-      ENDIF.
+      MODIFY TABLE mt_fugr_areat FROM VALUE #( area  = ls_tlibt-area
+                                               areat = ls_tlibt-areat ).
     ENDLOOP.
 
     SELECT *
@@ -1167,19 +1179,20 @@ CLASS zcl_abapgit_ortec_ser_pref_ext IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_if_test_fail( gv_test_fail_tfdir ).
         SELECT funcname, rfcscope, rfcvers
           FROM ('TFDIR')
           FOR ALL ENTRIES IN @lt_funcnames
           WHERE funcname = @lt_funcnames-table_line
           INTO CORRESPONDING FIELDS OF TABLE @lt_tfdir.
+        " every TFDIR row belongs to a metadata row (FOR ALL ENTRIES on its
+        " keys); MODIFY TABLE only updates an existing key row
         LOOP AT lt_tfdir INTO DATA(ls_tfdir).
-          READ TABLE mt_fugr_func_meta ASSIGNING FIELD-SYMBOL(<ls_meta>)
-            WITH TABLE KEY funcname = ls_tfdir-funcname.
-          IF sy-subrc = 0.
-            <ls_meta>-rfcscope = ls_tfdir-rfcscope.
-            <ls_meta>-rfcvers  = ls_tfdir-rfcvers.
-            <ls_meta>-rfc_fields_valid = abap_true.
-          ENDIF.
+          MODIFY TABLE mt_fugr_func_meta FROM VALUE #( funcname         = ls_tfdir-funcname
+                                                       rfcscope         = ls_tfdir-rfcscope
+                                                       rfcvers          = ls_tfdir-rfcvers
+                                                       rfc_fields_valid = abap_true )
+            TRANSPORTING rfcscope rfcvers rfc_fields_valid.
         ENDLOOP.
       CATCH cx_sy_dynamic_osql_semantics.
         " release does not have RFCSCOPE/RFCVERS on TFDIR at all - every
@@ -1413,12 +1426,11 @@ CLASS zcl_abapgit_ortec_ser_pref_ext IMPLEMENTATION.
       FOR ALL ENTRIES IN @it_names
       WHERE tabname = @it_names-table_line.
 
+    " every TDDAT row belongs to a pre-inserted checked marker (FOR ALL
+    " ENTRIES on IT_NAMES); MODIFY TABLE only updates an existing key row
     LOOP AT lt_tddat INTO DATA(ls_tddat).
-      READ TABLE mt_tabl_extras ASSIGNING FIELD-SYMBOL(<ls_extras_upd>)
-        WITH TABLE KEY tabname = ls_tddat-tabname.
-      IF sy-subrc = 0.
-        <ls_extras_upd>-tddat = ls_tddat.
-      ENDIF.
+      MODIFY TABLE mt_tabl_extras FROM VALUE #( tabname = ls_tddat-tabname
+                                                tddat   = ls_tddat ).
     ENDLOOP.
   ENDMETHOD.
 
@@ -1575,9 +1587,6 @@ CLASS zcl_abapgit_ortec_ser_pref_ext IMPLEMENTATION.
            tran = lt_tran
            language = lv_language
       FROM DATA BUFFER iv_buffer.                       "#EC CI_SUBRC
-    IF sy-subrc <> 0.
-      RETURN.
-    ENDIF.
 
     " CLEAR first: a parallel RFC worker session can be reused across many
     " unrelated dispatches over its lifetime, and INSERT INTO a UNIQUE-keyed
@@ -1703,9 +1712,6 @@ CLASS zcl_abapgit_ortec_ser_pref_ext IMPLEMENTATION.
         zcx_abapgit_exception=>raise(
           |ORTEC DOMA/DTEL batch prefetch buffer is corrupt: { lx_import->get_text( ) }| ).
     ENDTRY.
-    IF sy-subrc <> 0.
-      zcx_abapgit_exception=>raise( 'ORTEC DOMA/DTEL batch prefetch buffer: IMPORT failed' ).
-    ENDIF.
 
     IF ls_hdr-wire_format_version <> 1.
       zcx_abapgit_exception=>raise(
@@ -1837,9 +1843,6 @@ CLASS zcl_abapgit_ortec_ser_pref_ext IMPLEMENTATION.
         zcx_abapgit_exception=>raise(
           |ORTEC TABL batch prefetch buffer is corrupt: { lx_import->get_text( ) }| ).
     ENDTRY.
-    IF sy-subrc <> 0.
-      zcx_abapgit_exception=>raise( 'ORTEC TABL batch prefetch buffer: IMPORT failed' ).
-    ENDIF.
 
     IF ls_hdr-wire_format_version <> 1.
       zcx_abapgit_exception=>raise(
@@ -2005,9 +2008,6 @@ CLASS zcl_abapgit_ortec_ser_pref_ext IMPLEMENTATION.
         zcx_abapgit_exception=>raise(
           |ORTEC PROG batch prefetch buffer is corrupt: { lx_import->get_text( ) }| ).
     ENDTRY.
-    IF sy-subrc <> 0.
-      zcx_abapgit_exception=>raise( 'ORTEC PROG batch prefetch buffer: IMPORT failed' ).
-    ENDIF.
 
     IF ls_hdr-wire_format_version <> 1.
       zcx_abapgit_exception=>raise(
@@ -2188,9 +2188,6 @@ CLASS zcl_abapgit_ortec_ser_pref_ext IMPLEMENTATION.
         zcx_abapgit_exception=>raise(
           |ORTEC FUGR batch prefetch buffer is corrupt: { lx_import->get_text( ) }| ).
     ENDTRY.
-    IF sy-subrc <> 0.
-      zcx_abapgit_exception=>raise( 'ORTEC FUGR batch prefetch buffer: IMPORT failed' ).
-    ENDIF.
 
     IF ls_hdr-wire_format_version <> 1.
       zcx_abapgit_exception=>raise(
@@ -2317,6 +2314,12 @@ CLASS zcl_abapgit_ortec_ser_pref_ext IMPLEMENTATION.
     CLEAR mt_fugr_areat.
     CLEAR mt_fugr_enlfdir.
     CLEAR mt_fugr_func_meta.
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail.
+    IF iv_fail = abap_true.
+      RAISE EXCEPTION TYPE cx_sy_dynamic_osql_semantics.
+    ENDIF.
   ENDMETHOD.
 
 ENDCLASS.

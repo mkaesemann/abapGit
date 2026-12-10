@@ -31,9 +31,19 @@ CLASS zcl_abapgit_blob_buffer DEFINITION
       IMPORTING i_branch_name TYPE string.
 
   PRIVATE SECTION.
+    " Unit test fault injection only; never set by production code
+    CLASS-DATA gv_test_fail_compression TYPE abap_bool.
+    CLASS-DATA gv_test_fail_digest TYPE abap_bool.
+
     CLASS-METHODS get_db_key
       IMPORTING is_branch       TYPE zcl_abapgit_blob_buffer=>ty_branch_key
       RETURNING VALUE(r_result) TYPE string.
+
+    CLASS-METHODS raise_if_test_fail_compression
+      RAISING cx_sy_compression_error.
+
+    CLASS-METHODS raise_if_test_fail_digest
+      RAISING cx_abap_message_digest.
 ENDCLASS.
 
 
@@ -90,6 +100,8 @@ CLASS zcl_abapgit_blob_buffer IMPLEMENTATION.
                         is_branch ).
 
     TRY.
+        raise_if_test_fail_compression( ).
+
         EXPORT commit = i_commit
                TO DATA BUFFER ls_key-data
                COMPRESSION ON.
@@ -126,6 +138,8 @@ CLASS zcl_abapgit_blob_buffer IMPLEMENTATION.
                 SEPARATED BY cl_abap_char_utilities=>horizontal_tab.
 
     TRY.
+        raise_if_test_fail_digest( ).
+
         cl_abap_message_digest=>calculate_hash_for_char(
           EXPORTING
             if_algorithm     = |SHA512|
@@ -139,5 +153,17 @@ CLASS zcl_abapgit_blob_buffer IMPLEMENTATION.
         CLEAR r_result.
     ENDTRY.
 
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_compression.
+    IF gv_test_fail_compression = abap_true.
+      RAISE EXCEPTION TYPE cx_sy_compression_error.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_digest.
+    IF gv_test_fail_digest = abap_true.
+      RAISE EXCEPTION TYPE cx_abap_message_digest.
+    ENDIF.
   ENDMETHOD.
 ENDCLASS.

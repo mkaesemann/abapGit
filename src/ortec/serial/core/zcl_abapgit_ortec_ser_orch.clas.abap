@@ -421,6 +421,29 @@ CLASS zcl_abapgit_ortec_ser_orch DEFINITION
     "! C_BATCH_RFC_TIMEOUT_S in production; ABAP Unit lowers it so the
     "! timeout path can be tested without waiting five minutes.
     CLASS-DATA mv_stall_timeout_s TYPE i VALUE c_batch_rfc_timeout_s.
+    "! ABAP Unit seam only: when not initial, DISPATCH_BATCH takes the
+    "! first entry as the SY-SUBRC of the asynchronous call instead of
+    "! issuing the real STARTING NEW TASK (no RFC from unit tests). Always
+    "! initial in production.
+    CLASS-DATA mt_test_dispatch_subrc TYPE STANDARD TABLE OF sy-subrc WITH EMPTY KEY.
+    "! Pause in seconds before DISPATCH_BATCH retries a RESOURCE_FAILURE.
+    "! Always 1 in production; ABAP Unit sets 0.
+    CLASS-DATA mv_resource_retry_wait_s TYPE i VALUE 1.
+    "! Real-byte admission limit used by BEFORE_DISPATCH. Always
+    "! C_MAX_ACTUAL_BATCH_BYTES in production; ABAP Unit lowers it so the
+    "! split path can be tested without manufacturing 12 MB buffers.
+    CLASS-DATA mv_max_actual_batch_bytes TYPE i VALUE c_max_actual_batch_bytes.
+    "! ABAP Unit fault injection only (always ABAP_FALSE in production):
+    "! run id generation fails in SERIALIZE.
+    CLASS-DATA mv_test_fail_uuid TYPE abap_bool.
+    "! ABAP Unit fault injection only (always ABAP_FALSE in production):
+    "! every ROUTE_TO_SEQUENTIAL_FALLBACK call raises.
+    CLASS-DATA mv_test_fail_fallback TYPE abap_bool.
+
+    CLASS-METHODS raise_if_test_fail_uuid
+      RAISING cx_uuid_error.
+    CLASS-METHODS raise_if_test_fail_fallback
+      RAISING zcx_abapgit_exception.
 
     "! Post-RECEIVE half of ON_END_OF_BATCH (result-set check, merge,
     "! zero-file guard, per-object failures, receive-failure bisection),
@@ -982,7 +1005,6 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
     DATA lt_batches         TYPE zcl_abapgit_ortec_ser_planner=>tt_batch.
     DATA lv_ready           TYPE i.
     DATA lv_wait_result     TYPE i.
-    DATA lv_use_ortec_prefetch TYPE abap_bool.
     DATA lv_expected_count  TYPE i.
     DATA lv_serial_stats_active TYPE abap_bool.
 
@@ -1003,23 +1025,21 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
     " process, so it stayed FALSE, PREPARE() was skipped, the batch buffers
     " were empty, and every worker object fell back to per-object DDIC reads.
     zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_true ).
-    lv_use_ortec_prefetch = abap_true.
     " Cache activation waits for the required live BRF+ invalidation proof.
     zcl_abapgit_ortec_git_switch=>set_fdt0_cache_active( abap_true ).
     zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( abap_true ).
-    IF lv_use_ortec_prefetch = abap_true.
-      zcl_abapgit_ortec_ser_pref=>prepare(
-        it_tadir    = it_tadir
-        iv_language = is_i18n_params-main_language ).
-      zcl_abapgit_ortec_ser_pref_ext=>prepare(
-        it_tadir    = it_tadir
-        iv_language = is_i18n_params-main_language ).
-      zcl_abapgit_ortec_ser_pref_oo=>prepare(
-        it_tadir    = it_tadir
-        iv_language = is_i18n_params-main_language ).
-    ENDIF.
+    zcl_abapgit_ortec_ser_pref=>prepare(
+      it_tadir    = it_tadir
+      iv_language = is_i18n_params-main_language ).
+    zcl_abapgit_ortec_ser_pref_ext=>prepare(
+      it_tadir    = it_tadir
+      iv_language = is_i18n_params-main_language ).
+    zcl_abapgit_ortec_ser_pref_oo=>prepare(
+      it_tadir    = it_tadir
+      iv_language = is_i18n_params-main_language ).
 
     TRY.
+        raise_if_test_fail_uuid( ).
         lv_run_id = cl_system_uuid=>create_uuid_x16_static( ).
       CATCH cx_uuid_error.
         " Correctness review DR-002 (serialization_slice_3_dtel_doma_
@@ -1027,11 +1047,9 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
         " nothing for DISCARD_RUN_STATE to clean up, but the providers
         " were already PREPARE()'d above - CLEAR them here too, not only
         " on the run-established failure path below.
-        IF lv_use_ortec_prefetch = abap_true.
-          zcl_abapgit_ortec_ser_pref=>clear( ).
-          zcl_abapgit_ortec_ser_pref_ext=>clear( ).
-          zcl_abapgit_ortec_ser_pref_oo=>clear( ).
-        ENDIF.
+        zcl_abapgit_ortec_ser_pref=>clear( ).
+        zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+        zcl_abapgit_ortec_ser_pref_oo=>clear( ).
         zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_false ).
         zcl_abapgit_ortec_git_switch=>set_fdt0_cache_active( abap_false ).
         zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( abap_false ).
@@ -1060,17 +1078,18 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
         route_to_sequential_fallback( iv_run_id = lv_run_id it_object_keys = ls_partition-forced_seq ).
         report_progress( lv_run_id ).
 
-        IF <ls_ctx> IS ASSIGNED.
-          LOOP AT ls_partition-eligible INTO DATA(ls_key).
-            DATA(ls_estimate) = zcl_abapgit_ortec_ser_cost=>get_estimate(
-              iv_obj_type = ls_key-object
-              it_ewma     = <ls_ctx>-ewma ).
-            APPEND VALUE #( tadir      = ls_key
-                             est_ms     = ls_estimate-est_ms
-                             est_bytes  = ls_estimate-est_bytes
-                             est_source = ls_estimate-est_source ) TO lt_work_items.
-          ENDLOOP.
-        ENDIF.
+        " <LS_CTX> is always assigned here: it points to the row inserted
+        " above, and only PURGE_RUN_STATE/DISCARD_RUN_STATE (called below)
+        " ever delete run contexts.
+        LOOP AT ls_partition-eligible INTO DATA(ls_key).
+          DATA(ls_estimate) = zcl_abapgit_ortec_ser_cost=>get_estimate(
+            iv_obj_type = ls_key-object
+            it_ewma     = <ls_ctx>-ewma ).
+          APPEND VALUE #( tadir      = ls_key
+                           est_ms     = ls_estimate-est_ms
+                           est_bytes  = ls_estimate-est_bytes
+                           est_source = ls_estimate-est_source ) TO lt_work_items.
+        ENDLOOP.
 
         lt_batches = zcl_abapgit_ortec_ser_planner=>build_initial_batches(
           it_work_items   = lt_work_items
@@ -1090,34 +1109,28 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
                               it_object_keys = lt_keys
                               iv_attempt     = 1
                               iv_batch_id    = lv_batch_id ).
-          ELSEIF <ls_ctx> IS ASSIGNED.
+          ELSE.
             APPEND ls_batch TO <ls_ctx>-queue.
           ENDIF.
         ENDLOOP.
 
-        IF <ls_ctx> IS ASSIGNED.
-          <ls_ctx>-batch_seq = lines( lt_batches ).
-        ENDIF.
+        <ls_ctx>-batch_seq = lines( lt_batches ).
 
         lv_wait_result = wait_for_run_completion( lv_run_id ).
         assert_successful_run( iv_run_id = lv_run_id iv_wait_result = lv_wait_result ).
 
-        IF <ls_ctx> IS ASSIGNED.
-          rt_files = <ls_ctx>-files.
-          IF <ls_ctx>-ii_progress IS BOUND.
-            TRY.
-                <ls_ctx>-ii_progress->off( ).
-              CATCH zcx_abapgit_exception ##NO_HANDLER.
-            ENDTRY.
-          ENDIF.
+        rt_files = <ls_ctx>-files.
+        IF <ls_ctx>-ii_progress IS BOUND.
+          TRY.
+              <ls_ctx>-ii_progress->off( ).
+            CATCH zcx_abapgit_exception ##NO_HANDLER.
+          ENDTRY.
         ENDIF.
         report_serial_stats( lv_serial_stats_active ).
         purge_run_state( lv_run_id ).
-        IF lv_use_ortec_prefetch = abap_true.
-          zcl_abapgit_ortec_ser_pref=>clear( ).
-          zcl_abapgit_ortec_ser_pref_ext=>clear( ).
-          zcl_abapgit_ortec_ser_pref_oo=>clear( ).
-        ENDIF.
+        zcl_abapgit_ortec_ser_pref=>clear( ).
+        zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+        zcl_abapgit_ortec_ser_pref_oo=>clear( ).
         zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_false ).
         zcl_abapgit_ortec_git_switch=>set_fdt0_cache_active( abap_false ).
         zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( abap_false ).
@@ -1130,11 +1143,9 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
           ENDTRY.
         ENDIF.
         discard_run_state( lv_run_id ).
-        IF lv_use_ortec_prefetch = abap_true.
-          zcl_abapgit_ortec_ser_pref=>clear( ).
-          zcl_abapgit_ortec_ser_pref_ext=>clear( ).
-          zcl_abapgit_ortec_ser_pref_oo=>clear( ).
-        ENDIF.
+        zcl_abapgit_ortec_ser_pref=>clear( ).
+        zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+        zcl_abapgit_ortec_ser_pref_oo=>clear( ).
         zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_false ).
         zcl_abapgit_ortec_git_switch=>set_fdt0_cache_active( abap_false ).
         zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( abap_false ).
@@ -1489,9 +1500,6 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
             cx_sy_conversion_codepage.
         RETURN.
     ENDTRY.
-    IF sy-subrc <> 0.
-      RETURN.
-    ENDIF.
 
     " SER-SLICE-3 parity incident fix (serialization_slice_3_dtel_doma_
     " parity.md, AR-3-003): guard against a genuine metadata/payload
@@ -1622,7 +1630,7 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
       iv_buffer_prog     = lv_prefetch_buffer_prog
       iv_buffer_fugr     = lv_prefetch_buffer_fugr ).
 
-    IF lv_actual_bytes > c_max_actual_batch_bytes AND lines( it_object_keys ) > 1.
+    IF lv_actual_bytes > mv_max_actual_batch_bytes AND lines( it_object_keys ) > 1.
       IF split_depth_at_cap( iv_split_depth ) = abap_true.
         route_to_sequential_fallback( iv_run_id = iv_run_id it_object_keys = it_object_keys ).
         RETURN.
@@ -1732,46 +1740,51 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
     <ls_ctx>-in_flight = <ls_ctx>-in_flight + 1.
 
     DO.
-      CALL FUNCTION 'Z_ABAPGIT_ORTEC_SER_BATCH'
-        STARTING NEW TASK lv_task_name
-        DESTINATION IN GROUP <ls_ctx>-iv_group
-        CALLING zcl_abapgit_ortec_ser_orch=>on_end_of_batch ON END OF TASK
-        EXPORTING
-          iv_batch_id                 = iv_batch_id
-          iv_attempt                  = iv_attempt
-          iv_abap_language_vers       = space
-          iv_language                 = <ls_ctx>-is_i18n_params-main_language
-          iv_path                     = ''
-          iv_main_language_only       = <ls_ctx>-is_i18n_params-main_language_only
-          iv_suppress_po_comments     = <ls_ctx>-is_i18n_params-suppress_po_comments
-          iv_use_lxe                  = <ls_ctx>-is_i18n_params-use_lxe
-          it_translation_langs        = <ls_ctx>-is_i18n_params-translation_languages
-          it_tadir                    = lt_rfc_tadir
-          iv_prefetch_buffer          = iv_prefetch_buffer
-          iv_prefetch_buffer_ext      = iv_prefetch_buffer_ext
-          iv_prefetch_buffer_oo       = iv_prefetch_buffer_oo
-          iv_prefetch_buffer_dd       = iv_prefetch_buffer_dd
-          iv_prefetch_buffer_oo_batch = iv_prefetch_buffer_oo_batch
-          iv_prefetch_buffer_msag     = iv_prefetch_buffer_msag
-          iv_prefetch_buffer_tabl     = iv_prefetch_buffer_tabl
-          iv_prefetch_buffer_prog     = iv_prefetch_buffer_prog
-          iv_prefetch_buffer_fugr     = iv_prefetch_buffer_fugr
-          iv_fdt0_cache_active        = zcl_abapgit_ortec_git_switch=>is_fdt0_cache_active( )
-          iv_ssfo_cache_active        = zcl_abapgit_ortec_git_switch=>is_ssfo_cache_active( )
-          iv_input_row_count          = lines( it_object_keys )
-          iv_input_version            = 1
-        EXCEPTIONS
-          system_failure              = 1 MESSAGE lv_msg
-          communication_failure       = 2 MESSAGE lv_msg
-          resource_failure            = 3
-          OTHERS                      = 4.
-      lv_subrc = sy-subrc.
+      IF mt_test_dispatch_subrc IS NOT INITIAL.
+        lv_subrc = mt_test_dispatch_subrc[ 1 ].
+        DELETE mt_test_dispatch_subrc INDEX 1.
+      ELSE.
+        CALL FUNCTION 'Z_ABAPGIT_ORTEC_SER_BATCH'
+          STARTING NEW TASK lv_task_name
+          DESTINATION IN GROUP <ls_ctx>-iv_group
+          CALLING zcl_abapgit_ortec_ser_orch=>on_end_of_batch ON END OF TASK
+          EXPORTING
+            iv_batch_id                 = iv_batch_id
+            iv_attempt                  = iv_attempt
+            iv_abap_language_vers       = space
+            iv_language                 = <ls_ctx>-is_i18n_params-main_language
+            iv_path                     = ''
+            iv_main_language_only       = <ls_ctx>-is_i18n_params-main_language_only
+            iv_suppress_po_comments     = <ls_ctx>-is_i18n_params-suppress_po_comments
+            iv_use_lxe                  = <ls_ctx>-is_i18n_params-use_lxe
+            it_translation_langs        = <ls_ctx>-is_i18n_params-translation_languages
+            it_tadir                    = lt_rfc_tadir
+            iv_prefetch_buffer          = iv_prefetch_buffer
+            iv_prefetch_buffer_ext      = iv_prefetch_buffer_ext
+            iv_prefetch_buffer_oo       = iv_prefetch_buffer_oo
+            iv_prefetch_buffer_dd       = iv_prefetch_buffer_dd
+            iv_prefetch_buffer_oo_batch = iv_prefetch_buffer_oo_batch
+            iv_prefetch_buffer_msag     = iv_prefetch_buffer_msag
+            iv_prefetch_buffer_tabl     = iv_prefetch_buffer_tabl
+            iv_prefetch_buffer_prog     = iv_prefetch_buffer_prog
+            iv_prefetch_buffer_fugr     = iv_prefetch_buffer_fugr
+            iv_fdt0_cache_active        = zcl_abapgit_ortec_git_switch=>is_fdt0_cache_active( )
+            iv_ssfo_cache_active        = zcl_abapgit_ortec_git_switch=>is_ssfo_cache_active( )
+            iv_input_row_count          = lines( it_object_keys )
+            iv_input_version            = 1
+          EXCEPTIONS
+            system_failure              = 1 MESSAGE lv_msg
+            communication_failure       = 2 MESSAGE lv_msg
+            resource_failure            = 3
+            OTHERS                      = 4.
+        lv_subrc = sy-subrc.
+      ENDIF.
       IF lv_subrc = 3.
         lv_retries = lv_retries + 1.
         IF lv_retries > 5.
           EXIT.
         ENDIF.
-        WAIT UP TO 1 SECONDS.
+        WAIT UP TO mv_resource_retry_wait_s SECONDS.
         CONTINUE.
       ENDIF.
       EXIT.
@@ -1783,6 +1796,20 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
       DELETE mt_dispatch WHERE task_name = lv_task_name.
       release_in_flight_budget( iv_run_id ).
       route_to_sequential_fallback( iv_run_id = iv_run_id it_object_keys = it_object_keys ).
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD raise_if_test_fail_uuid.
+    IF mv_test_fail_uuid = abap_true.
+      RAISE EXCEPTION TYPE cx_uuid_error.
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD raise_if_test_fail_fallback.
+    IF mv_test_fail_fallback = abap_true.
+      zcx_abapgit_exception=>raise( 'ORTEC test seam: sequential fallback failed' ).
     ENDIF.
   ENDMETHOD.
 
@@ -1936,6 +1963,8 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
   METHOD route_to_sequential_fallback.
     DATA ls_item       TYPE zif_abapgit_definitions=>ty_item.
     DATA ls_i18n_params TYPE zif_abapgit_definitions=>ty_i18n_params.
+
+    raise_if_test_fail_fallback( ).
 
     ASSIGN mt_run_context[ run_id = iv_run_id ] TO FIELD-SYMBOL(<ls_ctx>).
     IF sy-subrc <> 0.

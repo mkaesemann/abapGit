@@ -77,6 +77,23 @@ CLASS ltcl_ssfo_cache DEFINITION FINAL FOR TESTING
     METHODS signature_byte_cap FOR TESTING.
     "! No signature (row cap): the form is serialized normally, never cached.
     METHODS no_signature_not_cached FOR TESTING RAISING zcx_abapgit_exception.
+    "! Unknown form: either the enqueue raises or the language falls back
+    "! to the logon language.
+    METHODS language_of_unknown_form FOR TESTING.
+    "! Simulated runtime errors (GV_TEST_FAIL_COUNTDOWN) are swallowed by
+    "! each helper and turn into "no hash", "no signature", "miss", "no row".
+    METHODS fail_context_hash FOR TESTING.
+    METHODS fail_signature FOR TESTING.
+    METHODS fail_try_read_is_miss FOR TESTING.
+    METHODS fail_store_writes_nothing FOR TESTING.
+    METHODS fail_purge_is_silent FOR TESTING.
+    "! Failure before the lookup: the form is serialized normally, no row.
+    METHODS serialize_fail_lookup FOR TESTING RAISING zcx_abapgit_exception.
+    "! Failure in the publish pass (5th check): result returned, no row.
+    METHODS serialize_fail_publish FOR TESTING RAISING zcx_abapgit_exception.
+    "! Signature changing between lookup and publish (7th check makes the
+    "! publish signature empty): the result is not stored.
+    METHODS serialize_publish_mismatch FOR TESTING RAISING zcx_abapgit_exception.
 ENDCLASS.
 
 
@@ -94,6 +111,7 @@ CLASS ltcl_ssfo_cache IMPLEMENTATION.
   METHOD teardown.
     zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_rows = zcl_abapgit_ortec_ssfo_cache=>c_max_signature_rows.
     zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_bytes = zcl_abapgit_ortec_ssfo_cache=>c_max_signature_bytes.
+    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 0.
     cleanup( ).
     zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( mv_active ).
   ENDMETHOD.
@@ -570,6 +588,116 @@ CLASS ltcl_ssfo_cache IMPLEMENTATION.
 
     cl_abap_unit_assert=>assert_not_initial( ls_result-files ).
     cl_abap_unit_assert=>assert_equals( act = row_count( c_real_form ) exp = 0 ).
+  ENDMETHOD.
+
+  METHOD language_of_unknown_form.
+    DATA lo_form TYPE REF TO cl_ssf_fb_smart_form.
+    DATA lv_language TYPE sylangu.
+
+    TRY.
+        zcl_abapgit_ortec_ssfo_cache=>resolve_effective_language(
+          EXPORTING iv_formname = c_test_form
+          IMPORTING eo_form     = lo_form
+                    ev_language = lv_language ).
+        lo_form->dequeue( formname = c_test_form ).
+        cl_abap_unit_assert=>assert_not_initial( lv_language ).
+      CATCH cx_ssf_fb.
+        cl_abap_unit_assert=>assert_initial( lv_language ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD fail_context_hash.
+    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 1.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ssfo_cache=>compute_context_hash(
+      is_item        = test_item( )
+      is_i18n_params = i18n( )
+      iv_language    = 'E' ) ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown exp = 0 ).
+  ENDMETHOD.
+
+  METHOD fail_signature.
+    skip_without_real_form( ).
+    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 1.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ssfo_cache=>compute_active_signature(
+      iv_formname = c_real_form
+      iv_language = 'D' ) ).
+  ENDMETHOD.
+
+  METHOD fail_try_read_is_miss.
+    store_test_row( one_file( CONV xstring( '414243' ) ) ).
+    cl_abap_unit_assert=>assert_equals( act = row_count( c_test_form ) exp = 1 ).
+
+    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 1.
+    cl_abap_unit_assert=>assert_false( read_test_row( ) ).
+    cl_abap_unit_assert=>assert_equals( act = row_count( c_test_form ) exp = 1 ).
+
+    " Without the simulated failure the same row is a hit
+    cl_abap_unit_assert=>assert_true( read_test_row( ) ).
+  ENDMETHOD.
+
+  METHOD fail_store_writes_nothing.
+    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 1.
+
+    store_test_row( one_file( CONV xstring( '414243' ) ) ).
+
+    cl_abap_unit_assert=>assert_equals( act = row_count( c_test_form ) exp = 0 ).
+  ENDMETHOD.
+
+  METHOD fail_purge_is_silent.
+    DATA lv_before TYPE i.
+    DATA lv_after TYPE i.
+
+    SELECT COUNT( * ) FROM zaog_ssfo_cache INTO @lv_before.
+    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 1.
+
+    zcl_abapgit_ortec_ssfo_cache=>purge_to_limits( ).
+
+    SELECT COUNT( * ) FROM zaog_ssfo_cache INTO @lv_after.
+    cl_abap_unit_assert=>assert_equals( act = lv_after exp = lv_before ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown exp = 0 ).
+  ENDMETHOD.
+
+  METHOD serialize_fail_lookup.
+    skip_without_real_form( ).
+    zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( abap_true ).
+    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 1.
+
+    DATA(ls_result) = zcl_abapgit_ortec_ssfo_cache=>serialize(
+      is_item        = VALUE #( obj_type = 'SSFO' obj_name = c_real_form )
+      is_i18n_params = i18n( ) ).
+
+    cl_abap_unit_assert=>assert_not_initial( ls_result-files ).
+    cl_abap_unit_assert=>assert_equals( act = row_count( c_real_form ) exp = 0 ).
+  ENDMETHOD.
+
+  METHOD serialize_fail_publish.
+    skip_without_real_form( ).
+    zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( abap_true ).
+    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 5.
+
+    DATA(ls_result) = zcl_abapgit_ortec_ssfo_cache=>serialize(
+      is_item        = VALUE #( obj_type = 'SSFO' obj_name = c_real_form )
+      is_i18n_params = i18n( ) ).
+
+    cl_abap_unit_assert=>assert_not_initial( ls_result-files ).
+    cl_abap_unit_assert=>assert_equals( act = row_count( c_real_form ) exp = 0 ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown exp = 0 ).
+  ENDMETHOD.
+
+  METHOD serialize_publish_mismatch.
+    skip_without_real_form( ).
+    zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( abap_true ).
+    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 7.
+
+    DATA(ls_result) = zcl_abapgit_ortec_ssfo_cache=>serialize(
+      is_item        = VALUE #( obj_type = 'SSFO' obj_name = c_real_form )
+      is_i18n_params = i18n( ) ).
+
+    cl_abap_unit_assert=>assert_not_initial( ls_result-files ).
+    cl_abap_unit_assert=>assert_equals( act = row_count( c_real_form ) exp = 0 ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown exp = 0 ).
   ENDMETHOD.
 
 ENDCLASS.
