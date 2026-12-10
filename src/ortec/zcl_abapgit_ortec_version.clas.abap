@@ -11,7 +11,7 @@ CLASS zcl_abapgit_ortec_version DEFINITION
 
   PUBLIC SECTION.
     "! ORTEC extension version (major.minor.patch), independent of the upstream version.
-    CONSTANTS c_ortec_version TYPE string VALUE '1.0.0' ##NO_TEXT.
+    CONSTANTS c_ortec_version TYPE string VALUE '1.0.1' ##NO_TEXT.
 
     "! Version for display, e.g. 1.134.0+ortec.1.0.0
     CLASS-METHODS get_display_version

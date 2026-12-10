@@ -42,4 +42,4 @@ upstream commit into it (keeps the ORTEC history; hook conflicts are resolved on
 | Upstream base | Upstream commit | ORTEC releases |
 |---|---|---|
 | 1.133.x | `dd6d775e` (= `v1.133.0` + 57 commits, contained in `v1.134.0`) | 1.0.0 `75fa8d9c` (`ortec/abapgit_1_133`), 1.1.0 `b4f41e38` (`ortec/abapgit_1_133-optimized`), 2.0.0 (`ortec/release/1.133.x`, rework with persistent git object store and adaptive serialization) |
-| 1.134.x | `7224e7c4` (= `v1.134.0` + 220 commits, upstream `main`) | 1.0.0 (`ortec/release/1.134.x`, merge of 1.133.x ORTEC 2.0.0 with upstream) |
+| 1.134.x | `7224e7c4` (= `v1.134.0` + 220 commits, upstream `main`) | 1.0.0 (`ortec/release/1.134.x`, merge of 1.133.x ORTEC 2.0.0 with upstream), 1.0.1 (bug fixes from the post-merge review, removal of unused ORTEC classes, stable SOTR/SOTS order) |
