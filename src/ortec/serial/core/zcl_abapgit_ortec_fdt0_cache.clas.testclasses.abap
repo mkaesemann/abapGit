@@ -1,9 +1,12 @@
 CLASS ltcl_fdt0_cache DEFINITION DEFERRED.
-CLASS zcl_abapgit_ortec_fdt0_cache DEFINITION LOCAL FRIENDS ltcl_fdt0_cache.
+CLASS ltcl_fdt0_signature DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_fdt0_cache DEFINITION LOCAL FRIENDS ltcl_fdt0_cache ltcl_fdt0_signature.
 
-"! Tests write only rows for the dedicated fake application id
-"! C_TEST_APP and for the SAP standard application C_REAL_APP_NAME (not
-"! part of any abapGit repository); both are removed in SETUP/TEARDOWN.
+"! ZAOG_FDT_CACHE is replaced by an ABAP SQL test double, so no test reads
+"! or writes live cache rows. The end-to-end tests still serialize the SAP
+"! standard BRF+ application C_REAL_APP_NAME through the standard serializer
+"! (BRF+ API, read-only); FDT_ADMN_0000S is not doubled here because that
+"! API reads it too.
 CLASS ltcl_fdt0_cache DEFINITION FINAL FOR TESTING
   DURATION SHORT
   RISK LEVEL HARMLESS.
@@ -12,12 +15,15 @@ CLASS ltcl_fdt0_cache DEFINITION FINAL FOR TESTING
     CONSTANTS c_test_app TYPE zaog_fdt_cache-application_id VALUE 'ZAOGTEST00000000000000000000FDT0'.
     CONSTANTS c_real_app_name TYPE sobj_name VALUE 'FIJP_MASK_MY_NUMBER'.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
     DATA mv_active TYPE abap_bool.
     DATA mv_real_app TYPE zaog_fdt_cache-application_id.
 
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
-    METHODS cleanup.
     METHODS i18n
       RETURNING VALUE(ro_params) TYPE REF TO zcl_abapgit_i18n_params.
     METHODS one_file
@@ -33,9 +39,6 @@ CLASS ltcl_fdt0_cache DEFINITION FINAL FOR TESTING
     "! First call misses and stores, second call is served from the cache
     "! with an identical result.
     METHODS real_app_miss_then_hit FOR TESTING RAISING zcx_abapgit_exception.
-    METHODS resolve_known_and_unknown FOR TESTING.
-    METHODS signature_empty_graph FOR TESTING.
-    METHODS signature_is_stable FOR TESTING.
     METHODS read_missing_row FOR TESTING.
     "! A payload that cannot be IMPORTed is deleted and reported as a miss.
     METHODS read_corrupt_row_self_heals FOR TESTING.
@@ -59,23 +62,23 @@ ENDCLASS.
 
 CLASS ltcl_fdt0_cache IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZAOG_FDT_CACHE' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
+    gi_environment->clear_doubles( ).
     mv_active = zcl_abapgit_ortec_git_switch=>is_fdt0_cache_active( ).
     mv_real_app = zcl_abapgit_ortec_fdt0_cache=>resolve_application_id( c_real_app_name ).
-    cleanup( ).
   ENDMETHOD.
 
   METHOD teardown.
     zcl_abapgit_ortec_fdt0_cache=>gv_max_signature_rows = zcl_abapgit_ortec_fdt0_cache=>c_max_signature_rows.
-    cleanup( ).
     zcl_abapgit_ortec_git_switch=>set_fdt0_cache_active( mv_active ).
-  ENDMETHOD.
-
-  METHOD cleanup.
-    DELETE FROM zaog_fdt_cache WHERE application_id = @c_test_app.
-    IF mv_real_app IS NOT INITIAL.
-      DELETE FROM zaog_fdt_cache WHERE application_id = @mv_real_app.
-    ENDIF.
   ENDMETHOD.
 
   METHOD i18n.
@@ -142,32 +145,6 @@ CLASS ltcl_fdt0_cache IMPLEMENTATION.
 
     DATA(ls_second) = zcl_abapgit_ortec_fdt0_cache=>serialize( is_item = ls_item io_i18n_params = i18n( ) ).
     cl_abap_unit_assert=>assert_equals( act = ls_second exp = ls_first ).
-  ENDMETHOD.
-
-  METHOD resolve_known_and_unknown.
-    cl_abap_unit_assert=>assert_initial(
-      zcl_abapgit_ortec_fdt0_cache=>resolve_application_id( 'ZAOG_TEST_NO_SUCH_APPLICATION' ) ).
-    IF mv_real_app IS NOT INITIAL.
-      cl_abap_unit_assert=>assert_equals(
-        act = zcl_abapgit_ortec_fdt0_cache=>resolve_application_id( c_real_app_name )
-        exp = mv_real_app ).
-    ENDIF.
-  ENDMETHOD.
-
-  METHOD signature_empty_graph.
-    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fdt0_cache=>compute_signature( c_test_app ) ).
-  ENDMETHOD.
-
-  METHOD signature_is_stable.
-    IF mv_real_app IS INITIAL.
-      cl_abap_unit_assert=>skip( |BRF+ application { c_real_app_name } not available| ).
-    ENDIF.
-    DATA(lv_sig) = zcl_abapgit_ortec_fdt0_cache=>compute_signature( mv_real_app ).
-    cl_abap_unit_assert=>assert_equals( act = strlen( lv_sig ) exp = 40 ).
-    cl_abap_unit_assert=>assert_equals( act = to_upper( lv_sig ) exp = lv_sig ).
-    cl_abap_unit_assert=>assert_equals(
-      act = zcl_abapgit_ortec_fdt0_cache=>compute_signature( mv_real_app )
-      exp = lv_sig ).
   ENDMETHOD.
 
   METHOD read_missing_row.
@@ -363,6 +340,120 @@ CLASS ltcl_fdt0_cache IMPLEMENTATION.
 
     cl_abap_unit_assert=>assert_not_initial( ls_result-files ).
     cl_abap_unit_assert=>assert_equals( act = row_count( mv_real_app ) exp = 0 ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+
+"! Application lookup and graph signature against a test double of
+"! FDT_ADMN_0000S: the fixture graph is fully controlled, no live BRF+ rows.
+CLASS ltcl_fdt0_signature DEFINITION FINAL FOR TESTING
+  DURATION SHORT
+  RISK LEVEL HARMLESS.
+
+  PRIVATE SECTION.
+    CONSTANTS c_app_id TYPE fdt_admn_0000s-application_id VALUE 'ZAOGTEST0000000000000000000APP01'.
+    CONSTANTS c_app_name TYPE sobj_name VALUE 'ZAOG_TEST_FDT0_APPLICATION'.
+
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+    METHODS setup.
+    METHODS teardown.
+
+    "! Application row plus two owned objects of the fixture application.
+    METHODS insert_graph
+      IMPORTING iv_version TYPE fdt_admn_0000s-version DEFAULT '000001'.
+
+    METHODS resolve_known_and_unknown FOR TESTING.
+    METHODS signature_empty_graph FOR TESTING.
+    METHODS signature_is_stable FOR TESTING.
+    "! A changed admin row (new version) yields a different signature.
+    METHODS signature_tracks_changes FOR TESTING.
+    "! A graph above the row cap yields no signature.
+    METHODS signature_oversized_graph FOR TESTING.
+ENDCLASS.
+
+
+CLASS ltcl_fdt0_signature IMPLEMENTATION.
+
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #( ( 'FDT_ADMN_0000S' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    zcl_abapgit_ortec_fdt0_cache=>gv_max_signature_rows = zcl_abapgit_ortec_fdt0_cache=>c_max_signature_rows.
+  ENDMETHOD.
+
+  METHOD insert_graph.
+    DATA lt_rows TYPE STANDARD TABLE OF fdt_admn_0000s WITH DEFAULT KEY.
+
+    APPEND VALUE #( id = c_app_id application_id = c_app_id object_type = 'AP'
+                    name = c_app_name version = iv_version ) TO lt_rows.
+    APPEND VALUE #( id = 'ZAOGTEST0000000000000000000OBJ01' application_id = c_app_id
+                    object_type = 'EX' name = 'ZAOG_TEST_EXPR' version = iv_version ) TO lt_rows.
+    APPEND VALUE #( id = 'ZAOGTEST0000000000000000000OBJ02' application_id = c_app_id
+                    object_type = 'DO' name = 'ZAOG_TEST_DATA' version = '000001' ) TO lt_rows.
+    gi_environment->insert_test_data( lt_rows ).
+  ENDMETHOD.
+
+  METHOD resolve_known_and_unknown.
+    insert_graph( ).
+
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_fdt0_cache=>resolve_application_id( 'ZAOG_TEST_NO_SUCH_APPLICATION' ) ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_fdt0_cache=>resolve_application_id( c_app_name )
+      exp = c_app_id ).
+    " Only application rows (object type AP) are resolved.
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_fdt0_cache=>resolve_application_id( 'ZAOG_TEST_EXPR' ) ).
+  ENDMETHOD.
+
+  METHOD signature_empty_graph.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fdt0_cache=>compute_signature( c_app_id ) ).
+  ENDMETHOD.
+
+  METHOD signature_is_stable.
+    insert_graph( ).
+
+    DATA(lv_sig) = zcl_abapgit_ortec_fdt0_cache=>compute_signature( c_app_id ).
+    cl_abap_unit_assert=>assert_equals( act = strlen( lv_sig ) exp = 40 ).
+    cl_abap_unit_assert=>assert_equals( act = to_upper( lv_sig ) exp = lv_sig ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_fdt0_cache=>compute_signature( c_app_id )
+      exp = lv_sig ).
+  ENDMETHOD.
+
+  METHOD signature_tracks_changes.
+    insert_graph( ).
+    DATA(lv_before) = zcl_abapgit_ortec_fdt0_cache=>compute_signature( c_app_id ).
+
+    gi_environment->clear_doubles( ).
+    insert_graph( '000002' ).
+    DATA(lv_after) = zcl_abapgit_ortec_fdt0_cache=>compute_signature( c_app_id ).
+
+    cl_abap_unit_assert=>assert_not_initial( lv_after ).
+    cl_abap_unit_assert=>assert_differs( act = lv_after exp = lv_before ).
+  ENDMETHOD.
+
+  METHOD signature_oversized_graph.
+    insert_graph( ).
+    zcl_abapgit_ortec_fdt0_cache=>gv_max_signature_rows = 2.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fdt0_cache=>compute_signature( c_app_id ) ).
+
+    zcl_abapgit_ortec_fdt0_cache=>gv_max_signature_rows = 3.
+    cl_abap_unit_assert=>assert_not_initial( zcl_abapgit_ortec_fdt0_cache=>compute_signature( c_app_id ) ).
   ENDMETHOD.
 
 ENDCLASS.
