@@ -624,9 +624,9 @@ CLASS ltcl_determine_max_processes IMPLEMENTATION.
 
     when_determine_max_processes( ).
 
-    " Adapted: cap now comes from current logic (Amdahl/work-process limits), not user sessions.
-    " then_we_shd_have_n_processes( 10 ). " Legacy expectation when available sessions capped max processes.
-    then_we_shd_have_n_processes( 32 ).
+    " ORTEC: the user session cap is disabled in DETERMINE_MAX_PROCESSES (more than 16 processes
+    " wanted) and the thread cap is 50, so 50 free work processes minus one give 49 (upstream: 10).
+    then_we_shd_have_n_processes( 49 ).
 
   ENDMETHOD.
 
