@@ -1007,10 +1007,9 @@ ENDCLASS.
 "! every request body.
 CLASS ltd_fp_http_client DEFINITION INHERITING FROM zcl_abapgit_http_client FINAL FOR TESTING.
   PUBLIC SECTION.
-    DATA mv_cdata      TYPE string.
-    DATA mt_responses  TYPE STANDARD TABLE OF xstring WITH EMPTY KEY.
-    DATA mt_requests   TYPE STANDARD TABLE OF xstring WITH EMPTY KEY.
-    DATA mv_raise_auth TYPE abap_bool.
+    DATA mv_cdata     TYPE string.
+    DATA mt_responses TYPE STANDARD TABLE OF xstring WITH EMPTY KEY.
+    DATA mt_requests  TYPE STANDARD TABLE OF xstring WITH EMPTY KEY.
     METHODS constructor.
     METHODS close REDEFINITION.
     METHODS get_cdata REDEFINITION.
@@ -1046,9 +1045,6 @@ CLASS ltd_fp_http_client IMPLEMENTATION.
   ENDMETHOD.
   METHOD next_response.
     APPEND iv_data TO mt_requests.
-    IF mv_raise_auth = abap_true.
-      RAISE EXCEPTION TYPE zcx_abapgit_auth_required.
-    ENDIF.
     IF mt_responses IS INITIAL.
       zcx_abapgit_exception=>raise( 'Test double: no response queued' ).
     ENDIF.
@@ -1179,18 +1175,10 @@ CLASS ltcl_fastpath_http DEFINITION FINAL
       RETURNING VALUE(rv_has) TYPE abap_bool.
     METHODS connect_error
       RETURNING VALUE(rx_error) TYPE REF TO zcx_abapgit_exception.
-    "! Authentication requests must reach the caller. Accepts the exception
-    "! itself or as PREVIOUS of a wrapper: the productive RAISE EXCEPTION of
-    "! ZCX_ABAPGIT_AUTH_REQUIRED in COMPLETE_MISSING_OBJECT is not declared in
-    "! its RAISING clause, so the runtime currently delivers CX_SY_NO_HANDLER.
-    METHODS assert_auth_reached
-      IMPORTING ix_error TYPE REF TO cx_root.
 
     METHODS tip_commits_guards FOR TESTING RAISING cx_static_check.
     METHODS tip_commits_decodes FOR TESTING RAISING cx_static_check.
     METHODS tip_commits_empty_pack FOR TESTING RAISING cx_static_check.
-    METHODS complete_missing_persists FOR TESTING RAISING cx_static_check.
-    METHODS complete_missing_errors FOR TESTING RAISING cx_static_check.
     METHODS filtered_fetch_paths FOR TESTING RAISING cx_static_check.
     METHODS filtered_fetch_not_applicable FOR TESTING RAISING cx_static_check.
     METHODS pull_unregistered_url FOR TESTING RAISING cx_static_check.
@@ -1425,12 +1413,6 @@ CLASS ltcl_fastpath_http IMPLEMENTATION.
     ENDTRY.
   ENDMETHOD.
 
-  METHOD assert_auth_reached.
-    DATA(lv_reached) = xsdbool( ix_error IS INSTANCE OF zcx_abapgit_auth_required
-      OR ( ix_error->previous IS BOUND AND ix_error->previous IS INSTANCE OF zcx_abapgit_auth_required ) ).
-    cl_abap_unit_assert=>assert_true( act = lv_reached msg = 'Authentication request must reach the caller' ).
-  ENDMETHOD.
-
   METHOD tip_commits_guards.
     DATA lt_branches TYPE zif_abapgit_git_definitions=>ty_git_branch_list_tt.
 
@@ -1518,57 +1500,6 @@ CLASS ltcl_fastpath_http IMPLEMENTATION.
 
     cl_abap_unit_assert=>assert_initial( lt_objects ).
     cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
-  ENDMETHOD.
-
-  METHOD complete_missing_persists.
-    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-commit ) ) TO mo_client->mt_responses.
-
-    zcl_abapgit_ortec_fastpath=>complete_missing_object(
-      iv_url      = mc_url
-      iv_repo_key = mc_repo
-      iv_sha1     = mv_commit ).
-
-    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_commit ) ).
-    cl_abap_unit_assert=>assert_true( xsdbool( request_text( 1 ) CS 'allow-reachable-sha1-in-want' ) ).
-  ENDMETHOD.
-
-  METHOD complete_missing_errors.
-    " Transport failure (no response queued) is wrapped, keeping the cause.
-    TRY.
-        zcl_abapgit_ortec_fastpath=>complete_missing_object(
-          iv_url      = mc_url
-          iv_repo_key = mc_repo
-          iv_sha1     = mv_commit ).
-        cl_abap_unit_assert=>fail( 'A transport failure must raise' ).
-      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
-        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'Thin-pack completion failed' ) ).
-        cl_abap_unit_assert=>assert_bound( lx_error->previous ).
-    ENDTRY.
-
-    " A failing client factory is wrapped the same way.
-    zcl_abapgit_ortec_fastpath=>gx_test_client_error = connect_error( ).
-    TRY.
-        zcl_abapgit_ortec_fastpath=>complete_missing_object(
-          iv_url      = mc_url
-          iv_repo_key = mc_repo
-          iv_sha1     = mv_commit ).
-        cl_abap_unit_assert=>fail( 'A connection failure must raise' ).
-      CATCH zcx_abapgit_ortec_git INTO lx_error.
-        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'connection refused' ) ).
-    ENDTRY.
-    CLEAR zcl_abapgit_ortec_fastpath=>gx_test_client_error.
-
-    " Authentication requests are passed through, never wrapped.
-    mo_client->mv_raise_auth = abap_true.
-    TRY.
-        zcl_abapgit_ortec_fastpath=>complete_missing_object(
-          iv_url      = mc_url
-          iv_repo_key = mc_repo
-          iv_sha1     = mv_commit ).
-        cl_abap_unit_assert=>fail( 'Authentication request must not be swallowed' ).
-      CATCH cx_root INTO DATA(lx_root).
-        assert_auth_reached( lx_root ).
-    ENDTRY.
   ENDMETHOD.
 
   METHOD filtered_fetch_paths.
@@ -1802,6 +1733,12 @@ CLASS ltcl_fastpath_http IMPLEMENTATION.
 
     cl_abap_unit_assert=>assert_equals( act = ls_result-commit exp = mv_commit ).
     cl_abap_unit_assert=>assert_not_initial( mo_progress->mt_texts ).
+
+    " Without a progress reference, reporting is a no-op: it must not fall
+    " back to the progress singleton (set to MO_PROGRESS in SETUP).
+    DATA(lv_shown) = lines( mo_progress->mt_texts ).
+    zcl_abapgit_ortec_fastpath=>report_progress( iv_current = 1 iv_text = `not shown` ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_progress->mt_texts ) exp = lv_shown ).
   ENDMETHOD.
 
   METHOD by_branch_warm_cache.

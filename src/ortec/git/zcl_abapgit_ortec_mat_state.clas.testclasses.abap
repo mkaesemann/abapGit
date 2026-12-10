@@ -40,9 +40,6 @@ CLASS ltcl_mat_state DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT F
     METHODS invalidate_commit_resets_row FOR TESTING RAISING cx_static_check.
     METHODS invalidate_commit_cascades FOR TESTING RAISING cx_static_check.
 
-    METHODS clean_attempts_clears_stale FOR TESTING RAISING cx_static_check.
-    METHODS clean_attempts_keeps_fresh FOR TESTING RAISING cx_static_check.
-
 ENDCLASS.
 
 
@@ -534,56 +531,6 @@ CLASS ltcl_mat_state IMPLEMENTATION.
       WHERE repo_key = c_repo2 AND branch_name = lv_branch.
     cl_abap_unit_assert=>assert_equals( act = ls_check-snap_state
                                          exp = zcl_abapgit_ortec_mat_state=>cs_snap_state-complete ).
-  ENDMETHOD.
-
-  METHOD clean_attempts_clears_stale.
-    DATA ls_hist TYPE zaog_commit_hist.
-    DATA lt_hist TYPE STANDARD TABLE OF zaog_commit_hist WITH DEFAULT KEY.
-    DATA lv_old_ts TYPE timestampl.
-
-    GET TIME STAMP FIELD lv_old_ts.
-    lv_old_ts = cl_abap_tstmp=>subtractsecs( tstmp = lv_old_ts secs = 100 * 3600 ).
-
-    ls_hist-repo_key    = c_repo1.
-    ls_hist-commit_sha1 = c_sha1.
-    ls_hist-branch_name = c_branch.
-    ls_hist-hist_level  = zcl_abapgit_ortec_mat_state=>cs_hist_level-unknown.
-    ls_hist-snap_state  = zcl_abapgit_ortec_mat_state=>cs_snap_state-pending.
-    ls_hist-attempt_id  = 'STALE_ATTEMPT_TO_BE_CLEARED'.
-    ls_hist-updated_at  = lv_old_ts.
-    APPEND ls_hist TO lt_hist.
-    gi_environment->insert_test_data( lt_hist ).
-
-    DATA(lv_cleaned) = zcl_abapgit_ortec_mat_state=>clean_incomplete_attempts(
-      iv_repo_key      = c_repo1
-      iv_max_age_hours = 24 ).
-
-    cl_abap_unit_assert=>assert_equals( act = lv_cleaned exp = 1 ).
-
-    DATA(ls_state) = zcl_abapgit_ortec_mat_state=>get_state(
-      iv_repo_key = c_repo1
-      iv_commit   = c_sha1 ).
-    cl_abap_unit_assert=>assert_initial( ls_state-attempt_id ).
-    " hist_level/snap_state are left untouched by cleanup.
-    cl_abap_unit_assert=>assert_equals( act = ls_state-hist_level
-                                         exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-unknown ).
-  ENDMETHOD.
-
-  METHOD clean_attempts_keeps_fresh.
-    DATA(lv_attempt) = zcl_abapgit_ortec_mat_state=>begin_attempt(
-      iv_repo_key = c_repo1
-      iv_commit   = c_sha1 ).
-
-    DATA(lv_cleaned) = zcl_abapgit_ortec_mat_state=>clean_incomplete_attempts(
-      iv_repo_key      = c_repo1
-      iv_max_age_hours = 24 ).
-
-    cl_abap_unit_assert=>assert_equals( act = lv_cleaned exp = 0 ).
-
-    DATA(ls_state) = zcl_abapgit_ortec_mat_state=>get_state(
-      iv_repo_key = c_repo1
-      iv_commit   = c_sha1 ).
-    cl_abap_unit_assert=>assert_equals( act = ls_state-attempt_id exp = lv_attempt ).
   ENDMETHOD.
 
 ENDCLASS.

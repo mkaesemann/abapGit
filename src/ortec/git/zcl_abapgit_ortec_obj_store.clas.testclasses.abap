@@ -862,8 +862,6 @@ CLASS ltcl_completeness_gate DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_CMPLT1'.
     METHODS setup. METHODS teardown.
-    METHODS has_dangling_delta_base_none  FOR TESTING RAISING cx_static_check.
-    METHODS has_dangling_delta_base_found FOR TESTING RAISING cx_static_check.
     "! Slice 2C: is_commit_complete now delegates entirely to
     "! zcl_abapgit_ortec_mat_state=>is_graph_have_eligible (Slice 1's O(1)
     "! certified-graph read) instead of walking zaog_obj_store. A commit is
@@ -904,108 +902,6 @@ CLASS ltcl_completeness_gate IMPLEMENTATION.
     DELETE FROM zaog_pack_idx WHERE repo_key = mc_repo.
     DELETE FROM zaog_commit_hist WHERE repo_key = mc_repo.
     ROLLBACK WORK.
-  ENDMETHOD.
-
-  METHOD has_dangling_delta_base_none.
-    DATA lt_nodes TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
-    DATA ls_node LIKE LINE OF lt_nodes.
-    DATA ls_commit TYPE zcl_abapgit_git_pack=>ty_commit.
-    DATA lv_blob_data TYPE xstring.
-    DATA lv_blob_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
-    DATA lv_tree_data TYPE xstring.
-    DATA lv_tree_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
-    DATA lv_commit_data TYPE xstring.
-    DATA lv_commit_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
-    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
-    DATA lv_dangling TYPE abap_bool.
-
-    lv_blob_data = '48656C6C6F'.
-    lv_blob_sha = zcl_abapgit_hash=>sha1_blob( lv_blob_data ).
-
-    ls_node-chmod = zif_abapgit_git_definitions=>c_chmod-file.
-    ls_node-name  = 'hello.txt'.
-    ls_node-sha1  = lv_blob_sha.
-    APPEND ls_node TO lt_nodes.
-
-    lv_tree_data = zcl_abapgit_git_pack=>encode_tree( lt_nodes ).
-    lv_tree_sha = zcl_abapgit_hash=>sha1_tree( lv_tree_data ).
-
-    ls_commit-tree = lv_tree_sha.
-    ls_commit-author = 'Test <test@example.com> 0 +0000'.
-    ls_commit-committer = 'Test <test@example.com> 0 +0000'.
-    ls_commit-body = 'test'.
-    lv_commit_data = zcl_abapgit_git_pack=>encode_commit( ls_commit ).
-    lv_commit_sha = zcl_abapgit_hash=>sha1_commit( lv_commit_data ).
-
-    zcl_abapgit_ortec_obj_store=>store_object(
-      iv_repo_key = mc_repo
-      iv_sha1     = lv_commit_sha
-      iv_type     = zif_abapgit_git_definitions=>c_type-commit
-      iv_data     = lv_commit_data ).
-    zcl_abapgit_ortec_obj_store=>store_object(
-      iv_repo_key = mc_repo
-      iv_sha1     = lv_tree_sha
-      iv_type     = zif_abapgit_git_definitions=>c_type-tree
-      iv_data     = lv_tree_data ).
-    zcl_abapgit_ortec_obj_store=>store_object(
-      iv_repo_key = mc_repo
-      iv_sha1     = lv_blob_sha
-      iv_type     = zif_abapgit_git_definitions=>c_type-blob
-      iv_data     = lv_blob_data ).
-
-    APPEND lv_commit_sha TO lt_sha1s.
-    APPEND lv_tree_sha TO lt_sha1s.
-    APPEND lv_blob_sha TO lt_sha1s.
-
-    lv_dangling = zcl_abapgit_ortec_obj_store=>has_dangling_delta_base(
-      iv_repo_key = mc_repo
-      it_sha1s    = lt_sha1s ).
-
-    cl_abap_unit_assert=>assert_equals(
-      act = lv_dangling
-      exp = abap_false
-      msg = 'Objects without delta-base references must not be dangling' ).
-  ENDMETHOD.
-
-  METHOD has_dangling_delta_base_found.
-    DATA lv_blob_data TYPE xstring.
-    DATA lv_blob_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
-    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
-    DATA lv_dangling TYPE abap_bool.
-    DATA lt_entries TYPE zcl_abapgit_ortec_pack_index=>tty_index_entries.
-    DATA ls_entry TYPE zcl_abapgit_ortec_pack_index=>ty_index_entry.
-
-    lv_blob_data = '31'.
-    lv_blob_sha = zcl_abapgit_hash=>sha1_blob( lv_blob_data ).
-
-    zcl_abapgit_ortec_obj_store=>store_object(
-      iv_repo_key = mc_repo
-      iv_sha1     = lv_blob_sha
-      iv_type     = zif_abapgit_git_definitions=>c_type-blob
-      iv_data     = lv_blob_data ).
-
-    ls_entry-obj_index = 1.
-    ls_entry-obj_sha1 = lv_blob_sha.
-    ls_entry-obj_type = zif_abapgit_git_definitions=>c_type-blob.
-    ls_entry-dec_status = 'D'.
-    ls_entry-delta_base = 'ffffffffffffffffffffffffffffffffffffffff'.
-    APPEND ls_entry TO lt_entries.
-
-    zcl_abapgit_ortec_pack_index=>store_entries(
-      iv_repo_key = mc_repo
-      iv_pack_id  = 'CMPLTTESTPACK000000000000000000'
-      it_entries  = lt_entries ).
-
-    APPEND lv_blob_sha TO lt_sha1s.
-
-    lv_dangling = zcl_abapgit_ortec_obj_store=>has_dangling_delta_base(
-      iv_repo_key = mc_repo
-      it_sha1s    = lt_sha1s ).
-
-    cl_abap_unit_assert=>assert_equals(
-      act = lv_dangling
-      exp = abap_true
-      msg = 'Missing recorded delta base must be detected as dangling' ).
   ENDMETHOD.
 
   METHOD complete_false_missing_object.
@@ -1380,8 +1276,6 @@ CLASS ltcl_obj_store_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHO
       RAISING   cx_static_check.
     METHODS store_commit
       IMPORTING iv_tree        TYPE zif_abapgit_git_definitions=>ty_sha1
-                iv_parent      TYPE zif_abapgit_git_definitions=>ty_sha1 OPTIONAL
-                iv_parent2     TYPE zif_abapgit_git_definitions=>ty_sha1 OPTIONAL
       RETURNING VALUE(rv_sha1) TYPE zif_abapgit_git_definitions=>ty_sha1
       RAISING   cx_static_check.
     "! Inserts mc_bulk rows with the given status and returns their SHA1s
@@ -1399,8 +1293,6 @@ CLASS ltcl_obj_store_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHO
     "! get_all_objects preloads the full repo once and reuses it until a store resets the flag
     METHODS all_objects_full_cache FOR TESTING RAISING cx_static_check.
     METHODS clear_repo_removes_rows FOR TESTING RAISING cx_static_check.
-    METHODS commit_parents FOR TESTING RAISING cx_static_check.
-    METHODS commit_parents_not_utf8 FOR TESTING RAISING cx_static_check.
     "! 'D' rows are visible to get_staged_delta_objects only, from DB and from cache
     METHODS staged_delta_objects FOR TESTING RAISING cx_static_check.
     METHODS staged_delta_chunked FOR TESTING RAISING cx_static_check.
@@ -1418,8 +1310,8 @@ CLASS ltcl_obj_store_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHO
     METHODS ready_blobs_no_key_or_input FOR TESTING RAISING cx_static_check.
     METHODS present_and_missing_chunked FOR TESTING RAISING cx_static_check.
     METHODS present_and_missing_trivial FOR TESTING RAISING cx_static_check.
-    METHODS dangling_chunked_all_present FOR TESTING RAISING cx_static_check.
-    METHODS dangling_trivial_input FOR TESTING RAISING cx_static_check.
+    "! the row reader issues no SQL for an empty package
+    METHODS row_reader_empty_package FOR TESTING RAISING cx_static_check.
     METHODS available_chunked_and_cached FOR TESTING RAISING cx_static_check.
     METHODS reads_require_repo_key FOR TESTING RAISING cx_static_check.
     "! the session cache is evicted when it would exceed its byte bound
@@ -1430,12 +1322,6 @@ CLASS ltcl_obj_store_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHO
     METHODS walkers_empty_root_tree FOR TESTING RAISING cx_static_check.
     "! get_object with a blank SHA1 finds nothing (get_objects ignores blank keys)
     METHODS get_object_blank_sha1 FOR TESTING RAISING cx_static_check.
-    "! a full package of objects without any delta base, then one with a base
-    METHODS dangling_chunk_without_bases FOR TESTING RAISING cx_static_check.
-    "! a full package of delta bases, none of them stored
-    METHODS dangling_chunk_bases_missing FOR TESTING RAISING cx_static_check.
-    "! a single object without pack index row has no delta base
-    METHODS dangling_single_without_base FOR TESTING RAISING cx_static_check.
     "! full packages of SHA1s that are not stored at all
     METHODS unknown_full_packages FOR TESTING RAISING cx_static_check.
     "! get_all_objects on a repository without rows
@@ -1444,8 +1330,6 @@ CLASS ltcl_obj_store_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHO
     METHODS store_object_failure FOR TESTING RAISING cx_static_check.
     "! empty or blank-only input to get_available_objects reads nothing
     METHODS available_empty_input FOR TESTING RAISING cx_static_check.
-    "! a stored commit without any data has no header and no parents
-    METHODS commit_parents_empty_data FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 
 CLASS ltcl_obj_store_cov IMPLEMENTATION.
@@ -1493,8 +1377,6 @@ CLASS ltcl_obj_store_cov IMPLEMENTATION.
     DATA ls_commit TYPE zcl_abapgit_git_pack=>ty_commit.
 
     ls_commit-tree      = iv_tree.
-    ls_commit-parent    = iv_parent.
-    ls_commit-parent2   = iv_parent2.
     ls_commit-author    = 'Test <test@example.com> 0 +0000'.
     ls_commit-committer = 'Test <test@example.com> 0 +0000'.
     ls_commit-body      = 'coverage'.
@@ -1636,66 +1518,6 @@ CLASS ltcl_obj_store_cov IMPLEMENTATION.
     zcl_abapgit_ortec_obj_store=>clear_repo( mc_repo ).
     SELECT COUNT(*) FROM zaog_obj_store INTO lv_count WHERE repo_key = mc_repo.
     cl_abap_unit_assert=>assert_equals( act = lv_count exp = 0 ).
-  ENDMETHOD.
-
-  METHOD commit_parents.
-    DATA lt_nodes TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
-    DATA lv_tree TYPE zif_abapgit_git_definitions=>ty_sha1.
-    DATA lv_commit TYPE zif_abapgit_git_definitions=>ty_sha1.
-    DATA lt_parents TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
-    DATA lv_data TYPE xstring.
-
-    lv_tree = store_tree( lt_nodes ).
-    lv_commit = store_commit(
-      iv_tree    = lv_tree
-      iv_parent  = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-      iv_parent2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' ).
-
-    " merge commit: both parents in header order
-    lt_parents = zcl_abapgit_ortec_obj_store=>get_commit_parents( iv_repo_key = mc_repo iv_sha1 = lv_commit ).
-    cl_abap_unit_assert=>assert_equals( act = lines( lt_parents ) exp = 2 ).
-    cl_abap_unit_assert=>assert_equals( act = lt_parents[ 1 ] exp = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ).
-    cl_abap_unit_assert=>assert_equals( act = lt_parents[ 2 ] exp = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' ).
-
-    " root commit
-    lv_commit = store_commit( lv_tree ).
-    lt_parents = zcl_abapgit_ortec_obj_store=>get_commit_parents( iv_repo_key = mc_repo iv_sha1 = lv_commit ).
-    cl_abap_unit_assert=>assert_initial( lt_parents ).
-
-    " a short 'parent' line is ignored and nothing after the header is parsed
-    lv_data = zcl_abapgit_convert=>string_to_xstring_utf8(
-      |tree { lv_tree }\nparent short\n\nparent cccccccccccccccccccccccccccccccccccccccc\n| ).
-    INSERT zaog_obj_store FROM @( VALUE #(
-      repo_key = mc_repo
-      obj_sha1 = 'c000000000000000000000000000000000000001'
-      obj_type = zif_abapgit_git_definitions=>c_type-commit
-      status   = 'R'
-      obj_data = lv_data ) ).
-    lt_parents = zcl_abapgit_ortec_obj_store=>get_commit_parents(
-      iv_repo_key = mc_repo
-      iv_sha1     = 'c000000000000000000000000000000000000001' ).
-    cl_abap_unit_assert=>assert_initial( lt_parents ).
-
-    " unknown commit
-    lt_parents = zcl_abapgit_ortec_obj_store=>get_commit_parents(
-      iv_repo_key = mc_repo
-      iv_sha1     = 'ffffffffffffffffffffffffffffffffffffffff' ).
-    cl_abap_unit_assert=>assert_initial( lt_parents ).
-  ENDMETHOD.
-
-  METHOD commit_parents_not_utf8.
-    DATA lt_parents TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
-
-    INSERT zaog_obj_store FROM @( VALUE #(
-      repo_key = mc_repo
-      obj_sha1 = 'c000000000000000000000000000000000000002'
-      obj_type = zif_abapgit_git_definitions=>c_type-commit
-      status   = 'R'
-      obj_data = 'C328FF80' ) ).
-    lt_parents = zcl_abapgit_ortec_obj_store=>get_commit_parents(
-      iv_repo_key = mc_repo
-      iv_sha1     = 'c000000000000000000000000000000000000002' ).
-    cl_abap_unit_assert=>assert_initial( lt_parents ).
   ENDMETHOD.
 
   METHOD staged_delta_objects.
@@ -1980,50 +1802,7 @@ CLASS ltcl_obj_store_cov IMPLEMENTATION.
       zcl_abapgit_ortec_obj_store=>get_present_sha1s( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
   ENDMETHOD.
 
-  METHOD dangling_chunked_all_present.
-    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
-    DATA lt_idx TYPE STANDARD TABLE OF zaog_pack_idx WITH DEFAULT KEY.
-    DATA ls_idx TYPE zaog_pack_idx.
-    DATA lv_sha1 LIKE LINE OF lt_sha1s.
-
-    " every object is recorded as a delta on a (present) base: two full packages in both steps
-    lt_sha1s = insert_bulk( iv_status = 'R' iv_prefix = 'b' ).
-    LOOP AT lt_sha1s INTO lv_sha1.
-      CLEAR ls_idx.
-      ls_idx-repo_key   = mc_repo.
-      ls_idx-pack_id    = 'PACKCOV'.
-      ls_idx-obj_index  = sy-tabix.
-      ls_idx-obj_sha1   = lv_sha1.
-      ls_idx-delta_base = lv_sha1.
-      ls_idx-dec_status = 'D'.
-      APPEND ls_idx TO lt_idx.
-    ENDLOOP.
-    INSERT zaog_pack_idx FROM TABLE lt_idx.
-
-    cl_abap_unit_assert=>assert_false(
-      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
-
-    " remove one base: now dangling
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo AND obj_sha1 = lv_sha1.
-    cl_abap_unit_assert=>assert_true(
-      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
-  ENDMETHOD.
-
-  METHOD dangling_trivial_input.
-    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
-
-    cl_abap_unit_assert=>assert_false(
-      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
-    APPEND 'ffffffffffffffffffffffffffffffffffffffff' TO lt_sha1s.
-    cl_abap_unit_assert=>assert_false(
-      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = space it_sha1s = lt_sha1s ) ).
-
-    " blank SHA1s only: nothing to look up
-    CLEAR lt_sha1s.
-    APPEND INITIAL LINE TO lt_sha1s.
-    cl_abap_unit_assert=>assert_false(
-      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
-
+  METHOD row_reader_empty_package.
     " the row reader issues no SQL for an empty package
     cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_obj_store=>read_object_rows(
       iv_repo_key = mc_repo
@@ -2127,63 +1906,6 @@ CLASS ltcl_obj_store_cov IMPLEMENTATION.
     ENDTRY.
   ENDMETHOD.
 
-  METHOD dangling_chunk_without_bases.
-    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
-    DATA ls_idx TYPE zaog_pack_idx.
-
-    " first package: 1000 READY objects without pack index rows (no bases)
-    lt_sha1s = insert_bulk( iv_status = 'R' iv_prefix = 'b' ).
-    cl_abap_unit_assert=>assert_false(
-      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
-
-    " remainder: one delta object whose base is not stored
-    ls_idx-repo_key   = mc_repo.
-    ls_idx-pack_id    = 'PACKCOV'.
-    ls_idx-obj_index  = 1.
-    ls_idx-obj_sha1   = 'c000000000000000000000000000000000000009'.
-    ls_idx-delta_base = 'ffffffffffffffffffffffffffffffffffffffff'.
-    ls_idx-dec_status = 'D'.
-    INSERT zaog_pack_idx FROM ls_idx.
-    APPEND ls_idx-obj_sha1 TO lt_sha1s.
-    cl_abap_unit_assert=>assert_true(
-      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
-  ENDMETHOD.
-
-  METHOD dangling_chunk_bases_missing.
-    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
-    DATA lt_idx TYPE STANDARD TABLE OF zaog_pack_idx WITH DEFAULT KEY.
-    DATA ls_idx TYPE zaog_pack_idx.
-    DATA lv_sha1 LIKE LINE OF lt_sha1s.
-    DATA lv_i TYPE i.
-
-    " 1000 objects, each a delta on its own base that is not stored: the
-    " full second-step package reads no rows at all
-    lt_sha1s = insert_bulk( iv_status = 'R' iv_prefix = 'b' ).
-    LOOP AT lt_sha1s INTO lv_sha1.
-      lv_i = sy-tabix.
-      CLEAR ls_idx.
-      ls_idx-repo_key   = mc_repo.
-      ls_idx-pack_id    = 'PACKCOV'.
-      ls_idx-obj_index  = lv_i.
-      ls_idx-obj_sha1   = lv_sha1.
-      ls_idx-delta_base = |e{ lv_i WIDTH = 39 ALIGN = RIGHT PAD = '0' }|.
-      ls_idx-dec_status = 'D'.
-      APPEND ls_idx TO lt_idx.
-    ENDLOOP.
-    INSERT zaog_pack_idx FROM TABLE lt_idx.
-
-    cl_abap_unit_assert=>assert_true(
-      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
-  ENDMETHOD.
-
-  METHOD dangling_single_without_base.
-    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
-
-    APPEND store( iv_type = zif_abapgit_git_definitions=>c_type-blob iv_data = '12' ) TO lt_sha1s.
-    cl_abap_unit_assert=>assert_false(
-      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
-  ENDMETHOD.
-
   METHOD unknown_full_packages.
     DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
     DATA lv_i TYPE i.
@@ -2257,19 +1979,6 @@ CLASS ltcl_obj_store_cov IMPLEMENTATION.
                                                           it_sha1s    = lt_sha1s ) ).
     cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_obj_store=>gv_read_object_rows_calls
                                         exp = 1 ).
-  ENDMETHOD.
-
-  METHOD commit_parents_empty_data.
-    DATA ls_row TYPE zaog_obj_store.
-
-    ls_row-repo_key = mc_repo.
-    ls_row-obj_sha1 = 'c000000000000000000000000000000000000003'.
-    ls_row-obj_type = zif_abapgit_git_definitions=>c_type-commit.
-    ls_row-status   = 'R'.
-    INSERT zaog_obj_store FROM ls_row.
-    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_obj_store=>get_commit_parents(
-      iv_repo_key = mc_repo
-      iv_sha1     = ls_row-obj_sha1 ) ).
   ENDMETHOD.
 
 ENDCLASS.

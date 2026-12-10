@@ -246,24 +246,6 @@ CLASS zcl_abapgit_ortec_obj_store DEFINITION
       RAISING
         zcx_abapgit_ortec_git.
 
-
-    "! Set-based check for whether any of the given SHA1s was originally
-    "! decoded as a delta whose recorded base (ZAOG_PACK_IDX-DELTA_BASE) is
-    "! not itself present in the store with status 'R'. Used by the
-    "! delta-base completeness gate before a commit's objects are trusted as
-    "! thin-pack-safe "have" candidates. Chunked, set-based; no per-object
-    "! DB reads.
-    "! @parameter iv_repo_key |
-    "! Repository key
-    "! @parameter it_sha1s |
-    "! Candidate SHA1s to check (e.g. every object reachable from a commit)
-    "! @parameter rv_dangling |
-    "! ABAP_TRUE if at least one dangling delta base was found
-    CLASS-METHODS has_dangling_delta_base
-      IMPORTING iv_repo_key        TYPE ty_repo_key
-                it_sha1s           TYPE zif_abapgit_git_definitions=>ty_sha1_tt
-      RETURNING VALUE(rv_dangling) TYPE abap_bool.
-
     CLASS-METHODS exists
       IMPORTING iv_repo_key      TYPE ty_repo_key
                 iv_sha1          TYPE zif_abapgit_git_definitions=>ty_sha1
@@ -284,20 +266,6 @@ CLASS zcl_abapgit_ortec_obj_store DEFINITION
 
     "! STRATEGY 2: Clear session cache
     CLASS-METHODS invalidate_cache.
-
-    "! Parse parent commit SHA1s from a stored commit object.
-    "! Reads obj_data from ZAOG_OBJ_STORE and scans the Git commit
-    "! header for parent lines (stops at the first empty line).
-    "! @parameter iv_repo_key |
-    "! Repository key
-    "! @parameter iv_sha1 |
-    "! Commit SHA1 to read parents from
-    "! @parameter rt_parents |
-    "! Zero or more parent SHA1s (0=root, 1=normal, 2+=merge)
-    CLASS-METHODS get_commit_parents
-      IMPORTING iv_repo_key       TYPE ty_repo_key
-                iv_sha1           TYPE zif_abapgit_git_definitions=>ty_sha1
-      RETURNING VALUE(rt_parents) TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
 
   PROTECTED SECTION.
   PRIVATE SECTION.
@@ -323,7 +291,7 @@ CLASS zcl_abapgit_ortec_obj_store DEFINITION
     "! Approved bounded observability counter (same disposition as
     "! zcl_abapgit_ortec_delta=>gv_bulk_load_calls): counts calls to
     "! read_object_rows, i.e. the number of bounded SQL packages a single
-    "! get_objects()/get_available_objects()/has_dangling_delta_base() call
+    "! get_objects()/get_available_objects() call
     "! actually issues. A plain integer increment, never persisted, never
     "! logged, test-reset only (LOCAL FRIENDS) - purely a call-shape
     "! verification seam for the variant_b_d2_it8_dbsql_stmt_too_large
@@ -588,7 +556,7 @@ CLASS zcl_abapgit_ortec_obj_store IMPLEMENTATION.
     " used to build the ENTIRE lt_missing_sha1s set into one lt_package and
     " issue a single, unchunked read_object_rows call - unlike every other
     " read_object_rows caller in this class (this method's own abap_false
-    " branch, get_available_objects, has_dangling_delta_base), which already
+    " branch and get_available_objects), which already
     " chunk at c_select_package_size. For a wide-enough cache-miss set (a
     " real cold branch's full blob frontier, confirmed live at 40,891
     " entries), the resulting single "obj_sha1 IN <range>" statement exceeded
@@ -1188,44 +1156,6 @@ CLASS zcl_abapgit_ortec_obj_store IMPLEMENTATION.
     invalidate_cache( ).
   ENDMETHOD.
 
-
-  METHOD get_commit_parents.
-    DATA lv_data   TYPE xstring.
-    DATA lv_text   TYPE string.
-    DATA lv_line   TYPE string.
-    DATA lv_sha1   TYPE zif_abapgit_git_definitions=>ty_sha1.
-    DATA lt_lines  TYPE TABLE OF string.
-
-    SELECT SINGLE obj_data FROM zaog_obj_store
-      INTO lv_data
-      WHERE repo_key = iv_repo_key
-        AND obj_sha1 = iv_sha1
-        AND obj_type = 'commit'
-        AND status   = 'R'.
-    IF sy-subrc <> 0.
-      RETURN.
-    ENDIF.
-
-    " Decode raw bytes to string (UTF-8 / ASCII commit header)
-    TRY.
-        lv_text = cl_abap_codepage=>convert_from( source   = lv_data
-                                                  codepage = `UTF-8` ).
-      CATCH cx_parameter_invalid_range cx_sy_conversion_codepage.
-        RETURN. " Commit data not valid UTF-8 — cannot parse parents
-    ENDTRY.
-    SPLIT lv_text AT cl_abap_char_utilities=>newline INTO TABLE lt_lines.
-    LOOP AT lt_lines INTO lv_line.
-      IF lv_line IS INITIAL.
-        EXIT. " End of commit header
-      ENDIF.
-      IF strlen( lv_line ) >= 47 AND lv_line(7) = `parent `.
-        lv_sha1 = lv_line+7(40).
-        APPEND lv_sha1 TO rt_parents.
-      ENDIF.
-    ENDLOOP.
-  ENDMETHOD.
-
-
   METHOD invalidate_cache.
     CLEAR: mt_cache,
            mv_cache_repo_key,
@@ -1394,88 +1324,6 @@ CLASS zcl_abapgit_ortec_obj_store IMPLEMENTATION.
         TRANSPORTING NO FIELDS.
       IF sy-subrc <> 0.
         APPEND <lv_sha1> TO rt_missing.
-      ENDIF.
-    ENDLOOP.
-  ENDMETHOD.
-
-
-  METHOD has_dangling_delta_base.
-    DATA lt_package TYPE ty_sha1_rows.
-    DATA lt_bases   TYPE ty_sha1_set.
-    DATA lt_present TYPE ty_sha1_set.
-    DATA lt_db_rows TYPE ty_obj_store_tt.
-    DATA lt_chunk_bases TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
-
-    FIELD-SYMBOLS <lv_sha1> LIKE LINE OF it_sha1s.
-    FIELD-SYMBOLS <lv_base> LIKE LINE OF lt_bases.
-    FIELD-SYMBOLS <ls_row>  LIKE LINE OF lt_db_rows.
-
-    IF iv_repo_key IS INITIAL OR it_sha1s IS INITIAL.
-      RETURN.
-    ENDIF.
-
-    " Step 1: collect the DELTA_BASE values recorded for these objects.
-    LOOP AT it_sha1s ASSIGNING <lv_sha1> WHERE table_line IS NOT INITIAL.
-      APPEND VALUE #( sha1 = <lv_sha1> ) TO lt_package.
-      IF lines( lt_package ) >= c_select_package_size.
-        CLEAR lt_chunk_bases.
-        SELECT delta_base FROM zaog_pack_idx
-          INTO TABLE @lt_chunk_bases
-          FOR ALL ENTRIES IN @lt_package
-          WHERE repo_key   = @iv_repo_key
-            AND obj_sha1   = @lt_package-sha1
-            AND delta_base <> @space.
-        LOOP AT lt_chunk_bases INTO DATA(lv_chunk_base).
-          INSERT lv_chunk_base INTO TABLE lt_bases.
-        ENDLOOP.
-        CLEAR lt_package.
-      ENDIF.
-    ENDLOOP.
-
-    IF lt_package IS NOT INITIAL.
-      CLEAR lt_chunk_bases.
-      SELECT delta_base FROM zaog_pack_idx
-        INTO TABLE @lt_chunk_bases
-        FOR ALL ENTRIES IN @lt_package
-        WHERE repo_key   = @iv_repo_key
-          AND obj_sha1   = @lt_package-sha1
-          AND delta_base <> @space.
-      LOOP AT lt_chunk_bases INTO DATA(lv_chunk_base2).
-        INSERT lv_chunk_base2 INTO TABLE lt_bases.
-      ENDLOOP.
-    ENDIF.
-
-    IF lt_bases IS INITIAL.
-      RETURN.
-    ENDIF.
-
-    " Step 2: verify each referenced base is present with status = 'R'
-    " (reuse the existing chunked object-store reader).
-    CLEAR lt_package.
-    LOOP AT lt_bases ASSIGNING <lv_base>.
-      APPEND VALUE #( sha1 = <lv_base> ) TO lt_package.
-      IF lines( lt_package ) >= c_select_package_size.
-        lt_db_rows = read_object_rows( iv_repo_key = iv_repo_key
-                                       it_sha1s    = lt_package ).
-        LOOP AT lt_db_rows ASSIGNING <ls_row>.
-          INSERT <ls_row>-obj_sha1 INTO TABLE lt_present.
-        ENDLOOP.
-        CLEAR lt_package.
-      ENDIF.
-    ENDLOOP.
-
-    IF lt_package IS NOT INITIAL.
-      lt_db_rows = read_object_rows( iv_repo_key = iv_repo_key
-                                     it_sha1s    = lt_package ).
-      LOOP AT lt_db_rows ASSIGNING <ls_row>.
-        INSERT <ls_row>-obj_sha1 INTO TABLE lt_present.
-      ENDLOOP.
-    ENDIF.
-
-    LOOP AT lt_bases ASSIGNING <lv_base>.
-      IF NOT line_exists( lt_present[ table_line = <lv_base> ] ).
-        rv_dangling = abap_true.
-        RETURN.
       ENDIF.
     ENDLOOP.
   ENDMETHOD.

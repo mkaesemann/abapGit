@@ -177,24 +177,6 @@ CLASS zcl_abapgit_ortec_mat_state DEFINITION
                 iv_commit     TYPE zif_abapgit_git_definitions=>ty_sha1
       RETURNING VALUE(rv_yes) TYPE abap_bool.
 
-    "! Set-based cleanup of orphaned in-flight attempts for one repository
-    "! (attempt_id populated, updated_at older than iv_max_age_hours).
-    "! Clears attempt_id only; does not alter hist_level/snap_state (a
-    "! partially-finished attempt simply becomes retryable at its last
-    "! certified level). One bulk UPDATE, never a per-row loop.
-    "! @parameter iv_repo_key |
-    "! Repository key
-    "! @parameter iv_max_age_hours |
-    "! Age threshold in hours; attempts older than this are cleared
-    "! @parameter rv_cleaned |
-    "! Number of rows cleared
-    "! @raising zcx_abapgit_ortec_git |
-    "! On persistence failure
-    CLASS-METHODS clean_incomplete_attempts
-      IMPORTING iv_repo_key       TYPE ty_repo_key
-                iv_max_age_hours  TYPE i DEFAULT 24
-      RETURNING VALUE(rv_cleaned) TYPE i
-      RAISING   zcx_abapgit_ortec_git.
   PROTECTED SECTION.
   PRIVATE SECTION.
     " Unit-test fault injection (set only by the local test class, initial
@@ -453,28 +435,6 @@ CLASS zcl_abapgit_ortec_mat_state IMPLEMENTATION.
     IF lv_hist_level = cs_hist_level-full_complete.
       rv_yes = abap_true.
     ENDIF.
-  ENDMETHOD.
-
-  METHOD clean_incomplete_attempts.
-    DATA lv_cutoff TYPE timestampl.
-
-    GET TIME STAMP FIELD lv_cutoff.
-
-    TRY.
-        lv_cutoff = cl_abap_tstmp=>subtractsecs(
-          tstmp = lv_cutoff
-          secs  = iv_max_age_hours * 3600 ).
-      CATCH cx_parameter_invalid_range cx_parameter_invalid_type.
-        zcx_abapgit_ortec_git=>raise( |Materialization: invalid max age { iv_max_age_hours }| ).
-    ENDTRY.
-
-    " Single set-based statement - never a per-row loop.
-    UPDATE zaog_commit_hist SET attempt_id = space
-      WHERE repo_key   = iv_repo_key
-        AND attempt_id <> space
-        AND updated_at < lv_cutoff.
-
-    rv_cleaned = sy-dbcnt.
   ENDMETHOD.
 
   METHOD raise_if_test_fail_uuid.
