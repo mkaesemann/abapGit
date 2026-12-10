@@ -8,6 +8,12 @@ CLASS ltcl_missing_obj DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT
 
     DATA mv_active TYPE abap_bool.
 
+    "! ABAP SQL test doubles: the object store, the certification tables and ZABAPGIT (read by the
+    "! unbound switch seam via the ORTEC repository settings) never touch live rows
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
     METHODS reset_seams.
@@ -49,19 +55,26 @@ ENDCLASS.
 
 CLASS ltcl_missing_obj IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZABAPGIT' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
     reset_seams( ).
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+    gi_environment->clear_doubles( ).
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD teardown.
     reset_seams( ).
-    ROLLBACK WORK.  "#EC CI_ROLLBACK
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    DELETE FROM zaog_commit_hist WHERE repo_key = mc_repo.
-    DELETE FROM zaog_repo_state WHERE repo_key = mc_repo.
-    COMMIT WORK.
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
