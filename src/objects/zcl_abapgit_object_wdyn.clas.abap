@@ -255,7 +255,8 @@ CLASS zcl_abapgit_object_wdyn IMPLEMENTATION.
       CHANGING
         delta                = rs_delta
       EXCEPTIONS
-        inconsistent_objects = 1.
+        inconsistent_objects = 1
+        OTHERS               = 2.
     IF sy-subrc <> 0.
       zcx_abapgit_exception=>raise( 'error from SVRS_MAKE_OBJECT_DELTA' ).
     ENDIF.
@@ -313,7 +314,8 @@ CLASS zcl_abapgit_object_wdyn IMPLEMENTATION.
       CHANGING
         delta                = rs_delta
       EXCEPTIONS
-        inconsistent_objects = 1.
+        inconsistent_objects = 1
+        OTHERS               = 2.
     IF sy-subrc <> 0.
       zcx_abapgit_exception=>raise( 'error from SVRS_MAKE_OBJECT_DELTA' ).
     ENDIF.
@@ -386,7 +388,8 @@ CLASS zcl_abapgit_object_wdyn IMPLEMENTATION.
       CHANGING
         delta                = rs_delta
       EXCEPTIONS
-        inconsistent_objects = 1.
+        inconsistent_objects = 1
+        OTHERS               = 2.
     IF sy-subrc <> 0.
       zcx_abapgit_exception=>raise( 'error from SVRS_MAKE_OBJECT_DELTA' ).
     ENDIF.
@@ -422,7 +425,7 @@ CLASS zcl_abapgit_object_wdyn IMPLEMENTATION.
       lt_abap = mo_files->read_abap( iv_extra = lv_extra ).
       LOOP AT lt_abap INTO ls_abap.
         " Start of method
-        FIND REGEX '\s*method\s+(.*)\s*\.' IN ls_abap-line IGNORING CASE SUBMATCHES lv_cmpname ##REGEX_POSIX.
+        FIND REGEX '^\s*method\s+([\w~/]+)' IN ls_abap-line IGNORING CASE SUBMATCHES lv_cmpname ##REGEX_POSIX.
         IF sy-subrc = 0.
           lv_line = 1.
         ENDIF.

@@ -70,79 +70,78 @@ CLASS zcl_abapgit_hash IMPLEMENTATION.
 
   METHOD adler32.
 
-    " RFC 1950 Adler-32 checksum — optimized with 4-byte chunked processing.
-    " Reduces loop iterations by ~4× compared to byte-by-byte loop.
-    " MOD is deferred until each signed TYPE i accumulator remains below overflow.
-    " The zlib NMAX of 5552 assumes unsigned 32-bit arithmetic and is unsafe here.
+    " Largest safe block for signed TYPE i after both sums have been reduced would be 3854
+    " but we align with chunk size.
+    CONSTANTS lc_block_size TYPE i VALUE 3840.
+    CONSTANTS lc_chunk_size TYPE i VALUE 16.
+    CONSTANTS lc_adler TYPE i VALUE 65521.
 
-    CONSTANTS: lc_adler  TYPE i VALUE 65521,
-               lc_nmax   TYPE i VALUE 3800. " signed-safe max bytes before MOD
-
-    DATA: lv_a     TYPE i VALUE 1,
+    DATA: lv_index TYPE i,
+          lv_a     TYPE i VALUE 1,
           lv_b     TYPE i VALUE 0,
-          lv_len   TYPE i,
-          lv_off   TYPE i,
-          lv_n     TYPE i,
-          lv_remaining TYPE i,
-          lv_batch TYPE i,
-          lv_b0    TYPE i,
-          lv_b1    TYPE i,
-          lv_b2    TYPE i,
-          lv_b3    TYPE i,
           lv_x     TYPE x LENGTH 2,
           lv_ca    TYPE c LENGTH 4,
           lv_cb    TYPE c LENGTH 4,
           lv_char8 TYPE c LENGTH 8.
+    DATA lv_chunk     TYPE x LENGTH 16.
+    DATA lv_remaining TYPE i.
+    DATA lv_count     TYPE i.
 
-    lv_len = xstrlen( iv_xstring ).
-    lv_off = 0.
-
-    WHILE lv_off < lv_len.
-      " Process in batches of up to lc_nmax bytes before taking MOD.
-      " This guarantees no signed integer overflow for lv_b.
-      lv_remaining = lv_len - lv_off.
-      IF lv_remaining > lc_nmax.
-        lv_batch = lc_nmax.
-      ELSE.
-        lv_batch = lv_remaining.
+    lv_remaining = xstrlen( iv_xstring ).
+    WHILE lv_remaining > 0.
+      lv_count = lv_remaining.
+      IF lv_count > lc_block_size.
+        lv_count = lc_block_size.
       ENDIF.
 
-      " Process 4 bytes per iteration (unrolled inner loop)
-      lv_n = lv_batch DIV 4.
-      DO lv_n TIMES.
-        lv_b0 = iv_xstring+lv_off(1).
-        lv_off += 1.
-        lv_b1 = iv_xstring+lv_off(1).
-        lv_off += 1.
-        lv_b2 = iv_xstring+lv_off(1).
-        lv_off += 1.
-        lv_b3 = iv_xstring+lv_off(1).
-        lv_off += 1.
-
-        lv_a = lv_a + lv_b0.
+      DO lv_count DIV lc_chunk_size TIMES.
+        lv_chunk = iv_xstring+lv_index(lc_chunk_size).
+        lv_a = lv_a + lv_chunk+0(1).
         lv_b = lv_b + lv_a.
-        lv_a = lv_a + lv_b1.
+        lv_a = lv_a + lv_chunk+1(1).
         lv_b = lv_b + lv_a.
-        lv_a = lv_a + lv_b2.
+        lv_a = lv_a + lv_chunk+2(1).
         lv_b = lv_b + lv_a.
-        lv_a = lv_a + lv_b3.
+        lv_a = lv_a + lv_chunk+3(1).
         lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+4(1).
+        lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+5(1).
+        lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+6(1).
+        lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+7(1).
+        lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+8(1).
+        lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+9(1).
+        lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+10(1).
+        lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+11(1).
+        lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+12(1).
+        lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+13(1).
+        lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+14(1).
+        lv_b = lv_b + lv_a.
+        lv_a = lv_a + lv_chunk+15(1).
+        lv_b = lv_b + lv_a.
+        lv_index = lv_index + lc_chunk_size.
       ENDDO.
 
-      " Handle remaining 0-3 bytes in this batch
-      lv_n = lv_batch MOD 4.
-      DO lv_n TIMES.
-        lv_a = lv_a + iv_xstring+lv_off(1).
+      DO lv_count MOD lc_chunk_size TIMES.
+        lv_a = lv_a + iv_xstring+lv_index(1).
         lv_b = lv_b + lv_a.
-        lv_off += 1.
+        lv_index = lv_index + 1.
       ENDDO.
 
-      " MOD at end of each batch (mandatory to prevent overflow)
       lv_a = lv_a MOD lc_adler.
       lv_b = lv_b MOD lc_adler.
+      lv_remaining = lv_remaining - lv_count.
     ENDWHILE.
 
-    " Format result as 4-byte big-endian: (B << 16) | A
     lv_x = lv_a.
     lv_ca = lv_x.
 
@@ -198,9 +197,8 @@ CLASS zcl_abapgit_hash IMPLEMENTATION.
     DATA: lv_hash  TYPE string,
           lx_error TYPE REF TO cx_abap_message_digest.
     TRY.
-        " Direct SHA1 via single kernel call (SNC_ABAP_SERVICE).
-        " Previous implementation used CL_ABAP_HMAC with empty key which
-        " internally performs TWO SHA1 operations (HMAC = H(opad||H(ipad||m))).
+        " ORTEC: direct SHA1 via a single kernel call. CL_ABAP_HMAC with an empty key
+        " performs two SHA1 operations (HMAC = H(opad||H(ipad||m))).
         cl_abap_message_digest=>calculate_hash_for_raw(
           EXPORTING
             if_algorithm  = 'SHA1'
@@ -212,7 +210,7 @@ CLASS zcl_abapgit_hash IMPLEMENTATION.
     ENDTRY.
 
     rv_sha1 = lv_hash.
-    TRANSLATE rv_sha1 TO LOWER CASE.
+    rv_sha1 = to_lower( rv_sha1 ).
 
   ENDMETHOD.
 
@@ -222,6 +220,8 @@ CLASS zcl_abapgit_hash IMPLEMENTATION.
     DATA: lv_hash  TYPE string,
           lx_error TYPE REF TO cx_abap_message_digest.
     TRY.
+        " ORTEC: direct SHA1 via a single kernel call. CL_ABAP_HMAC with an empty key
+        " performs two SHA1 operations (HMAC = H(opad||H(ipad||m))).
         cl_abap_message_digest=>calculate_hash_for_char(
           EXPORTING
             if_algorithm  = 'SHA1'
@@ -233,7 +233,7 @@ CLASS zcl_abapgit_hash IMPLEMENTATION.
     ENDTRY.
 
     rv_sha1 = lv_hash.
-    TRANSLATE rv_sha1 TO LOWER CASE.
+    rv_sha1 = to_lower( rv_sha1 ).
 
   ENDMETHOD.
 

@@ -220,6 +220,7 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
 
     LOOP AT it_files-local INTO ls_local WHERE NOT item IS INITIAL.
       ls_changed_by-item = ls_local-item.
+      ls_changed_by-path = ls_local-file-path.
       ls_changed_by-filename = ls_local-file-filename.
       ls_changed_by-name = zcl_abapgit_objects=>changed_by(
         is_item     = ls_local-item
@@ -228,6 +229,8 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     ENDLOOP.
 
     LOOP AT it_files-remote INTO ls_remote WHERE filename IS NOT INITIAL.
+      " Start empty: a remote file must not inherit the user of the previous file
+      CLEAR ls_changed_by.
       TRY.
           zcl_abapgit_filename_logic=>file_to_object(
             EXPORTING
@@ -237,6 +240,8 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
             IMPORTING
               es_item     = ls_item ).
           ls_changed_by-item = ls_item.
+          ls_changed_by-path = ls_remote-path.
+          ls_changed_by-filename = ls_remote-filename.
           INSERT ls_changed_by INTO TABLE lt_changed_by_remote.
         CATCH zcx_abapgit_exception ##NO_HANDLER.
       ENDTRY.
@@ -402,7 +407,7 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
         WITH TABLE KEY path = <ls_local>-file-path filename = <ls_local>-file-filename.
       ASSERT sy-subrc = 0.
       READ TABLE it_changed_by INTO ls_changed_by WITH TABLE KEY
-        item = <ls_local>-item filename = <ls_local>-file-filename.
+        item = <ls_local>-item path = <ls_local>-file-path filename = <ls_local>-file-filename.
       IF sy-subrc <> 0.
         READ TABLE it_changed_by INTO ls_changed_by WITH KEY item = <ls_local>-item.
       ENDIF.
@@ -506,7 +511,7 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
       READ TABLE it_transports INTO ls_transport WITH KEY
         obj_type = ls_item_remote-obj_type obj_name = ls_item_remote-obj_name.
       READ TABLE it_changed_by INTO ls_changed_by WITH TABLE KEY
-        item = ls_item_remote filename = <ls_remote>-filename.
+        item = ls_item_remote path = <ls_remote>-path filename = <ls_remote>-filename.
       IF sy-subrc <> 0.
         READ TABLE it_changed_by INTO ls_changed_by WITH KEY item = ls_item_remote.
       ENDIF.
@@ -645,7 +650,7 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
         READ TABLE lt_filter_transports INTO ls_filter_transport
           WITH KEY obj_type = <ls_local>-item-obj_type obj_name = <ls_local>-item-obj_name.
         READ TABLE lt_filter_changed_by INTO ls_filter_changed_by
-          WITH TABLE KEY item = <ls_local>-item filename = <ls_local>-file-filename.
+          WITH TABLE KEY item = <ls_local>-item path = <ls_local>-file-path filename = <ls_local>-file-filename.
         IF sy-subrc <> 0.
           READ TABLE lt_filter_changed_by INTO ls_filter_changed_by
             WITH KEY item = <ls_local>-item.
@@ -681,7 +686,7 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
         READ TABLE lt_filter_transports INTO ls_filter_transport
           WITH KEY obj_type = ls_item-obj_type obj_name = ls_item-obj_name.
         READ TABLE lt_filter_changed_by INTO ls_filter_changed_by
-          WITH TABLE KEY item = ls_item filename = <ls_remote>-filename.
+          WITH TABLE KEY item = ls_item path = <ls_remote>-path filename = <ls_remote>-filename.
         IF sy-subrc <> 0.
           READ TABLE lt_filter_changed_by INTO ls_filter_changed_by
             WITH KEY item = ls_item.
@@ -1017,26 +1022,16 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     ri_html->add( '      updateButtons();' ).
     ri_html->add( '    }' ).
     ri_html->add( '    function submit(action) {' ).
-    " Each action has its own static hidden form; never mutate .action (breaks WebGUI's rewrite).
-    ri_html->add( '      var form = id("form_" + action);' ).
-    ri_html->add( '      if (!form) { return; }' ).
-    " Only remove our own previous fields; WebGUI may inject its own hidden control inputs here.
-    ri_html->add( '      var stale = form.querySelectorAll(".ortecStageField");' ).
-    ri_html->add( '      for (var si = 0; si < stale.length; si++) { stale[si].parentNode.removeChild(stale[si]); }' ).
-    ri_html->add( '      var n = 0, key;' ).
-    ri_html->add( '      for (key in state) {' ).
-    ri_html->add( '        if (state.hasOwnProperty(key)) {' ).
-    ri_html->add( '          var input = document.createElement("input");' ).
-    ri_html->add( '          input.type = "hidden"; input.name = key; input.value = state[key]; input.className = "ortecStageField";' ).
-    ri_html->add( '          form.appendChild(input); n++;' ).
-    ri_html->add( '        }' ).
-    ri_html->add( '      }' ).
-    ri_html->add( '      if (!n) {' ).
-    ri_html->add( '        if (action === gStageParams.patchAction) { alert("Mark at least one file with Add or Remove before creating a patch."); }' ).
-    ri_html->add( '        else { alert("No files selected. Mark at least one file with Add, Remove, or Ignore first."); }' ).
+    " Submit through the page-global, server-rendered sapevent form (submitSapeventForm
+    " in the common JS); a form built or re-targeted in JS is not wired up by WebGUI.
+    ri_html->add( '      var params = {}, n = 0, key;' ).
+    ri_html->add( '      for (key in state) { if (state.hasOwnProperty(key)) { params[key] = state[key]; n++; } }' ).
+    " No selection on Patch: the server patches the default commit set (see GET_PAGE_PATCH)
+    ri_html->add( '      if (!n && action !== gStageParams.patchAction) {' ).
+    ri_html->add( '        alert("No files selected. Mark at least one file with Add, Remove, or Ignore first.");' ).
     ri_html->add( '        return;' ).
     ri_html->add( '      }' ).
-    ri_html->add( '      form.submit();' ).
+    ri_html->add( '      submitSapeventForm(params, action, "post");' ).
     ri_html->add( '    }' ).
     ri_html->add( '    function markFilteredAndSubmit() {' ).
     ri_html->add( '      for (var i = 0; i < filtered.length; i++) { state[filtered[i].key] = filtered[i].defaultMethod; }' ).
@@ -1087,6 +1082,9 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     ri_html->add( '    var commitFiltered = id(gStageParams.ids.commitFilteredBtn); if (commitFiltered) { commitFiltered.onclick = function(){ markFilteredAndSubmit(); return false; }; }' ).
     ri_html->add( '    var patchButton = id(gStageParams.ids.patchBtn); if (patchButton) { patchButton.onclick = function(){ submit(gStageParams.patchAction); return false; }; }' ).
     ri_html->add( '    window.submitPatch = function(){ submit(gStageParams.patchAction); return false; };' ).
+    " Hotkeys of the stage page call these when StageHelper is not active
+    ri_html->add( '    window.submitCommit = function(){ if (selectedCount() > 0) { submit(gStageParams.formAction); } else { submitEvent(gStageParams.ids.commitAllBtn); } return false; };' ).
+    ri_html->add( '    window.onFilterMe = function(){ var me = id("stageFilterByMe"); if (me && me.onclick) { me.onclick(); } return false; };' ).
     ri_html->add( '    // Page-number click: prompt for page number or name/pattern and POST to jump action' ).
     ri_html->add( '    var pageNum = id("stageVirtualPageNum");' ).
     ri_html->add( '    if (pageNum && pageMeta.jumpAction) {' ).

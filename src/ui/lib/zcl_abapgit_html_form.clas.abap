@@ -289,7 +289,10 @@ CLASS zcl_abapgit_html_form IMPLEMENTATION.
 
     IF ro_form->mv_form_id IS INITIAL.
       GET TIME STAMP FIELD lv_ts.
-      ro_form->mv_form_id = |form_{ lv_ts }|.
+      " The id is used in selectors, where the separator of the decimals of the
+      " time stamp would have to be escaped, so drop it
+      ro_form->mv_form_id = |form_{ lv_ts NUMBER = RAW }|.
+      REPLACE ALL OCCURRENCES OF '.' IN ro_form->mv_form_id WITH ''.
     ENDIF.
 
     ro_form->mv_webgui = zcl_abapgit_ui_factory=>get_frontend_services( )->is_webgui( ).
@@ -441,22 +444,10 @@ CLASS zcl_abapgit_html_form IMPLEMENTATION.
 
     " Add hidden button that triggers main command when pressing enter
     LOOP AT mt_commands ASSIGNING <ls_cmd> WHERE cmd_type = zif_abapgit_html_form=>c_cmd_type-input_main.
-      ri_html->add( |<button type="submit" formaction="sapevent:{ <ls_cmd>-action }" id="{
-                    mv_form_id }-btn-{ <ls_cmd>-action }" class="hidden-submit"|
+      ri_html->add( |<button type="submit" formaction="sapevent:{ <ls_cmd>-action }" class="hidden-submit"|
                  && | aria-hidden="true" tabindex="-1"></button>| ).
       EXIT.
     ENDLOOP.
-
-    IF mv_webgui = abap_true.
-      " WebGUI can only submit the form via a real submit button (see
-      " render_command_link) - give every other submittable command its
-      " own hidden one for the visible link to click
-      LOOP AT mt_commands ASSIGNING <ls_cmd> WHERE cmd_type = zif_abapgit_html_form=>c_cmd_type-input.
-        ri_html->add( |<button type="submit" formaction="sapevent:{ <ls_cmd>-action }" id="{
-                      mv_form_id }-btn-{ <ls_cmd>-action }" class="hidden-submit"|
-                   && | aria-hidden="true" tabindex="-1"></button>| ).
-      ENDLOOP.
-    ENDIF.
 
     lv_autofocus = abap_true.
     LOOP AT mt_fields ASSIGNING <ls_field>.
@@ -477,10 +468,7 @@ CLASS zcl_abapgit_html_form IMPLEMENTATION.
           lv_hint = ''.
         ENDIF.
         lv_cur_group = <ls_field>-name.
-        " id, not name: WebGUI's own form-submit JS scans theForm.elements
-        " (which includes <fieldset>) and crashes on fieldset.value being
-        " undefined unless the element has an empty name attribute
-        ri_html->add( |<fieldset id="{ <ls_field>-name }">| ).
+        ri_html->add( |<fieldset name="{ <ls_field>-name }">| ).
         ri_html->add( |<legend{ lv_hint }>{ <ls_field>-label }</legend>| ).
         ri_html->add( |<ul>| ).
         CONTINUE.
@@ -532,7 +520,9 @@ CLASS zcl_abapgit_html_form IMPLEMENTATION.
 
   METHOD render_command.
 
-    " HTML GUI supports only links for submitting forms
+    " On the HTML GUI, ITS wires up the action of a form, but not the
+    " formaction attribute of an input, so a command cannot raise its event
+    " that way and is rendered as a link submitting the form instead
     IF mv_webgui = abap_true.
       render_command_link(
         is_cmd  = is_cmd
@@ -570,33 +560,33 @@ CLASS zcl_abapgit_html_form IMPLEMENTATION.
 
   METHOD render_command_link.
 
-    DATA lv_class  TYPE string VALUE 'dialog-commands'.
-    DATA lv_act    TYPE string.
-    DATA lv_typ    TYPE c LENGTH 1.
+    DATA lv_class TYPE string VALUE 'dialog-commands'.
+    DATA lv_action TYPE string.
+    DATA lv_js TYPE string.
 
     IF is_cmd-cmd_type = zif_abapgit_html_form=>c_cmd_type-input_main.
       lv_class = lv_class && ' main'.
     ENDIF.
 
-    IF is_cmd-cmd_type = zif_abapgit_html_form=>c_cmd_type-input
-        OR is_cmd-cmd_type = zif_abapgit_html_form=>c_cmd_type-input_main.
-      " WebGUI renders every command as a plain link (see render_command);
-      " a plain sapevent link does not POST the form body, so all field
-      " values would be lost. Click the matching hidden real submit
-      " button instead (added in RENDER), so the browser performs a
-      " genuine form submission - calling form.submit() directly here
-      " conflicts with WebGUI's own form-submission handling.
-      lv_typ = zif_abapgit_html=>c_action_type-onclick.
-      lv_act = |document.getElementById('{ mv_form_id }-btn-{ is_cmd-action }').click();return false;|.
-    ELSE.
-      lv_typ = zif_abapgit_html=>c_action_type-sapevent.
-      lv_act = is_cmd-action.
+    " On the HTML GUI all commands are rendered as links, but a plain link
+    " navigates without the form payload, so everything the user entered is
+    " lost. Submit the enclosing form instead: its action was wired up by ITS
+    " while rendering the page and submitSapeventForm merely swaps in the
+    " event of this command.
+    IF mv_webgui = abap_true AND is_cmd-cmd_type <> zif_abapgit_html_form=>c_cmd_type-link.
+      lv_action = escape( val    = is_cmd-action
+                          format = cl_abap_format=>e_html_attr ).
+      lv_js = |submitSapeventForm(\{ \}, this.getAttribute('data-sapevent'), 'post', |
+           && |document.getElementById('{ mv_form_id }'))|.
+      " Keep the action discoverable by hotkeys even though the link uses onclick
+      ii_html->add( |<a href="#" data-sapevent="{ lv_action }" onclick="{ lv_js }"|
+                 && | class="{ lv_class }">{ is_cmd-label }</a>| ).
+      RETURN.
     ENDIF.
 
     ii_html->add_a(
       iv_txt   = is_cmd-label
-      iv_act   = lv_act
-      iv_typ   = lv_typ
+      iv_act   = is_cmd-action
       iv_class = lv_class ).
 
   ENDMETHOD.
@@ -816,17 +806,24 @@ CLASS zcl_abapgit_html_form IMPLEMENTATION.
       lv_checked   TYPE string,
       lv_opt_id    TYPE string,
       lv_opt_value TYPE string,
+      lv_click     TYPE string,
       lv_onclick   TYPE string.
 
     FIELD-SYMBOLS <ls_opt> LIKE LINE OF is_field-subitems.
 
-    ii_html->add( |<label{ is_attr-hint }>{ is_field-label }</label>| ).
+    IF is_field-label IS NOT INITIAL.
+      ii_html->add( |<label{ is_attr-hint }>{ is_field-label }</label>| ).
+    ENDIF.
 
     IF is_attr-error IS NOT INITIAL.
       ii_html->add( is_attr-error ).
     ENDIF.
 
-    ii_html->add( |<div class="radio-container">| ).
+    IF is_field-condense = abap_true.
+      ii_html->add( |<div class="radio-container">| ).
+    ELSE.
+      ii_html->add( |<div class="radio-container with-border">| ).
+    ENDIF.
 
     LOOP AT is_field-subitems ASSIGNING <ls_opt>.
 
@@ -842,11 +839,14 @@ CLASS zcl_abapgit_html_form IMPLEMENTATION.
       " With edge browser control radio buttons aren't checked automatically when
       " activated with link hints. Therefore we need to check them manually.
       IF is_field-click IS NOT INITIAL.
+        " Never write a raw sapevent url into a handler: ITS rewrites the ones
+        " it finds while rendering the page, which breaks the JS around it
+        lv_click = escape( val    = is_field-click
+                           format = cl_abap_format=>e_html_attr ).
         lv_onclick = |onclick="|
-                  && |var form = document.getElementById('{ mv_form_id }');|
                   && |document.getElementById('{ lv_opt_id }').checked = true;|
-                  && |form.action = 'sapevent:{ is_field-click }';|
-                  && |form.submit();"|.
+                  && |submitSapeventForm(\{ \}, '{ lv_click }', 'post', |
+                  && |document.getElementById('{ mv_form_id }'));"|.
       ELSE.
         lv_onclick = |onclick="document.getElementById('{ lv_opt_id }').checked = true;"|.
       ENDIF.
@@ -942,9 +942,10 @@ CLASS zcl_abapgit_html_form IMPLEMENTATION.
   METHOD render_field_text.
 
     DATA:
-      lv_type      TYPE string,
-      lv_minlength TYPE string,
-      lv_maxlength TYPE string.
+      lv_type        TYPE string,
+      lv_minlength   TYPE string,
+      lv_maxlength   TYPE string,
+      lv_side_action TYPE string.
 
     ii_html->add( |<label for="{ is_field-name }"{ is_attr-hint }>{ is_field-label }{ is_attr-required }</label>| ).
 
@@ -978,8 +979,20 @@ CLASS zcl_abapgit_html_form IMPLEMENTATION.
     IF is_field-side_action IS NOT INITIAL.
       ii_html->add( '</div>' ).
       ii_html->add( '<div class="command-container">' ).
-      ii_html->add( |<input type="submit" value="&#x2026;" formaction="sapevent:{ is_field-side_action }"|
-                 && | title="{ is_field-label }">| ).
+      IF mv_webgui = abap_true.
+        " ITS wires up the action of a form, but not the formaction attribute
+        " of an input, which would post to the plain WebGUI url and start a
+        " nested session instead of raising the event
+        lv_side_action = escape( val    = is_field-side_action
+                                 format = cl_abap_format=>e_html_attr ).
+        ii_html->add( |<input type="button" value="&#x2026;" title="{ is_field-label }"|
+                   && | data-sapevent="{ lv_side_action }"|
+                   && | onclick="submitSapeventForm(\{ \}, this.getAttribute('data-sapevent'), 'post', |
+                   && |document.getElementById('{ mv_form_id }'))">| ).
+      ELSE.
+        ii_html->add( |<input type="submit" value="&#x2026;" formaction="sapevent:{ is_field-side_action }"|
+                   && | title="{ is_field-label }">| ).
+      ENDIF.
       ii_html->add( '</div>' ).
     ENDIF.
 
@@ -1072,8 +1085,13 @@ CLASS zcl_abapgit_html_form IMPLEMENTATION.
     IF iv_side_action IS NOT INITIAL AND mv_form_id IS NOT INITIAL.
       ls_field-item_class = 'with-command'.
       ls_field-side_action = iv_side_action.
-      ls_field-dblclick = | ondblclick="document.getElementById('{ mv_form_id }').action = 'sapevent:|
-                       && |{ iv_side_action }'; document.getElementById('{ mv_form_id }').submit()"|.
+      " Let submitSapeventForm rewrite the action of the form: it knows the url
+      " scheme of the browser control in use, and on the HTML GUI it keeps the
+      " routing parameters ITS put into the action of the form
+      ls_field-dblclick = | ondblclick="submitSapeventForm(\{ \}, '{ escape(
+                            val    = iv_side_action
+                            format = cl_abap_format=>e_html_attr ) }', 'post', |
+                       && |document.getElementById('{ mv_form_id }'))"|.
     ENDIF.
 
     APPEND ls_field TO mt_fields.

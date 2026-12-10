@@ -44,10 +44,13 @@ CLASS zcl_abapgit_cts_integration DEFINITION
     TYPES:
       BEGIN OF ty_changed_by,
         item     TYPE zif_abapgit_definitions=>ty_item,
+        path     TYPE string,
         filename TYPE string,
         name     TYPE syuname,
       END OF ty_changed_by.
-    TYPES ty_changed_by_tt TYPE SORTED TABLE OF ty_changed_by WITH UNIQUE KEY item filename.
+    " Path is part of the key: an object moved to another folder has the same file
+    " locally (new path) and remotely (old path), see upstream #8012
+    TYPES ty_changed_by_tt TYPE SORTED TABLE OF ty_changed_by WITH UNIQUE KEY item path filename.
 
     CLASS-METHODS changed_by_bulk
       IMPORTING
@@ -496,6 +499,7 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
     LOOP AT it_files ASSIGNING <ls_file> WHERE item IS NOT INITIAL.
       CLEAR ls_changed_by.
       ls_changed_by-item = <ls_file>-item.
+      ls_changed_by-path = <ls_file>-file-path.
       ls_changed_by-filename = <ls_file>-file-filename.
 
       READ TABLE lt_obj_user INTO ls_obj_user WITH TABLE KEY
@@ -539,6 +543,8 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
     INSERT LINES OF lt_changed_by_local INTO TABLE rt_changed_by.
 
     LOOP AT it_files-remote INTO ls_remote WHERE filename IS NOT INITIAL.
+      " Start empty: a remote file must not inherit the user of the previous file
+      CLEAR ls_changed_by.
       TRY.
           zcl_abapgit_filename_logic=>file_to_object(
             EXPORTING
@@ -548,6 +554,7 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
             IMPORTING
               es_item     = ls_item ).
           ls_changed_by-item = ls_item.
+          ls_changed_by-path = ls_remote-path.
           ls_changed_by-filename = ls_remote-filename.
           INSERT ls_changed_by INTO TABLE lt_changed_by_remote.
         CATCH zcx_abapgit_exception ##NO_HANDLER.

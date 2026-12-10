@@ -1124,13 +1124,16 @@ CLASS zcl_abapgit_ortec_ser_pref_ext IMPLEMENTATION.
       FROM enlfdir
       INTO TABLE @lt_enlfdir
       FOR ALL ENTRIES IN @it_areas
-      WHERE area = @it_areas-table_line
-        AND active = @abap_true.
-
-    SORT lt_enlfdir BY area funcname.
+      WHERE area = @it_areas-table_line.
+    " No active-flag filter: parity with upstream FUGR functions( ) (abapGit #7702),
+    " otherwise the include list is wrong for inactive function modules.
 
     LOOP AT lt_enlfdir ASSIGNING FIELD-SYMBOL(<ls_enlfdir>).
-      TRANSLATE <ls_enlfdir>-funcname TO UPPER CASE.
+      <ls_enlfdir>-funcname = to_upper( <ls_enlfdir>-funcname ).
+    ENDLOOP.
+    SORT lt_enlfdir BY area funcname.
+
+    LOOP AT lt_enlfdir ASSIGNING <ls_enlfdir>.
       READ TABLE mt_fugr_enlfdir ASSIGNING FIELD-SYMBOL(<ls_fugr>)
         WITH TABLE KEY area = <ls_enlfdir>-area.
       IF sy-subrc = 0.

@@ -12,7 +12,8 @@ CLASS zcl_abapgit_ortec_ssfo_cache DEFINITION
       RAISING   zcx_abapgit_exception.
   PROTECTED SECTION.
   PRIVATE SECTION.
-    CONSTANTS c_payload_version          TYPE i    VALUE 1.
+    " 2: upstream abapGit 1.134 changed SSFO serialization (walk XML once, #8053)
+    CONSTANTS c_payload_version          TYPE i    VALUE 2.
     CONSTANTS c_max_signature_rows       TYPE i    VALUE 5000.
     CONSTANTS c_max_signature_bytes      TYPE int8 VALUE 16777216.
     CONSTANTS c_max_cache_content_bytes  TYPE int8 VALUE 12582912.

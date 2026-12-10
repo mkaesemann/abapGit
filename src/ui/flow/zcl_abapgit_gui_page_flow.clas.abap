@@ -34,6 +34,7 @@ CLASS zcl_abapgit_gui_page_flow DEFINITION
         show_details        TYPE string VALUE 'show_details',
         rollback_pr         TYPE string VALUE 'rollback_pr',
         update_all_branches TYPE string VALUE 'update_all_branches',
+        unsupported_objects TYPE string VALUE 'unsupported_objects',
         sort_order          TYPE string VALUE 'sort_order',
         troubleshoot        TYPE string VALUE 'troubleshoot',
       END OF c_action .
@@ -191,6 +192,10 @@ CLASS zcl_abapgit_gui_page_flow IMPLEMENTATION.
       iv_act = c_action-update_all_branches ).
 
     ro_advanced_dropdown->add(
+      iv_txt = 'Unsupported object types'
+      iv_act = c_action-unsupported_objects ).
+
+    ro_advanced_dropdown->add(
       iv_txt = 'Troubleshooting'
       iv_act = c_action-troubleshoot ).
 
@@ -346,6 +351,10 @@ CLASS zcl_abapgit_gui_page_flow IMPLEMENTATION.
       ii_repo_online   = li_repo_online
       ii_obj_filter    = lo_filter ).
 
+* The stage page consumed the deliberately partial remote-file snapshot above.
+* Force the push to fetch the matching current commit and Git objects.
+    li_repo_online->zif_abapgit_repo~refresh( ).
+
     rs_handled-state = zcl_abapgit_gui=>c_event_state-new_page_w_bookmark.
 
     refresh( ).
@@ -374,16 +383,6 @@ CLASS zcl_abapgit_gui_page_flow IMPLEMENTATION.
 
 
   METHOD refresh.
-
-    DATA ls_feature LIKE LINE OF ms_information-features.
-    DATA li_repo  TYPE REF TO zif_abapgit_repo.
-
-
-    LOOP AT ms_information-features INTO ls_feature.
-      li_repo = zcl_abapgit_repo_srv=>get_instance( )->get( ls_feature-repo-key ).
-      li_repo->refresh( ).
-    ENDLOOP.
-
     CLEAR ms_information.
 
   ENDMETHOD.
@@ -438,6 +437,7 @@ CLASS zcl_abapgit_gui_page_flow IMPLEMENTATION.
 
     DATA lv_user  TYPE syuname.
     DATA lt_users TYPE zif_abapgit_flow_logic=>ty_users_tt.
+    DATA lv_txt   TYPE string.
 
     CREATE OBJECT ro_toolbar.
 
@@ -453,8 +453,12 @@ CLASS zcl_abapgit_gui_page_flow IMPLEMENTATION.
       iv_act = c_action-username_filter ).
 
     LOOP AT lt_users INTO lv_user.
+      lv_txt = |{ lv_user }|.
+      IF lv_user = sy-uname.
+        lv_txt = |{ lv_txt } <b>(you)</b>|.
+      ENDIF.
       ro_toolbar->add(
-        iv_txt = |{ lv_user }|
+        iv_txt = lv_txt
         iv_chk = boolc( ms_user_settings-username_filter = lv_user )
         iv_act = |{ c_action-username_filter }?user={ lv_user }| ).
     ENDLOOP.
@@ -542,6 +546,9 @@ CLASS zcl_abapgit_gui_page_flow IMPLEMENTATION.
         rs_handled = call_consolidate( ).
       WHEN c_action-troubleshoot.
         rs_handled-page  = zcl_abapgit_gui_page_flowtsht=>create( ).
+        rs_handled-state = zcl_abapgit_gui=>c_event_state-new_page.
+      WHEN c_action-unsupported_objects.
+        rs_handled-page  = zcl_abapgit_gui_page_flowuns=>create( ).
         rs_handled-state = zcl_abapgit_gui=>c_event_state-new_page.
       WHEN zif_abapgit_definitions=>c_action-go_file_diff.
         rs_handled = zcl_abapgit_flow_page_utils=>call_diff( ii_event ).
@@ -685,7 +692,7 @@ CLASS zcl_abapgit_gui_page_flow IMPLEMENTATION.
 
       IF ms_user_settings-show_details = abap_true.
         ri_html->add( |<br>| ).
-        ri_html->add( |First commit: { is_feature-branch-first_commit(7) }| ).
+        ri_html->add( |First commit: <tt>{ is_feature-branch-first_commit(7) }</tt>| ).
         ri_html->add( |<br>| ).
         IF is_feature-branch-latest_merge_commit IS INITIAL.
           ri_html->add( |Latest merge: No merges| ).
@@ -715,6 +722,9 @@ CLASS zcl_abapgit_gui_page_flow IMPLEMENTATION.
 
     IF is_feature-transport IS NOT INITIAL.
       ri_html->add( |Transport: <tt>{ is_feature-transport-trkorr }</tt> - { is_feature-transport-title }<br>| ).
+      IF ms_user_settings-show_details = abap_true AND is_feature-transport-created_on IS NOT INITIAL.
+        ri_html->add( |Transport created: { is_feature-transport-created_on DATE = USER }<br>| ).
+      ENDIF.
     ELSE.
       ri_html->add( |No corresponding transport found<br>| ).
     ENDIF.
@@ -802,6 +812,8 @@ CLASS zcl_abapgit_gui_page_flow IMPLEMENTATION.
     DATA lo_timer    TYPE REF TO zcl_abapgit_timer.
     DATA lv_message  LIKE LINE OF ms_information-errors.
     DATA lv_filter   TYPE string.
+    DATA lv_language TYPE laiso.
+    DATA lv_timestamp TYPE timestampl.
 
 
     lo_timer = zcl_abapgit_timer=>create( )->start( ).
@@ -858,10 +870,16 @@ CLASS zcl_abapgit_gui_page_flow IMPLEMENTATION.
     IF ms_user_settings-username_filter IS NOT INITIAL.
       lv_filter = |, user filter: { ms_user_settings-username_filter }|.
     ENDIF.
+
+    lv_language = zcl_abapgit_convert_language=>conversion_exit_isola_output( sy-langu ).
+    GET TIME STAMP FIELD lv_timestamp.
+
     ri_html->add( |<small>{ lines( ms_information-features ) } features| &&
       | in { lo_timer->end( ) }{ lv_filter }| &&
       |, SAP user: { sy-uname }| &&
+      |, Logon language: { lv_language }| &&
       |, GitHub user: { ms_information-github_username }| &&
+      |, { zcl_abapgit_gui_chunk_lib=>render_timestamp( lv_timestamp ) }| &&
       |</small>| ).
 
     ri_html->add( '</div>' ).

@@ -392,6 +392,9 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
             et_unshallow = lt_unshallow
           CHANGING
             cv_data      = lv_response ).
+      CATCH zcx_abapgit_auth_required INTO DATA(lx_auth_1).
+        " Pass through unchanged: the GUI prompts for credentials and retries
+        RAISE EXCEPTION lx_auth_1.
       CATCH zcx_abapgit_exception INTO DATA(lx_error).
 
         RAISE EXCEPTION NEW zcx_abapgit_ortec_git( iv_text  = |Cold-init blobless fetch for { iv_tip_commit } failed: | &&
@@ -824,6 +827,9 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
           CHANGING
             cv_data      = lv_response ).
 
+      CATCH zcx_abapgit_auth_required INTO DATA(lx_auth_2).
+        " Pass through unchanged: the GUI prompts for credentials and retries
+        RAISE EXCEPTION lx_auth_2.
       CATCH zcx_abapgit_exception INTO DATA(lx_error).
 
         RAISE EXCEPTION NEW zcx_abapgit_ortec_git( iv_text  =
@@ -939,6 +945,9 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
           zcl_abapgit_ortec_fetch_req=>parse_capabilities(
             lv_ref_data ).
 
+      CATCH zcx_abapgit_auth_required INTO DATA(lx_auth_3).
+        " Pass through unchanged: the GUI prompts for credentials and retries
+        RAISE EXCEPTION lx_auth_3.
       CATCH zcx_abapgit_exception INTO DATA(lx_error).
 
         IF eo_client IS BOUND.

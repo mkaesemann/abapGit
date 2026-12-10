@@ -258,8 +258,9 @@ CLASS zcl_abapgit_ortec_branch_list IMPLEMENTATION.
           AND lv_is_fastpath = abap_true.
         TRY.
             CLEAR lt_objects.
-            lt_objects = zcl_abapgit_git_factory=>get_v2_porcelain( )->commits_last_year(
+            lt_objects = zcl_abapgit_git_factory=>get_v2_porcelain( )->commits_last_days(
               iv_url  = mv_url
+              iv_days = 365
               it_sha1 = lt_sha1 ).
             DELETE lt_objects WHERE type <> zif_abapgit_git_definitions=>c_type-commit.
             mt_tip_commits = zcl_abapgit_git_commit=>parse_commits( lt_objects ).

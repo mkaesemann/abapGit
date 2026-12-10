@@ -46,12 +46,15 @@ CLASS zcl_abapgit_flow_logic DEFINITION PUBLIC.
   PROTECTED SECTION.
   PRIVATE SECTION.
 
+    CONSTANTS c_max_missing_files TYPE i VALUE 1000.
+
     TYPES: BEGIN OF ty_transport,
              trkorr     TYPE trkorr,
              title      TYPE string,
              object     TYPE tadir-object,
              obj_name   TYPE tadir-obj_name,
              devclass   TYPE tadir-devclass,
+             created_on TYPE d,
              changed_at TYPE timestamp,
            END OF ty_transport.
 
@@ -407,6 +410,9 @@ CLASS zcl_abapgit_flow_logic IMPLEMENTATION.
     DATA ls_result   LIKE LINE OF lt_features.
     DATA lt_all_transports TYPE ty_transports_tt.
     DATA lv_filename TYPE string.
+    DATA lv_warning TYPE string.
+    DATA lv_count   TYPE i.
+    DATA ls_missing_remote LIKE LINE OF cs_information-missing_remote.
 
 
     FIELD-SYMBOLS <ls_tadir> LIKE LINE OF lt_tadir.
@@ -468,9 +474,6 @@ CLASS zcl_abapgit_flow_logic IMPLEMENTATION.
           CHANGING
             ct_main_expanded  = lt_main_expanded
             ct_missing_remote = cs_information-missing_remote ).
-        IF lines( cs_information-missing_remote ) > 1000.
-          INSERT `Only first 1000 missing files shown` INTO TABLE cs_information-warnings.
-        ENDIF.
       ENDIF.
     ENDLOOP.
 
@@ -485,6 +488,20 @@ CLASS zcl_abapgit_flow_logic IMPLEMENTATION.
         CHANGING
           ct_main_expanded  = lt_main_expanded
           ct_missing_remote = cs_information-missing_remote ).
+    ENDIF.
+
+    IF lines( cs_information-missing_remote ) > c_max_missing_files.
+      lv_warning = |Only first { c_max_missing_files } missing files shown, {
+        lines( cs_information-missing_remote ) } total|.
+      INSERT lv_warning INTO TABLE cs_information-warnings.
+
+      lv_count = 0.
+      LOOP AT cs_information-missing_remote INTO ls_missing_remote.
+        lv_count = lv_count + 1.
+        IF lv_count > c_max_missing_files.
+          DELETE TABLE cs_information-missing_remote FROM ls_missing_remote.
+        ENDIF.
+      ENDLOOP.
     ENDIF.
 
 * todo: double check, there might have been changes while consolidation is running
@@ -552,33 +569,53 @@ CLASS zcl_abapgit_flow_logic IMPLEMENTATION.
 
   METHOD find_open_transports.
 
-    DATA lt_trkorr   TYPE zif_abapgit_cts_api=>ty_trkorr_tt.
-    DATA lv_trkorr   LIKE LINE OF lt_trkorr.
-    DATA ls_result   LIKE LINE OF rt_transports.
-    DATA lt_objects  TYPE zif_abapgit_cts_api=>ty_transport_obj_tt.
-    DATA lv_obj_name TYPE tadir-obj_name.
-    DATA lt_date     TYPE zif_abapgit_cts_api=>ty_date_range.
-    DATA ls_date     LIKE LINE OF lt_date.
+    DATA lt_trkorr    TYPE zif_abapgit_cts_api=>ty_trkorr_tt.
+    DATA lv_trkorr    LIKE LINE OF lt_trkorr.
+    DATA ls_result    LIKE LINE OF rt_transports.
+    DATA lt_objects   TYPE zif_abapgit_cts_api=>ty_transport_obj_tt.
+    DATA lv_obj_name  TYPE tadir-obj_name.
+    DATA lt_date      TYPE zif_abapgit_cts_api=>ty_date_range.
+    DATA ls_date      LIKE LINE OF lt_date.
+    DATA lt_limu_skip TYPE zif_abapgit_cts_api=>ty_skip_limu_types_tt.
+    DATA ls_limu_skip LIKE LINE OF lt_limu_skip.
+    DATA lt_created_on TYPE zif_abapgit_cts_api=>ty_transport_creation_dates_tt.
+    DATA ls_created_on LIKE LINE OF lt_created_on.
     FIELD-SYMBOLS <ls_object> LIKE LINE OF lt_objects.
 
 * only look for transports that are created/changed in the last two years
     ls_date-sign = 'I'.
     ls_date-option = 'GE'.
-    ls_date-low = sy-datum - 730.
+    ls_date-low = sy-datum - zif_abapgit_flow_logic=>c_open_transport_days.
     INSERT ls_date INTO TABLE lt_date.
 
     lt_trkorr = zcl_abapgit_factory=>get_cts_api( )->list_open_requests( lt_date ).
+    lt_created_on = zcl_abapgit_factory=>get_cts_api( )->read_creation_dates( lt_trkorr ).
 
     LOOP AT lt_trkorr INTO lv_trkorr.
       ls_result-trkorr = lv_trkorr.
       ls_result-title  = zcl_abapgit_factory=>get_cts_api( )->read_description( lv_trkorr ).
+      READ TABLE lt_created_on INTO ls_created_on WITH TABLE KEY trkorr = lv_trkorr.
+      IF sy-subrc = 0.
+        ls_result-created_on = ls_created_on-created_on.
+      ELSE.
+        CLEAR ls_result-created_on.
+      ENDIF.
       ls_result-changed_at = get_latest_task_timestamp( lv_trkorr ).
 
-      lt_objects = zcl_abapgit_factory=>get_cts_api( )->list_r3tr_by_request( lv_trkorr ).
-      " SOTT = Concept (Online Text Repository) - Short Texts for packages are not serialized anyhow
+* LIMU skipped here:
+" SOTT = Concept (Online Text Repository) - Short Texts for packages are not serialized anyhow
+      CLEAR ls_limu_skip.
+      ls_limu_skip-sign = 'I'.
+      ls_limu_skip-option = 'EQ'.
+      ls_limu_skip-low = 'SOTT'.
+      INSERT ls_limu_skip INTO TABLE lt_limu_skip.
+      lt_objects = zcl_abapgit_factory=>get_cts_api( )->list_r3tr_by_request(
+        iv_request         = lv_trkorr
+        it_skip_limu_types = lt_limu_skip ).
+
+* R3TR can be skipped here
       LOOP AT lt_objects ASSIGNING <ls_object>
           WHERE object <> 'CINS'
-          AND object <> 'SOTT'
           AND object <> 'NOTE'.
         ls_result-object   = <ls_object>-object.
         ls_result-obj_name = <ls_object>-obj_name.
@@ -679,6 +716,8 @@ CLASS zcl_abapgit_flow_logic IMPLEMENTATION.
         CONTINUE.
       ENDIF.
 
+      <ls_branch>-pr-title_raw = ls_pull-title.
+
       " remove markdown formatting,
       REPLACE ALL OCCURRENCES OF '`' IN ls_pull-title WITH ''.
 
@@ -716,6 +755,11 @@ CLASS zcl_abapgit_flow_logic IMPLEMENTATION.
     lt_repos = list_repos( ).
     rs_information-enabled_repositories = lines( lt_repos ).
     rs_information-github_username = find_github_username( lt_repos ).
+
+* Repository instances may contain stale snapshots when Flow is first opened
+    LOOP AT lt_repos INTO li_repo_online.
+      li_repo_online->zif_abapgit_repo~refresh( ).
+    ENDLOOP.
 
     LOOP AT lt_repos INTO li_repo_online.
 
@@ -848,6 +892,8 @@ CLASS zcl_abapgit_flow_logic IMPLEMENTATION.
     DATA lo_github       TYPE REF TO zcl_abapgit_pr_enum_github.
     DATA lv_previous_key TYPE zif_abapgit_persistence=>ty_value.
     DATA lv_url          TYPE string.
+    DATA lv_host         TYPE string.
+    DATA lv_ghe_host     TYPE string.
     DATA lv_user         TYPE string.
     DATA lv_repo         TYPE string.
 
@@ -864,9 +910,10 @@ CLASS zcl_abapgit_flow_logic IMPLEMENTATION.
         li_repo_online ?= zcl_abapgit_repo_srv=>get_instance( )->get( ls_feature-repo-key ).
         lv_url = li_repo_online->get_url( ).
 
-        FIND FIRST OCCURRENCE OF REGEX 'github\.com\/([^\/]+)\/([^\/]+)'
+        " github.com or GitHub Enterprise Cloud
+        FIND FIRST OCCURRENCE OF REGEX '([^\/]+\.ghe\.com|github\.com)\/([^\/]+)\/([^\/]+)'
           IN lv_url
-          SUBMATCHES lv_user lv_repo ##REGEX_POSIX.
+          SUBMATCHES lv_host lv_user lv_repo ##REGEX_POSIX.
         IF sy-subrc <> 0.
           rs_result-skipped = rs_result-skipped + 1.
           CONTINUE.
@@ -875,11 +922,16 @@ CLASS zcl_abapgit_flow_logic IMPLEMENTATION.
           val = lv_repo
           regex = '\.git$'
           with = '' ) ##REGEX_POSIX.
+        CLEAR lv_ghe_host.
+        IF lv_host <> 'github.com'.
+          lv_ghe_host = lv_host.
+        ENDIF.
 
         CREATE OBJECT lo_github
           EXPORTING
             iv_user_and_repo = |{ lv_user }/{ lv_repo }|
-            ii_http_agent    = zcl_abapgit_http_agent=>create( ).
+            ii_http_agent    = zcl_abapgit_http_agent=>create( )
+            iv_ghe_host      = lv_ghe_host.
         lv_previous_key = ls_feature-repo-key.
       ENDIF.
 
@@ -1008,6 +1060,7 @@ CLASS zcl_abapgit_flow_logic IMPLEMENTATION.
         IF sy-subrc = 0.
           <ls_feature>-transport-trkorr = <ls_transport>-trkorr.
           <ls_feature>-transport-title = <ls_transport>-title.
+          <ls_feature>-transport-created_on = <ls_transport>-created_on.
           <ls_feature>-transport-changed_at = <ls_transport>-changed_at.
 
           add_objects_and_files_from_tr(
@@ -1050,6 +1103,7 @@ CLASS zcl_abapgit_flow_logic IMPLEMENTATION.
       ls_result-repo = build_repo_data( ii_repo ).
       ls_result-transport-trkorr = <ls_transport>-trkorr.
       ls_result-transport-title = <ls_transport>-title.
+      ls_result-transport-created_on = <ls_transport>-created_on.
       ls_result-transport-changed_at = <ls_transport>-changed_at.
 
       add_objects_and_files_from_tr(

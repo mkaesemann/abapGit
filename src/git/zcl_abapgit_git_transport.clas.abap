@@ -252,6 +252,8 @@ CLASS ZCL_ABAPGIT_GIT_TRANSPORT IMPLEMENTATION.
 
   METHOD find_branch.
 
+    CLEAR ev_branch.
+
     branch_list(
       EXPORTING
         iv_url         = iv_url
@@ -434,6 +436,9 @@ CLASS ZCL_ABAPGIT_GIT_TRANSPORT IMPLEMENTATION.
               ev_branch       = ev_branch
               ev_deepen_used  = ev_deepen_used ).
           RETURN.
+        CATCH zcx_abapgit_auth_required INTO DATA(lx_ortec_branch_auth).
+          " Pass through unchanged: the GUI prompts for credentials and retries
+          RAISE EXCEPTION lx_ortec_branch_auth.
         CATCH zcx_abapgit_ortec_git zcx_abapgit_exception INTO DATA(lx_ortec_branch).
           " Deliberately NOT falling through to the standard upload_pack/
           " decode below for a repo that opted into the Ortec fastpath:
@@ -508,6 +513,9 @@ CLASS ZCL_ABAPGIT_GIT_TRANSPORT IMPLEMENTATION.
               et_objects      = et_objects
               ev_commit       = ev_commit ).
           RETURN.
+        CATCH zcx_abapgit_auth_required INTO DATA(lx_ortec_commit_auth).
+          " Pass through unchanged: the GUI prompts for credentials and retries
+          RAISE EXCEPTION lx_ortec_commit_auth.
         CATCH zcx_abapgit_ortec_git zcx_abapgit_exception INTO DATA(lx_ortec_commit).
           " Deliberately NOT falling through to the standard upload-pack/
           " decode below for a repo that opted into the Ortec fastpath - see

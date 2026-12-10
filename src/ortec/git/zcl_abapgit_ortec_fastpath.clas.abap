@@ -560,6 +560,9 @@ CLASS zcl_abapgit_ortec_fastpath IMPLEMENTATION.
           it_hashes       = lt_hashes
           iv_mode         = zcl_abapgit_ortec_fetch_req=>cs_fetch_mode-materialize_blobs
           iv_server_caps  = lv_server_caps ).
+      CATCH zcx_abapgit_auth_required INTO DATA(lx_auth_1).
+        " Pass through unchanged: the GUI prompts for credentials and retries
+        RAISE EXCEPTION lx_auth_1.
       CATCH zcx_abapgit_exception INTO DATA(lx_std).
         RAISE EXCEPTION TYPE zcx_abapgit_ortec_git
           EXPORTING
@@ -793,7 +796,7 @@ METHOD pull_by_branch.
 
         lo_fp_timer = zcl_abapgit_timer=>create( )->start( ).
         TRY.
-            lt_expanded = zcl_abapgit_git_porcelain=>full_tree(
+            lt_expanded = zcl_abapgit_git_objects=>full_tree(
                               it_objects = rs_result-objects
                               iv_parent  = rs_result-commit ).
 
@@ -885,7 +888,7 @@ METHOD pull_by_branch.
             RETURN.
           ENDIF.
 
-          lt_expanded = zcl_abapgit_git_porcelain=>full_tree(
+          lt_expanded = zcl_abapgit_git_objects=>full_tree(
                             it_objects = rs_result-objects
                             iv_parent  = rs_result-commit ).
 
@@ -1493,7 +1496,7 @@ METHOD upload_pack.
                 lt_reachable = zcl_abapgit_ortec_obj_store=>get_reachable_objects(
                   iv_repo_key = lv_repo_key
                   iv_commit   = <lv_hash> ).
-                zcl_abapgit_git_porcelain=>full_tree(
+                zcl_abapgit_git_objects=>full_tree(
                   it_objects = lt_reachable
                   iv_parent  = <lv_hash> ).
               CATCH zcx_abapgit_ortec_git zcx_abapgit_exception.

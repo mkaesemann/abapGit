@@ -467,7 +467,7 @@ CLASS zcl_abapgit_ortec_git_patch IMPLEMENTATION.
     ri_html->add( '  font-size:11px; color:#666; position:sticky; bottom:0;' ).
     ri_html->add( '  background:var(--theme-container-background-color,#f8f8f8);' ).
     ri_html->add( '}' ).
-    ri_html->add( '.diff thead.nav_line th {' ).
+    ri_html->add( '.diff tr.nav_line th {' ).
     ri_html->add( '  font-size:13px !important; font-weight:700 !important;' ).
     ri_html->add( '  padding:8px 10px !important;' ).
     ri_html->add( '  background:linear-gradient(to right, #eaf3ff, #f4f8ff) !important;' ).
@@ -710,7 +710,7 @@ CLASS zcl_abapgit_ortec_git_patch IMPLEMENTATION.
 
     ri_html->add( '  function getChangeRows(){' ).
     ri_html->add( '    var el=allDiffs[activeIdx]; if(!el)return [];' ).
-    ri_html->add( '    return Array.from(el.querySelectorAll("thead.nav_line"));' ).
+    ri_html->add( '    return Array.from(el.querySelectorAll("tr.nav_line"));' ).
     ri_html->add( '  }' ).
     ri_html->add( '  var currentChangeIdx=-1;' ).
     ri_html->add( '  function jumpChange(dir){' ).
@@ -898,7 +898,7 @@ CLASS zcl_abapgit_ortec_git_patch IMPLEMENTATION.
     ri_html->add( '        var nf=navData[nIdx].nfname;' ).
     ri_html->add( '        var secCb=document.getElementById("patch_section_"+nf+"_"+sec);' ).
     ri_html->add( '        if(secCb){' ).
-    ri_html->add( '          var beacon=secCb.closest("thead");' ).
+    ri_html->add( '          var beacon=secCb.closest("tr");' ).
     ri_html->add( '          if(beacon){' ).
     ri_html->add( '            beacon.scrollIntoView({block:"start",behavior:"smooth"});' ).
     ri_html->add( '            beacon.style.outline="2px solid var(--theme-color-link,#0070d2)";' ).

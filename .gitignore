@@ -17,3 +17,5 @@ list.txt
 .git_commit_msg.txt
 abapGit-harness-backup-202607201802.zip
 .vscode/
+.claude
+.frontend

@@ -1,7 +1,7 @@
 "! <p class="shorttext synchronized">ORTEC abapGit extension version</p>
 "! Version of the ORTEC extensions on top of the standard (community) abapGit.
 "! The displayed version is built as &lt;upstream version&gt;+ortec.&lt;extension version&gt;,
-"! e.g. 1.133.0+ortec.2.0.0. The upstream part is taken from
+"! e.g. 1.134.0+ortec.1.0.0. The upstream part is taken from
 "! ZIF_ABAPGIT_VERSION=&gt;C_ABAP_VERSION, which is intentionally left unchanged
 "! because abapGit parses it (news, version checks). Only C_ORTEC_VERSION is
 "! maintained by ORTEC: raise it with every ORTEC release (semantic versioning).
@@ -11,9 +11,9 @@ CLASS zcl_abapgit_ortec_version DEFINITION
 
   PUBLIC SECTION.
     "! ORTEC extension version (major.minor.patch), independent of the upstream version.
-    CONSTANTS c_ortec_version TYPE string VALUE '2.0.0' ##NO_TEXT.
+    CONSTANTS c_ortec_version TYPE string VALUE '1.0.0' ##NO_TEXT.
 
-    "! Version for display, e.g. 1.133.0+ortec.2.0.0
+    "! Version for display, e.g. 1.134.0+ortec.1.0.0
     CLASS-METHODS get_display_version
       RETURNING VALUE(rv_version) TYPE string.
 ENDCLASS.

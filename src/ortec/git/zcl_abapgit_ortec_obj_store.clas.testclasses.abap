@@ -399,7 +399,7 @@ CLASS ltcl_obj_store IMPLEMENTATION.
       exp = 3
       msg = 'Commit tree and blob are reachable' ).
 
-    lt_expanded = zcl_abapgit_git_porcelain=>full_tree(
+    lt_expanded = zcl_abapgit_git_objects=>full_tree(
       it_objects = lt_objects
       iv_parent  = lv_commit_sha ).
     READ TABLE lt_expanded TRANSPORTING NO FIELDS WITH KEY path_name COMPONENTS path = '/' name = 'hello.txt'.

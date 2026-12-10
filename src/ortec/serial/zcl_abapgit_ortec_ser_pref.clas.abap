@@ -276,6 +276,12 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
       APPEND ls_t100t-sprsl TO et_i18n_langs.
     ENDLOOP.
 
+    " Languages with T100 texts but no T100T row count too (parity with upstream MSAG, abapGit #7855)
+    LOOP AT ls_msag-data-t100_i18n INTO DATA(ls_t100)
+      WHERE sprsl <> iv_language.
+      APPEND ls_t100-sprsl TO et_i18n_langs.
+    ENDLOOP.
+
     SORT et_i18n_langs ASCENDING.
     DELETE ADJACENT DUPLICATES FROM et_i18n_langs.
 

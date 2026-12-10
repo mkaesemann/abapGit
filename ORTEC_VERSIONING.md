@@ -26,8 +26,9 @@ This file defines how ORTEC releases are related to upstream releases.
 | `ortec/fix/<upstream>.x/<topic>` | Bug fixes for that line. |
 | `ortec/abapgit_*`, `ortec/master_*` | Legacy ORTEC branches. Kept for history, no new work. |
 
-Moving to a new upstream release (e.g. 1.134): create `ortec/release/1.134.x` from the new upstream tag, bring over the ORTEC
-code (rebase or cherry-pick), reset `C_ORTEC_VERSION` to `1.0.0`, tag.
+Moving to a new upstream base (e.g. 1.134): create `ortec/release/1.134.x` from the previous ORTEC release branch, merge the
+upstream commit into it (keeps the ORTEC history; hook conflicts are resolved once in the merge commit), reset
+`C_ORTEC_VERSION` to `1.0.0`, tag the upstream commit as `ortec-base/<upstream>` and the verified merge as the first release.
 
 ## Tags
 
@@ -41,3 +42,4 @@ code (rebase or cherry-pick), reset `C_ORTEC_VERSION` to `1.0.0`, tag.
 | Upstream base | Upstream commit | ORTEC releases |
 |---|---|---|
 | 1.133.x | `dd6d775e` (= `v1.133.0` + 57 commits, contained in `v1.134.0`) | 1.0.0 `75fa8d9c` (`ortec/abapgit_1_133`), 1.1.0 `b4f41e38` (`ortec/abapgit_1_133-optimized`), 2.0.0 (`ortec/release/1.133.x`, rework with persistent git object store and adaptive serialization) |
+| 1.134.x | `7224e7c4` (= `v1.134.0` + 220 commits, upstream `main`) | 1.0.0 (`ortec/release/1.134.x`, merge of 1.133.x ORTEC 2.0.0 with upstream) |

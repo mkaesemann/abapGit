@@ -14,24 +14,33 @@ CLASS zcl_abapgit_services_git DEFINITION
         !iv_key TYPE zif_abapgit_persistence=>ty_repo-key
       RAISING
         zcx_abapgit_exception.
-    CLASS-METHODS switch_branch
+    CLASS-METHODS create_branch_from
       IMPORTING
         !iv_key TYPE zif_abapgit_persistence=>ty_repo-key
       RAISING
         zcx_abapgit_exception.
+    CLASS-METHODS switch_branch
+      IMPORTING
+        !iv_key    TYPE zif_abapgit_persistence=>ty_repo-key
+        !is_branch TYPE zif_abapgit_git_definitions=>ty_git_branch
+      RAISING
+        zcx_abapgit_exception.
     CLASS-METHODS delete_branch
       IMPORTING
-        !iv_key TYPE zif_abapgit_persistence=>ty_repo-key
+        !iv_key    TYPE zif_abapgit_persistence=>ty_repo-key
+        !is_branch TYPE zif_abapgit_git_definitions=>ty_git_branch
       RAISING
         zcx_abapgit_exception.
     CLASS-METHODS delete_tag
       IMPORTING
         !iv_key TYPE zif_abapgit_persistence=>ty_repo-key
+        !is_tag TYPE zif_abapgit_git_definitions=>ty_git_tag
       RAISING
         zcx_abapgit_exception.
     CLASS-METHODS switch_tag
       IMPORTING
         !iv_key TYPE zif_abapgit_persistence=>ty_repo-key
+        !is_tag TYPE zif_abapgit_git_definitions=>ty_git_tag
       RAISING
         zcx_abapgit_exception.
     CLASS-METHODS commit
@@ -44,6 +53,14 @@ CLASS zcl_abapgit_services_git DEFINITION
 
   PROTECTED SECTION.
   PRIVATE SECTION.
+
+    CLASS-METHODS create_branch_common
+      IMPORTING
+        !iv_key                TYPE zif_abapgit_persistence=>ty_repo-key
+        !iv_source_branch_name TYPE string
+        !iv_source_commit      TYPE zif_abapgit_git_definitions=>ty_sha1
+      RAISING
+        zcx_abapgit_exception.
 
 ENDCLASS.
 
@@ -84,17 +101,9 @@ CLASS ZCL_ABAPGIT_SERVICES_GIT IMPLEMENTATION.
         INTO ls_comment-comment SEPARATED BY cl_abap_char_utilities=>newline.
     ENDIF.
 
-    zcl_abapgit_exit=>get_instance( )->validate_before_push(
-      is_comment     = ls_comment
-      io_stage       = io_stage
-      ii_repo_online = ii_repo_online ).
-
-    ii_repo_online->push( is_comment = ls_comment
-                          io_stage   = io_stage ).
-
-    COMMIT WORK.
-
-    zcl_abapgit_exit=>get_instance( )->validate_after_push( ii_repo_online ).
+    zcl_abapgit_repo_factory=>get_repo_push( ii_repo_online )->push(
+      is_comment = ls_comment
+      io_stage   = io_stage ).
 
   ENDMETHOD.
 
@@ -133,10 +142,40 @@ CLASS ZCL_ABAPGIT_SERVICES_GIT IMPLEMENTATION.
   ENDMETHOD.
 
 
-  METHOD delete_branch.
+  METHOD create_branch_from.
 
-    DATA: li_repo_online TYPE REF TO zif_abapgit_repo_online,
-          ls_branch      TYPE zif_abapgit_git_definitions=>ty_git_branch,
+    DATA: li_repo_online   TYPE REF TO zif_abapgit_repo_online,
+          li_popups        TYPE REF TO zif_abapgit_popups,
+          ls_source_branch TYPE zif_abapgit_git_definitions=>ty_git_branch.
+
+
+    li_repo_online ?= zcl_abapgit_repo_srv=>get_instance( )->get( iv_key ).
+
+    " Choose the source branch that the new branch will be created from
+    li_popups = zcl_abapgit_ui_factory=>get_popups( ).
+    ls_source_branch = li_popups->branch_list_popup(
+      iv_url                 = li_repo_online->get_url( )
+      iv_default_branch      = li_repo_online->get_selected_branch( )
+      iv_title               = 'Create Branch From'
+      iv_text                = 'Select the source branch for the new branch'
+      iv_show_switch_message = abap_false ).
+    IF ls_source_branch-name IS INITIAL.
+      RAISE EXCEPTION TYPE zcx_abapgit_cancel.
+    ENDIF.
+
+    create_branch_common(
+      iv_key                = iv_key
+      iv_source_branch_name = ls_source_branch-name
+      iv_source_commit      = ls_source_branch-sha1 ).
+
+  ENDMETHOD.
+
+
+  METHOD create_branch_common.
+
+    DATA: lv_name        TYPE string,
+          lv_cancel      TYPE abap_bool,
+          li_repo_online TYPE REF TO zif_abapgit_repo_online,
           lv_msg         TYPE string,
           li_popups      TYPE REF TO zif_abapgit_popups.
 
@@ -144,18 +183,41 @@ CLASS ZCL_ABAPGIT_SERVICES_GIT IMPLEMENTATION.
     li_repo_online ?= zcl_abapgit_repo_srv=>get_instance( )->get( iv_key ).
 
     li_popups = zcl_abapgit_ui_factory=>get_popups( ).
-    ls_branch = li_popups->branch_list_popup( iv_url         = li_repo_online->get_url( )
-                                              iv_hide_branch = li_repo_online->get_selected_branch( )
-                                              iv_hide_head   = abap_true ).
-    IF ls_branch IS INITIAL.
+    li_popups->create_branch_popup(
+      EXPORTING
+        iv_source_branch_name = iv_source_branch_name
+      IMPORTING
+        ev_name               = lv_name
+        ev_cancel             = lv_cancel ).
+
+    IF lv_cancel = abap_true.
       RAISE EXCEPTION TYPE zcx_abapgit_cancel.
     ENDIF.
 
+    li_repo_online->create_branch(
+      iv_name = lv_name
+      iv_from = iv_source_commit ).
+
+    lv_msg = |Branch created from { zcl_abapgit_git_branch_utils=>get_display_name( iv_source_branch_name )
+      } as new branch { zcl_abapgit_git_branch_utils=>get_display_name( lv_name ) }|.
+    MESSAGE lv_msg TYPE 'S'.
+
+  ENDMETHOD.
+
+
+  METHOD delete_branch.
+
+    DATA: li_repo_online TYPE REF TO zif_abapgit_repo_online,
+          lv_msg         TYPE string.
+
+
+    li_repo_online ?= zcl_abapgit_repo_srv=>get_instance( )->get( iv_key ).
+
     zcl_abapgit_git_porcelain=>delete_branch(
       iv_url    = li_repo_online->get_url( )
-      is_branch = ls_branch ).
+      is_branch = is_branch ).
 
-    lv_msg = |Branch { ls_branch-display_name } deleted|.
+    lv_msg = |Branch { is_branch-display_name } deleted|.
     MESSAGE lv_msg TYPE 'S'.
 
   ENDMETHOD.
@@ -164,21 +226,15 @@ CLASS ZCL_ABAPGIT_SERVICES_GIT IMPLEMENTATION.
   METHOD delete_tag.
 
     DATA: li_repo_online TYPE REF TO zif_abapgit_repo_online,
-          ls_tag         TYPE zif_abapgit_git_definitions=>ty_git_tag,
           lv_text        TYPE string.
 
     li_repo_online ?= zcl_abapgit_repo_srv=>get_instance( )->get( iv_key ).
 
-    ls_tag = zcl_abapgit_ui_factory=>get_popups( )->tag_list_popup( li_repo_online->get_url( ) ).
-    IF ls_tag IS INITIAL.
-      RAISE EXCEPTION TYPE zcx_abapgit_cancel.
-    ENDIF.
-
     zcl_abapgit_git_porcelain=>delete_tag(
       iv_url = li_repo_online->get_url( )
-      is_tag = ls_tag ).
+      is_tag = is_tag ).
 
-    lv_text = |Tag { ls_tag-display_name } deleted|.
+    lv_text = |Tag { is_tag-display_name } deleted|.
 
     MESSAGE lv_text TYPE 'S'.
 
@@ -200,22 +256,18 @@ CLASS ZCL_ABAPGIT_SERVICES_GIT IMPLEMENTATION.
 
   METHOD switch_branch.
 
-    DATA: li_repo_online TYPE REF TO zif_abapgit_repo_online,
-          ls_branch      TYPE zif_abapgit_git_definitions=>ty_git_branch.
+    DATA li_repo_online TYPE REF TO zif_abapgit_repo_online.
 
 
     li_repo_online ?= zcl_abapgit_repo_srv=>get_instance( )->get( iv_key ).
 
-    ls_branch = zcl_abapgit_ui_factory=>get_popups( )->branch_list_popup(
-      iv_url             = li_repo_online->get_url( )
-      iv_default_branch  = li_repo_online->get_selected_branch( )
-      iv_show_new_option = abap_true ).
-    IF ls_branch IS INITIAL.
-      RAISE EXCEPTION TYPE zcx_abapgit_cancel.
+    IF is_branch-name = zif_abapgit_popups=>c_new_branch_label.
+      create_branch( iv_key ).
+      RETURN.
     ENDIF.
 
-    IF ls_branch-name = zif_abapgit_popups=>c_new_branch_label.
-      create_branch( iv_key ).
+    IF is_branch-name = zif_abapgit_popups=>c_new_branch_from_label.
+      create_branch_from( iv_key ).
       RETURN.
     ENDIF.
 
@@ -223,7 +275,7 @@ CLASS ZCL_ABAPGIT_SERVICES_GIT IMPLEMENTATION.
     li_repo_online->select_commit( '' ).
     li_repo_online->switch_origin( '' ).
 
-    li_repo_online->select_branch( ls_branch-name ).
+    li_repo_online->select_branch( is_branch-name ).
     COMMIT WORK AND WAIT.
 
   ENDMETHOD.
@@ -232,25 +284,19 @@ CLASS ZCL_ABAPGIT_SERVICES_GIT IMPLEMENTATION.
   METHOD switch_tag.
 
     DATA: li_repo_online TYPE REF TO zif_abapgit_repo_online,
-          ls_tag         TYPE zif_abapgit_git_definitions=>ty_git_tag,
           lv_text        TYPE string.
 
     li_repo_online ?= zcl_abapgit_repo_srv=>get_instance( )->get( iv_key ).
-
-    ls_tag = zcl_abapgit_ui_factory=>get_popups( )->tag_list_popup( li_repo_online->get_url( ) ).
-    IF ls_tag IS INITIAL.
-      RAISE EXCEPTION TYPE zcx_abapgit_cancel.
-    ENDIF.
 
     " Reset commit and pull request
     li_repo_online->select_commit( '' ).
     li_repo_online->switch_origin( '' ).
 
-    li_repo_online->select_branch( zcl_abapgit_git_tag=>remove_peel( ls_tag-name ) ).
+    li_repo_online->select_branch( zcl_abapgit_git_tag=>remove_peel( is_tag-name ) ).
 
     COMMIT WORK AND WAIT.
 
-    lv_text = |Tag switched to { ls_tag-display_name } |.
+    lv_text = |Tag switched to { is_tag-display_name } |.
 
     MESSAGE lv_text TYPE 'S'.
 

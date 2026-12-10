@@ -45,7 +45,9 @@ CLASS zcl_abapgit_ortec_bulk_exists DEFINITION
     TYPES:
       BEGIN OF ty_intf_raw,
         clsname  TYPE seoclassdf-clsname,
+        version  TYPE seoclassdf-version,
         category TYPE seoclassdf-category,
+        clsproxy TYPE seoclassdf-clsproxy,
       END OF ty_intf_raw.
     TYPES ty_intf_raw_tab TYPE STANDARD TABLE OF ty_intf_raw WITH DEFAULT KEY.
     " OPP-E: CLAS handler types
@@ -840,28 +842,34 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     TRY.
         " Step 1: existence + category via SEOCLASSDF
         " version '0'/'1' matches the behavior of SEO_CLASS_EXISTENCE_CHECK
-        SELECT clsname, category
+        SELECT clsname, version, category, clsproxy
           FROM seoclassdf
           INTO TABLE @lt_raw
           FOR ALL ENTRIES IN @lt_keys
           WHERE clsname = @lt_keys-table_line
             AND ( version = '0' OR version = '1' ).
 
-        " Exclude WebDynpro-generated interfaces — identical to standard INTF~EXISTS
+        " Like standard INTF~EXISTS: decide on the active row, else the inactive one
+        SORT lt_raw BY clsname ASCENDING version DESCENDING.
+        DELETE ADJACENT DUPLICATES FROM lt_raw COMPARING clsname.
+
+        " Exclude WebDynpro-generated interfaces - identical to standard INTF~EXISTS
         LOOP AT lt_raw INTO DATA(ls_raw).
           IF ls_raw-category <> lv_wd_cat.
             INSERT ls_raw-clsname INTO TABLE et_existing.
           ENDIF.
         ENDLOOP.
 
-        " Step 2: exclude proxy-generated interfaces — mirrors SPROXHDR check in INTF~EXISTS
-        IF et_existing IS NOT INITIAL.
+        " Step 2: exclude proxy-generated interfaces - standard INTF~EXISTS checks
+        " SPROXHDR only for interfaces flagged as proxy (SEOCLASSDF-CLSPROXY)
+        DELETE lt_raw WHERE category = lv_wd_cat OR clsproxy <> abap_true.
+        IF lt_raw IS NOT INITIAL.
           SELECT obj_name
             FROM sproxhdr
             INTO TABLE @et_proxy_gen
-            FOR ALL ENTRIES IN @et_existing
+            FOR ALL ENTRIES IN @lt_raw
             WHERE object   = 'INTF'
-              AND obj_name = @et_existing-table_line.
+              AND obj_name = @lt_raw-clsname.
         ENDIF.
       CATCH cx_root.
         CLEAR et_existing.
