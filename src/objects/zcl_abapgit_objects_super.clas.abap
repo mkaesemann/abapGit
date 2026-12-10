@@ -428,6 +428,15 @@ CLASS zcl_abapgit_objects_super IMPLEMENTATION.
 
   METHOD serialize_longtexts_multiple.
 
+    " ORTEC: serve the long texts from the serializer DOKIL prefetch when it is active
+    IF zcl_abapgit_ortec_ser_pref=>serialize_longtexts_multiple(
+         iv_object_name  = ms_item-obj_name
+         it_longtext_ids = it_longtext_ids
+         io_i18n_params  = mo_i18n_params
+         ii_xml          = ii_xml ) = abap_true.
+      RETURN.
+    ENDIF.
+
     zcl_abapgit_factory=>get_longtexts( )->serialize_multiple(
       iv_object_name  = ms_item-obj_name
       it_longtext_ids = it_longtext_ids

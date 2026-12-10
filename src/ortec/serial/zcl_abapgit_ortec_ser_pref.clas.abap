@@ -101,6 +101,19 @@ CLASS zcl_abapgit_ortec_ser_pref DEFINITION
     CLASS-METHODS prepare_dokil_only
       IMPORTING it_tadir TYPE zif_abapgit_definitions=>ty_tadir_tt.
 
+    "! ORTEC counterpart of ZCL_ABAPGIT_LONGTEXTS->SERIALIZE_MULTIPLE (upstream 1.134,
+    "! used by CLAS/INTF): serves all long text IDs from the DOKIL prefetch instead of
+    "! one LIKE-SELECT on DOKIL per object. Writes the same XML nodes in the same order.
+    "! Returns abap_false without writing anything when the prefetch is not the
+    "! authoritative DOKIL source of this run; the caller then runs the standard code.
+    CLASS-METHODS serialize_longtexts_multiple
+      IMPORTING iv_object_name    TYPE clike
+                it_longtext_ids   TYPE zif_abapgit_longtexts=>ty_longtext_ids
+                io_i18n_params    TYPE REF TO zcl_abapgit_i18n_params
+                ii_xml            TYPE REF TO zif_abapgit_xml_output
+      RETURNING VALUE(rv_handled) TYPE abap_bool
+      RAISING   zcx_abapgit_exception.
+
   PRIVATE SECTION.
     TYPES:
       BEGIN OF ty_msag_cache,
@@ -560,6 +573,12 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
           APPEND LINES OF lt_tmp TO lt_all.
         ENDIF.
 
+        " An object name can be a prefix of another one (ZCL_A* also matches ZCL_AB);
+        " when both land in different chunks the same DOKIL row is read twice.
+        " Keep each row once and in primary key order, as the standard SELECT returns it.
+        SORT lt_all BY id object langu typ version.
+        DELETE ADJACENT DUPLICATES FROM lt_all COMPARING id object langu typ version.
+
         mt_dokil = lt_all.
         mv_dokil_prepared = abap_true.
       CATCH cx_root.
@@ -598,5 +617,52 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
     CLEAR mt_dokil.
     CLEAR mv_dokil_prepared.
     prepare_dokil( it_tadir ).
+  ENDMETHOD.
+
+
+  METHOD serialize_longtexts_multiple.
+    DATA lt_dokil         TYPE zif_abapgit_definitions=>ty_dokil_tt.
+    DATA lv_longtext_name TYPE string.
+
+    FIELD-SYMBOLS <ls_id> LIKE LINE OF it_longtext_ids.
+
+    " Same condition under which ZCL_ABAPGIT_LONGTEXTS->READ trusts an empty prefetch result
+    IF mv_dokil_prepared = abap_false
+        OR zcl_abapgit_ortec_git_switch=>is_serial_prefetch_active( ) = abap_false.
+      RETURN.
+    ENDIF.
+
+    rv_handled = abap_true.
+
+    " Same checks as the standard implementation
+    LOOP AT it_longtext_ids ASSIGNING <ls_id>.
+      IF <ls_id>-id IS INITIAL.
+        zcx_abapgit_exception=>raise( |serialize_longtexts parameter error| ).
+      ENDIF.
+      IF iv_object_name CA '#'.
+        zcx_abapgit_exception=>raise( |Invalid name for longtext: { <ls_id>-id } { iv_object_name }| ).
+      ENDIF.
+    ENDLOOP.
+
+    LOOP AT it_longtext_ids ASSIGNING <ls_id>.
+      lt_dokil = get_dokil( iv_longtext_id = <ls_id>-id
+                            iv_object_name = iv_object_name ).
+      IF lt_dokil IS INITIAL.
+        CONTINUE.
+      ENDIF.
+
+      lv_longtext_name = <ls_id>-name.
+      IF lv_longtext_name IS INITIAL.
+        lv_longtext_name = 'LONGTEXTS'.
+      ENDIF.
+
+      zcl_abapgit_factory=>get_longtexts( )->serialize(
+        iv_longtext_name = lv_longtext_name
+        iv_object_name   = iv_object_name
+        iv_longtext_id   = <ls_id>-id
+        it_dokil         = lt_dokil
+        ii_xml           = ii_xml
+        io_i18n_params   = io_i18n_params ).
+    ENDLOOP.
   ENDMETHOD.
 ENDCLASS.

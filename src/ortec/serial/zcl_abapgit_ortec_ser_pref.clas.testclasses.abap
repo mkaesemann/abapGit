@@ -475,3 +475,145 @@ CLASS ltcl_msag_batch_wire IMPLEMENTATION.
   ENDMETHOD.
 
 ENDCLASS.
+
+"! SERIALIZE_LONGTEXTS_MULTIPLE (CLAS/INTF long texts from the DOKIL prefetch) against
+"! the standard ZCL_ABAPGIT_LONGTEXTS->SERIALIZE_MULTIPLE. Uses the SAP class
+"! CL_ABAP_TYPEDESCR, which has attribute, method and event documentation in D and E.
+CLASS ltcl_longtexts_multiple DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+
+  PRIVATE SECTION.
+    CONSTANTS c_class TYPE tadir-obj_name VALUE 'CL_ABAP_TYPEDESCR'.
+
+    DATA mv_prefetch_was_active TYPE abap_bool.
+
+    METHODS setup.
+    METHODS teardown.
+
+    METHODS longtext_ids
+      RETURNING VALUE(rt_ids) TYPE zif_abapgit_longtexts=>ty_longtext_ids.
+
+    "! Same XML as the standard implementation, with real content
+    METHODS same_xml_as_standard   FOR TESTING RAISING zcx_abapgit_exception.
+    "! Without an active prefetch nothing is written and the caller runs the standard code
+    METHODS not_handled_inactive   FOR TESTING RAISING zcx_abapgit_exception.
+    "! Prefix object names in different SELECT chunks must not duplicate DOKIL rows
+    METHODS prefetch_no_duplicates FOR TESTING.
+
+ENDCLASS.
+
+
+CLASS ltcl_longtexts_multiple IMPLEMENTATION.
+
+  METHOD setup.
+    mv_prefetch_was_active = zcl_abapgit_ortec_git_switch=>is_serial_prefetch_active( ).
+    zcl_abapgit_ortec_ser_pref=>clear( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    zcl_abapgit_ortec_ser_pref=>clear( ).
+    zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( mv_prefetch_was_active ).
+  ENDMETHOD.
+
+  METHOD longtext_ids.
+    " Same IDs and names as ZCL_ABAPGIT_OBJECT_CLAS
+    APPEND VALUE #( id = 'CA' name = 'LONGTEXTS_CA' ) TO rt_ids.
+    APPEND VALUE #( id = 'CO' name = 'LONGTEXTS_CO' ) TO rt_ids.
+    APPEND VALUE #( id = 'CE' name = 'LONGTEXTS_CE' ) TO rt_ids.
+    APPEND VALUE #( id = 'CT' name = 'LONGTEXTS_CT' ) TO rt_ids.
+  ENDMETHOD.
+
+  METHOD same_xml_as_standard.
+    DATA lt_tadir    TYPE zif_abapgit_definitions=>ty_tadir_tt.
+    DATA lo_i18n     TYPE REF TO zcl_abapgit_i18n_params.
+    DATA li_xml_ortec TYPE REF TO zif_abapgit_xml_output.
+    DATA li_xml_std  TYPE REF TO zif_abapgit_xml_output.
+    DATA lv_xml_ortec TYPE string.
+    DATA lv_xml_std  TYPE string.
+
+    lo_i18n = zcl_abapgit_i18n_params=>new( ).
+    APPEND VALUE #( object = 'CLAS' obj_name = c_class ) TO lt_tadir.
+
+    zcl_abapgit_ortec_ser_pref=>prepare_dokil_only( lt_tadir ).
+    zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_true ).
+
+    CREATE OBJECT li_xml_ortec TYPE zcl_abapgit_xml_output.
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>serialize_longtexts_multiple(
+      iv_object_name  = c_class
+      it_longtext_ids = longtext_ids( )
+      io_i18n_params  = lo_i18n
+      ii_xml          = li_xml_ortec ) ).
+    lv_xml_ortec = li_xml_ortec->render( ).
+
+    zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_false ).
+    CREATE OBJECT li_xml_std TYPE zcl_abapgit_xml_output.
+    zcl_abapgit_factory=>get_longtexts( )->serialize_multiple(
+      iv_object_name  = c_class
+      it_longtext_ids = longtext_ids( )
+      io_i18n_params  = lo_i18n
+      ii_xml          = li_xml_std ).
+    lv_xml_std = li_xml_std->render( ).
+
+    cl_abap_unit_assert=>assert_char_cp( act = lv_xml_std
+                                         exp = '*LONGTEXTS_CO*DESCRIBE_BY_NAME*' ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_xml_std
+                                        act = lv_xml_ortec ).
+  ENDMETHOD.
+
+  METHOD not_handled_inactive.
+    DATA lt_tadir TYPE zif_abapgit_definitions=>ty_tadir_tt.
+    DATA li_xml   TYPE REF TO zif_abapgit_xml_output.
+    DATA li_empty TYPE REF TO zif_abapgit_xml_output.
+
+    CREATE OBJECT li_xml TYPE zcl_abapgit_xml_output.
+    CREATE OBJECT li_empty TYPE zcl_abapgit_xml_output.
+
+    " Prefetch not prepared
+    zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_true ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref=>serialize_longtexts_multiple(
+      iv_object_name  = c_class
+      it_longtext_ids = longtext_ids( )
+      io_i18n_params  = zcl_abapgit_i18n_params=>new( )
+      ii_xml          = li_xml ) ).
+
+    " Prepared, but the serializer prefetch switch is off
+    APPEND VALUE #( object = 'CLAS' obj_name = c_class ) TO lt_tadir.
+    zcl_abapgit_ortec_ser_pref=>prepare_dokil_only( lt_tadir ).
+    zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_false ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref=>serialize_longtexts_multiple(
+      iv_object_name  = c_class
+      it_longtext_ids = longtext_ids( )
+      io_i18n_params  = zcl_abapgit_i18n_params=>new( )
+      ii_xml          = li_xml ) ).
+
+    cl_abap_unit_assert=>assert_equals( exp = li_empty->render( )
+                                        act = li_xml->render( ) ).
+  ENDMETHOD.
+
+  METHOD prefetch_no_duplicates.
+    DATA lt_tadir  TYPE zif_abapgit_definitions=>ty_tadir_tt.
+    DATA lt_dokil  TYPE zif_abapgit_definitions=>ty_dokil_tt.
+    DATA lt_unique TYPE zif_abapgit_definitions=>ty_dokil_tt.
+
+    " CL_ABAP_TYPE* sorts first, 499 fillers follow, CL_ABAP_TYPEDESCR* lands in the
+    " second chunk of 500: both patterns match the CL_ABAP_TYPEDESCR rows
+    APPEND VALUE #( object = 'CLAS' obj_name = 'CL_ABAP_TYPE' ) TO lt_tadir.
+    DO 499 TIMES.
+      APPEND VALUE #( object = 'CLAS'
+                      obj_name = |CL_ABAP_TYPEA{ sy-index WIDTH = 4 ALIGN = RIGHT PAD = '0' }| ) TO lt_tadir.
+    ENDDO.
+    APPEND VALUE #( object = 'CLAS' obj_name = c_class ) TO lt_tadir.
+
+    zcl_abapgit_ortec_ser_pref=>prepare_dokil_only( lt_tadir ).
+
+    lt_dokil = zcl_abapgit_ortec_ser_pref=>get_dokil( iv_longtext_id = 'CO'
+                                                      iv_object_name = c_class ).
+    cl_abap_unit_assert=>assert_not_initial( lt_dokil ).
+
+    lt_unique = lt_dokil.
+    SORT lt_unique BY id object langu typ version.
+    DELETE ADJACENT DUPLICATES FROM lt_unique COMPARING id object langu typ version.
+    cl_abap_unit_assert=>assert_equals( exp = lines( lt_unique )
+                                        act = lines( lt_dokil ) ).
+  ENDMETHOD.
+
+ENDCLASS.
