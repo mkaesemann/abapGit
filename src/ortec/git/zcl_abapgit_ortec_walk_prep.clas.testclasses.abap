@@ -6,10 +6,11 @@ CLASS ltcl_walk_prep DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT F
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key VALUE 'ZAOG_TST_WP'.
 
+    "! ABAP SQL test doubles: every read and write of the ZAOG tables goes to the doubles, never to the live DB
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
-    METHODS cleanup_repo
-      IMPORTING iv_repo TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key.
 
     METHODS build_blob
       IMPORTING iv_text       TYPE string
@@ -40,20 +41,26 @@ CLASS ltcl_walk_prep DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT F
 ENDCLASS.
 
 CLASS ltcl_walk_prep IMPLEMENTATION.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    cleanup_repo( mc_repo ).
-  ENDMETHOD.
-
-  METHOD teardown.
-    cleanup_repo( mc_repo ).
-  ENDMETHOD.
-
-  METHOD cleanup_repo.
-    ROLLBACK WORK.                                     "#EC CI_ROLLBACK
-    DELETE FROM zaog_obj_store WHERE repo_key = iv_repo.
-    DELETE FROM zaog_commit_hist WHERE repo_key = iv_repo.
-    DELETE FROM zaog_repo_state WHERE repo_key = iv_repo.
-    COMMIT WORK.
+    gi_environment->clear_doubles( ).
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
@@ -607,6 +614,11 @@ CLASS ltcl_walk_prep_paths DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION S
     "! Never opted into the ORTEC cache: a needed remote fetch must raise.
     CONSTANTS mc_url TYPE string VALUE 'https://example.invalid/walk-prep-not-opted-in.git'.
 
+    "! ABAP SQL test doubles for the ZAOG tables and ZABAPGIT (ORTEC repository settings read by the
+    "! opt-in check in missing_obj): no test reads or writes live rows
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
     METHODS cleanup.
@@ -673,8 +685,29 @@ ENDCLASS.
 
 CLASS ltcl_walk_prep_paths IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' )
+      ( 'ZABAPGIT' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
     cleanup( ).
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD teardown.
@@ -684,10 +717,6 @@ CLASS ltcl_walk_prep_paths IMPLEMENTATION.
   METHOD cleanup.
     CLEAR zcl_abapgit_ortec_walk_prep=>gv_test_fail_sql.
     CLEAR zcl_abapgit_ortec_walk_prep=>gr_test_objects.
-    ROLLBACK WORK.                                     "#EC CI_ROLLBACK
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
-    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD blob.
