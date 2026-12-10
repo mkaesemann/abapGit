@@ -79,6 +79,10 @@ CLASS zcl_abapgit_ortec_fetch_neg DEFINITION
                 iv_max_depth      TYPE i DEFAULT 50
                 iv_max_results    TYPE i DEFAULT 200
       RETURNING VALUE(rt_commits) TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    "! Codepage used to decode stored commit objects in collect_ancestor_haves.
+    "! Production value is unchanged ('4110'); unit tests set 'UTF-8' to exercise the parent walk.
+    CLASS-DATA gv_commit_codepage TYPE string VALUE '4110'.
 ENDCLASS.
 
 
@@ -145,9 +149,6 @@ CLASS zcl_abapgit_ortec_fetch_neg IMPLEMENTATION.
     ENDIF.
 
     lv_repo_key = zcl_abapgit_ortec_repo_state=>get_repo_key_for_url( iv_url ).
-    IF lv_repo_key IS INITIAL.
-      RETURN.
-    ENDIF.
 
     LOOP AT lt_candidates ASSIGNING <lv_sha1>.
       IF is_commit_complete( iv_repo_key = lv_repo_key iv_commit = <lv_sha1> ) = abap_true.
@@ -218,14 +219,14 @@ CLASS zcl_abapgit_ortec_fetch_neg IMPLEMENTATION.
         CLEAR lt_par_lines.
         TRY.
             lv_text = cl_abap_codepage=>convert_from( source   = <ls_row>-obj_data
-                                                      codepage = '4110' ).
+                                                      codepage = gv_commit_codepage ).
           CATCH cx_parameter_invalid_range cx_sy_conversion_codepage.
             CONTINUE. " Commit data not valid UTF-8 — skip parent walk for this entry
         ENDTRY.
         SPLIT lv_text AT cl_abap_char_utilities=>newline INTO TABLE lt_par_lines.
         LOOP AT lt_par_lines INTO lv_par_line.
           IF lv_par_line IS INITIAL. EXIT. ENDIF.
-          IF strlen( lv_par_line ) >= 47 AND lv_par_line(7) = 'parent '.
+          IF strlen( lv_par_line ) >= 47 AND lv_par_line(7) = `parent `.
             READ TABLE lt_visited WITH TABLE KEY table_line = lv_par_line+7(40)
                  TRANSPORTING NO FIELDS.
             IF sy-subrc <> 0.

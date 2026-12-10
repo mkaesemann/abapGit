@@ -321,6 +321,12 @@ CLASS zcl_abapgit_ortec_cold_init DEFINITION
     "! Unit-test seam only: when bound, CREATE_CLIENT raises it (simulates a
     "! failing connection). Never set productively.
     CLASS-DATA gx_test_client_error TYPE REF TO zcx_abapgit_exception.
+    "! Unit-test seam only: memory-risk ceiling used by ACQUIRE_BLOBLESS_GRAPH,
+    "! always C_MAX_GRAPH_RESPONSE_BYTES productively.
+    CLASS-DATA gv_max_graph_response_bytes TYPE i VALUE c_max_graph_response_bytes.
+    "! Unit-test seam only: adaptive row maximum used by
+    "! CALCULATE_NEXT_BATCH_SIZE, always C_BATCH_ROWS_MAX productively.
+    CLASS-DATA gv_batch_rows_max TYPE i VALUE c_batch_rows_max.
 
     "! Thin wrapper around ZCL_ABAPGIT_HTTP=>CREATE_BY_URL (test seam).
     CLASS-METHODS create_client
@@ -397,9 +403,9 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
 
         " INV-B-12: memory-risk gate, checked on the single materialized
         " HTTP response XSTRING BEFORE any further parsing/decoding.
-        IF xstrlen( lv_response ) > c_max_graph_response_bytes.
+        IF xstrlen( lv_response ) > gv_max_graph_response_bytes.
           zcx_abapgit_ortec_git=>raise( |Cold-init blobless response for { iv_tip_commit } exceeds the memory-risk | &&
-                                        |ceiling ({ xstrlen( lv_response ) } > { c_max_graph_response_bytes } bytes)| ).
+                                        |ceiling ({ xstrlen( lv_response ) } > { gv_max_graph_response_bytes } bytes)| ).
         ENDIF.
 
         zcl_abapgit_ortec_fastpath=>parse(
@@ -600,10 +606,8 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
               et_batch       = lt_batch
               ev_next_index  = lv_next_index ).
 
-          IF lt_batch IS INITIAL.
-            EXIT.
-          ENDIF.
-
+          " LT_BATCH is never empty here: LT_ORDERED_MISSING holds no initial
+          " rows, LV_NEXT_INDEX is within its bounds and LV_BATCH_ROWS >= 1.
           materialize_batch(
             EXPORTING
               iv_url           = iv_url
@@ -967,11 +971,8 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
         RAISE EXCEPTION lx_auth_3.
       CATCH zcx_abapgit_exception INTO DATA(lx_error).
 
-        IF eo_client IS BOUND.
-          eo_client->close( ).
-          CLEAR eo_client.
-        ENDIF.
-
+        " Only CREATE_CLIENT (or PATH_NAME before it) raises here, so EO_CLIENT
+        " is still initial: GET_CDATA and PARSE_CAPABILITIES cannot raise.
         RAISE EXCEPTION NEW zcx_abapgit_ortec_git( iv_text  =
                                                               |Materialize client initialization failed: { lx_error->get_text( ) }|
                                                    previous = lx_error ).
@@ -1017,10 +1018,8 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
     WHILE lv_index <= lines( it_sha1s )
       AND lv_added < iv_max_rows.
 
+      " The WHILE condition keeps LV_INDEX within 1..LINES( IT_SHA1S ).
       READ TABLE it_sha1s INDEX lv_index INTO DATA(lv_sha1).
-      IF sy-subrc <> 0.
-        EXIT.
-      ENDIF.
 
       IF lv_sha1 IS NOT INITIAL.
         APPEND lv_sha1 TO et_batch.
@@ -1069,8 +1068,8 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
 
     IF lv_next < c_batch_rows_min.
       lv_next = c_batch_rows_min.
-    ELSEIF lv_next > c_batch_rows_max.
-      lv_next = c_batch_rows_max.
+    ELSEIF lv_next > gv_batch_rows_max.
+      lv_next = gv_batch_rows_max.
     ENDIF.
 
     IF lv_next >

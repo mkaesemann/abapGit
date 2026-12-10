@@ -984,6 +984,12 @@ CLASS ltcl_cold_http DEFINITION FINAL
     METHODS split_single_entry FOR TESTING RAISING cx_static_check.
     METHODS snapshot_fetches_and_publishes FOR TESTING RAISING cx_static_check.
     METHODS snapshot_guards FOR TESTING RAISING cx_static_check.
+    "! A blobless response above the memory-risk ceiling raises before
+    "! anything is decoded or certified.
+    METHODS graph_response_over_ceiling FOR TESTING RAISING cx_static_check.
+    "! The adaptive size never exceeds the serializer's hard want maximum,
+    "! even if the adaptive row maximum were configured above it.
+    METHODS next_size_capped_by_want_max FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 
 CLASS ltcl_cold_http IMPLEMENTATION.
@@ -1011,7 +1017,42 @@ CLASS ltcl_cold_http IMPLEMENTATION.
   METHOD teardown.
     CLEAR zcl_abapgit_ortec_cold_init=>go_test_client.
     CLEAR zcl_abapgit_ortec_cold_init=>gx_test_client_error.
+    zcl_abapgit_ortec_cold_init=>gv_max_graph_response_bytes = zcl_abapgit_ortec_cold_init=>c_max_graph_response_bytes.
+    zcl_abapgit_ortec_cold_init=>gv_batch_rows_max = zcl_abapgit_ortec_cold_init=>c_batch_rows_max.
     cleanup_store( ).
+  ENDMETHOD.
+
+  METHOD graph_response_over_ceiling.
+    APPEND sideband( pack_of( mt_objects ) ) TO mo_client->mt_responses.
+    zcl_abapgit_ortec_cold_init=>gv_max_graph_response_bytes = 10.
+
+    TRY.
+        zcl_abapgit_ortec_cold_init=>acquire_blobless_graph(
+          iv_url        = mc_url
+          iv_repo_key   = mc_repo
+          iv_tip_commit = mv_commit ).
+        cl_abap_unit_assert=>fail( 'An oversized response must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'memory-risk' ) ).
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo
+                                                                           iv_sha1     = mv_commit ) ).
+    DATA(ls_state) = zcl_abapgit_ortec_mat_state=>get_state( iv_repo_key = mc_repo iv_commit = mv_commit ).
+    cl_abap_unit_assert=>assert_differs(
+      act = ls_state-hist_level
+      exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-graph_complete ).
+  ENDMETHOD.
+
+  METHOD next_size_capped_by_want_max.
+    zcl_abapgit_ortec_cold_init=>gv_batch_rows_max = zcl_abapgit_ortec_fetch_req=>c_materialize_batch_max * 4.
+
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_cold_init=>calculate_next_batch_size(
+              iv_current_rows   = zcl_abapgit_ortec_fetch_req=>c_materialize_batch_max
+              iv_response_bytes = 1000
+              iv_split_used     = abap_false )
+      exp = zcl_abapgit_ortec_fetch_req=>c_materialize_batch_max ).
   ENDMETHOD.
 
   METHOD assert_auth_reached.

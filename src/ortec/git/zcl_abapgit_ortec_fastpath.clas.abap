@@ -406,6 +406,20 @@ CLASS zcl_abapgit_ortec_fastpath DEFINITION
     CLASS-DATA gv_test_branch_sha1  TYPE zif_abapgit_git_definitions=>ty_sha1.
     CLASS-DATA gx_test_client_error TYPE REF TO zcx_abapgit_exception.
     CLASS-DATA gr_test_active       TYPE REF TO abap_bool.
+    "! Unit-test fault injection only - never set productively. Names the
+    "! failure point (LOCK, ATTEMPT, PERSIST, DECODE, STD_DECODE, RANGE_CAPS,
+    "! RANGE_PARSE) at which
+    "! RAISE_IF_TEST_FAIL raises; blank = no fault (productive behavior).
+    CLASS-DATA gv_test_fail         TYPE string.
+
+    "! Raises if GV_TEST_FAIL names iv_point (test seam): ZCX_ABAPGIT_EXCEPTION
+    "! for points named STD_*, CX_SY_RANGE_OUT_OF_BOUNDS for RANGE_*,
+    "! ZCX_ABAPGIT_ORTEC_GIT otherwise.
+    CLASS-METHODS raise_if_test_fail
+      IMPORTING iv_point TYPE string
+      RAISING   zcx_abapgit_ortec_git
+                zcx_abapgit_exception
+                cx_sy_range_out_of_bounds.
 
     "! ZCL_ABAPGIT_ORTEC_GIT_SWITCH=>IS_ACTIVE_FOR_REPO (test seam).
     CLASS-METHODS is_active
@@ -479,6 +493,7 @@ CLASS zcl_abapgit_ortec_fastpath IMPLEMENTATION.
     FIND FIRST OCCURRENCE OF lv_null IN lv_ref_data MATCH OFFSET lv_null_pos.
     IF sy-subrc = 0.
       TRY.
+          raise_if_test_fail( 'RANGE_CAPS' ).
           lv_offset = lv_null_pos + 1.
           lv_caps = lv_ref_data+lv_offset.
           FIND FIRST OCCURRENCE OF cl_abap_char_utilities=>newline IN lv_caps
@@ -778,8 +793,10 @@ METHOD pull_by_branch.
         " continue normally" graceful-degrade pattern) - never a hard
         " failure.
         TRY.
+            raise_if_test_fail( 'LOCK' ).
             lv_lock_id = zcl_abapgit_ortec_pack_dec=>acquire_repo_lock( iv_repo_key = lv_repo_key ).
             lv_lock_held = abap_true.
+            raise_if_test_fail( 'ATTEMPT' ).
             lv_attempt_id = zcl_abapgit_ortec_mat_state=>begin_attempt(
                                 iv_repo_key = lv_repo_key
                                 iv_commit   = lv_remote_sha ).
@@ -847,6 +864,7 @@ METHOD pull_by_branch.
 
             " Update repo state to mark successful resume
             TRY.
+                raise_if_test_fail( 'PERSIST' ).
                 zcl_abapgit_ortec_fastpath=>persist_pull_result(
                     iv_url         = iv_url
                     iv_branch_name = iv_branch_name
@@ -859,10 +877,9 @@ METHOD pull_by_branch.
                 " State update non-critical
             ENDTRY.
 
-            IF lv_lock_held = abap_true.
-              zcl_abapgit_ortec_pack_dec=>release_repo_lock( lv_lock_id ).
-              CLEAR lv_lock_held.
-            ENDIF.
+            " Always held here: LT_RESUMED is only filled under the lock.
+            zcl_abapgit_ortec_pack_dec=>release_repo_lock( lv_lock_id ).
+            CLEAR lv_lock_held.
 
             lv_fp_duration = lo_fp_timer->end( ).
             report_progress( ii_progress = li_progress
@@ -870,10 +887,9 @@ METHOD pull_by_branch.
               iv_text = |Git: Completed ({ lines( rs_result-objects ) } objects, { lv_fp_duration }, cache reuse - resumed)| ).
             RETURN. " Success! Avoid redundant GET from remote.
           CATCH zcx_abapgit_exception.
-            IF lv_lock_held = abap_true.
-              zcl_abapgit_ortec_pack_dec=>release_repo_lock( lv_lock_id ).
-              CLEAR lv_lock_held.
-            ENDIF.
+            " Still held: only FULL_TREE, before the release above, raises.
+            zcl_abapgit_ortec_pack_dec=>release_repo_lock( lv_lock_id ).
+            CLEAR lv_lock_held.
             CLEAR rs_result.
             RETURN.
         ENDTRY.
@@ -912,11 +928,7 @@ METHOD pull_by_branch.
           rs_result-objects = zcl_abapgit_ortec_obj_store=>get_reachable_objects(
             iv_repo_key = lv_repo_key
             iv_commit   = rs_result-commit ).
-
-          IF rs_result-objects IS INITIAL.
-            CLEAR rs_result.
-            RETURN.
-          ENDIF.
+          " Never empty: GET_REACHABLE_OBJECTS returns the commit or raises.
 
           lt_expanded = zcl_abapgit_git_objects=>full_tree(
                             it_objects = rs_result-objects
@@ -1406,9 +1418,9 @@ METHOD upload_pack.
     ENDIF.
 
     TRY.
+        raise_if_test_fail( 'STD_DECODE' ).
         IF is_active( iv_url ) = abap_true.
           DATA lv_ortec_rk TYPE zcl_abapgit_ortec_pack_dec=>ty_repo_key.
-          DATA lv_via_streaming TYPE abap_bool.
           lv_ortec_rk = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( iv_url ).
           IF lv_ortec_rk IS NOT INITIAL.
             " Phase 4 routing: the streaming decoder is the DEFAULT engine for
@@ -1422,6 +1434,7 @@ METHOD upload_pack.
             " re-decode is safe (unlike the standard abapGit decoder, which
             " the comment below this TRY still correctly refuses to use).
             TRY.
+                raise_if_test_fail( 'DECODE' ).
                 report_progress( ii_progress = ii_progress
                   iv_current = zcl_abapgit_ortec_fastpath=>c_progress_phase_decode
                   iv_text = 'Git: Decoding pack' ).
@@ -1430,7 +1443,6 @@ METHOD upload_pack.
                   iv_repo_key = lv_ortec_rk
                   iv_url      = iv_url
                   ii_progress = ii_progress ).
-                lv_via_streaming = abap_true.
               CATCH zcx_abapgit_ortec_git INTO DATA(lx_streaming).
                 " TEMPORARY DIAGNOSTIC (2026-07-17): a live repo is hitting
                 " SYSTEM_NO_ROLL via the fallback tier below, meaning
@@ -1448,22 +1460,14 @@ METHOD upload_pack.
                 RAISE EXCEPTION lx_streaming.
             ENDTRY.
             IF rt_objects IS NOT INITIAL.
-              " decode_and_persist/decode_streaming already called
-              " invalidate_cache() internally. rt_objects is either the full
-              " merged set (fallback tier) or the sparse commit-only set
-              " (streaming, the default) - the object count in the progress
-              " message below reflects whichever actually ran, made visible
-              " so a streaming->fallback event is never silently normalized.
+              " decode_streaming already called invalidate_cache() internally.
+              " rt_objects is the sparse commit-only set of the streaming
+              " decoder - the only decoder while the fallback tier above is
+              " disabled (restore a "fallback decoder" message with it).
               lv_fetch_duration = lo_fetch_timer->end( ).
-              IF lv_via_streaming = abap_true.
-                report_progress( ii_progress = ii_progress
-                  iv_current = zcl_abapgit_ortec_fastpath=>c_progress_phase_complete
-                  iv_text = |Git: Completed ({ lines( rt_objects ) } objects, { lv_fetch_duration }, streaming decoder)| ).
-              ELSE.
-                report_progress( ii_progress = ii_progress
-                  iv_current = zcl_abapgit_ortec_fastpath=>c_progress_phase_complete
-                  iv_text = |Git: Completed ({ lines( rt_objects ) } objects, { lv_fetch_duration }, fallback decoder)| ).
-              ENDIF.
+              report_progress( ii_progress = ii_progress
+                iv_current = zcl_abapgit_ortec_fastpath=>c_progress_phase_complete
+                iv_text = |Git: Completed ({ lines( rt_objects ) } objects, { lv_fetch_duration }, streaming decoder)| ).
               RETURN.
             ENDIF.
           ENDIF.
@@ -1713,6 +1717,7 @@ METHOD upload_pack.
     CLEAR: et_shallow, et_unshallow.
 
     TRY.
+        raise_if_test_fail( 'RANGE_PARSE' ).
         WHILE xstrlen( cv_data ) >= 4.
           lv_len = zcl_abapgit_git_utils=>length_utf8_hex( cv_data ).
 
@@ -1837,13 +1842,11 @@ METHOD upload_pack.
     IF is_active( iv_url ) = abap_false.
       RETURN.
     ENDIF.
+    " Never initial afterwards: RESOLVE_REPO_KEY always returns a key.
     IF iv_repo_key IS NOT INITIAL.
       lv_repo_key = iv_repo_key.
     ELSE.
       lv_repo_key = resolve_repo_key( iv_url ).
-    ENDIF.
-    IF lv_repo_key IS INITIAL.
-      RETURN.
     ENDIF.
 
     " ORTEC D2b2: if the caller (e.g. fastpath's own pull_by_branch or
@@ -1945,6 +1948,19 @@ METHOD upload_pack.
 
   METHOD resolve_repo_key.
     rv_key = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( iv_url ).
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail.
+    IF gv_test_fail <> iv_point.
+      RETURN.
+    ENDIF.
+    IF iv_point CP 'STD_*'.
+      zcx_abapgit_exception=>raise( |Test fault injected: { iv_point }| ).
+    ENDIF.
+    IF iv_point CP 'RANGE_*'.
+      RAISE EXCEPTION TYPE cx_sy_range_out_of_bounds.
+    ENDIF.
+    zcx_abapgit_ortec_git=>raise( |Test fault injected: { iv_point }| ).
   ENDMETHOD.
 
   METHOD is_active.

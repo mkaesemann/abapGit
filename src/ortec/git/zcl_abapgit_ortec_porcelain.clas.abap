@@ -248,6 +248,20 @@ CLASS zcl_abapgit_ortec_porcelain DEFINITION
     CLASS-METHODS next_test_answer
       IMPORTING iv_call          TYPE string
       RETURNING VALUE(rs_answer) TYPE ty_test_answer.
+
+    "! Unit-test fault injection only - never set productively. Blank-separated
+    "! failure points (BACKFILL, WALK, RECOVERY, LOCK) at which the
+    "! RAISE_IF_TEST_* methods raise; blank = no fault (productive behavior).
+    CLASS-DATA gv_test_fail TYPE string.
+
+    "! Raises ZCX_ABAPGIT_ORTEC_GIT if GV_TEST_FAIL contains iv_point (test seam)
+    CLASS-METHODS raise_if_test_fail
+      IMPORTING iv_point TYPE string
+      RAISING   zcx_abapgit_ortec_git.
+
+    "! Raises a walk error (ZCX_ABAPGIT_EXCEPTION) if GV_TEST_FAIL contains WALK (test seam)
+    CLASS-METHODS raise_if_test_walk_fail
+      RAISING zcx_abapgit_exception.
 ENDCLASS.
 
 
@@ -747,6 +761,7 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
           " At most one opportunistic, bounded, local-only backfill attempt
           " (design §3a) - never retried within the same call.
           TRY.
+              raise_if_test_fail( 'BACKFILL' ).
               lv_backfilled = zcl_abapgit_ortec_have_policy=>try_backfill_target(
                 iv_repo_key      = lv_ortec_repo_key
                 iv_target_commit = lv_target_commit
@@ -880,6 +895,7 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
       iv_text = |Git: reconstructing files ({ lines( rs_result-objects ) } objects fetched)| ).
 
     TRY.
+        raise_if_test_walk_fail( ).
         rs_result-files = pull(
                               iv_commit   = rs_result-commit
                               it_objects  = rs_result-objects
@@ -907,6 +923,7 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
           " branches cached for the same repo simply redo have-negotiation
           " on their own next fetch.
           TRY.
+              raise_if_test_fail( 'RECOVERY' ).
               zcl_abapgit_ortec_repo_state=>invalidate_all_history( iv_repo_key = lv_ortec_repo_key ).
               COMMIT WORK.
 
@@ -968,6 +985,7 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
     " itself already handles a blank key by returning early with no writes.
     IF lv_ortec_repo_key IS NOT INITIAL.
       TRY.
+          raise_if_test_fail( 'LOCK' ).
           lv_porc_lock_id = zcl_abapgit_ortec_pack_dec=>acquire_repo_lock( iv_repo_key = lv_ortec_repo_key ).
           lv_porc_lock_held = abap_true.
           lv_porc_attempt_id = zcl_abapgit_ortec_mat_state=>begin_attempt(
@@ -1405,6 +1423,20 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
       iv_new         = iv_new
       iv_branch_name = iv_branch_name
       iv_pack        = iv_pack ).
+  ENDMETHOD.
+
+
+  METHOD raise_if_test_fail.
+    IF gv_test_fail CS iv_point.
+      zcx_abapgit_ortec_git=>raise( |Test fault injected: { iv_point }| ).
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD raise_if_test_walk_fail.
+    IF gv_test_fail CS 'WALK'.
+      zcx_abapgit_exception=>raise( |{ zcl_abapgit_ortec_git_switch=>c_walk_error_prefix } test fault injected| ).
+    ENDIF.
   ENDMETHOD.
 
 

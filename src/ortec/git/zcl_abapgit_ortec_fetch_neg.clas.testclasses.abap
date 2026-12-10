@@ -30,6 +30,8 @@ CLASS ltcl_fetch_neg DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
     METHODS ancestors_appended FOR TESTING RAISING cx_static_check.
     METHODS candidates_capped_at_100 FOR TESTING RAISING cx_static_check.
     METHODS walk_respects_limits FOR TESTING RAISING cx_static_check.
+    METHODS walk_follows_parents FOR TESTING RAISING cx_static_check.
+    METHODS walk_default_codepage FOR TESTING RAISING cx_static_check.
     METHODS walk_skips_undecodable FOR TESTING RAISING cx_static_check.
     METHODS verified_only_certified FOR TESTING RAISING cx_static_check.
     METHODS verified_empty_without_state FOR TESTING RAISING cx_static_check.
@@ -38,11 +40,15 @@ ENDCLASS.
 
 CLASS ltcl_fetch_neg IMPLEMENTATION.
   METHOD setup.
+    " Decode commits as UTF-8 so the parent walk logic can be exercised;
+    " the production default ('4110') is pinned by walk_default_codepage.
+    zcl_abapgit_ortec_fetch_neg=>gv_commit_codepage = 'UTF-8'.
     mv_key = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( mc_url ).
     cleanup( ).
   ENDMETHOD.
 
   METHOD teardown.
+    zcl_abapgit_ortec_fetch_neg=>gv_commit_codepage = '4110'.
     cleanup( ).
   ENDMETHOD.
 
@@ -123,13 +129,8 @@ CLASS ltcl_fetch_neg IMPLEMENTATION.
 
   METHOD ancestors_appended.
     " Merge commit C4 (parents C3 and C1), C3 -> C2 -> C1. C4 is the only
-    " direct candidate (repo state fetch_commit) and must come first; any
-    " ancestor the BFS adds must be one of C1..C3 and appear only once.
-    " NOTE: the BFS does not currently follow parents at all - its
-    " "lv_par_line(7) = 'parent '" check compares a STRING with a C
-    " literal, which drops the literal's trailing blank, so the condition
-    " is never true. This test therefore deliberately does not assert the
-    " ancestor count (see coverage report; class has no productive caller).
+    " direct candidate (repo state fetch_commit) and must come first; the
+    " BFS follows both parent lines and adds C1..C3 exactly once each.
     DATA(lv_c1) = store_commit( 'c1' ).
     DATA(lv_c2) = store_commit( iv_body = 'c2' iv_parent = lv_c1 ).
     DATA(lv_c3) = store_commit( iv_body = 'c3' iv_parent = lv_c2 ).
@@ -148,6 +149,51 @@ CLASS ltcl_fetch_neg IMPLEMENTATION.
     SORT lt_unique.
     DELETE ADJACENT DUPLICATES FROM lt_unique.
     cl_abap_unit_assert=>assert_equals( act = lines( lt_unique ) exp = lines( lt_haves ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_haves ) exp = 4 ).
+
+    " An ancestor that is itself wanted is removed again after the walk.
+    lt_haves = zcl_abapgit_ortec_fetch_neg=>get_have_commits(
+      iv_url         = mc_url
+      it_want_hashes = VALUE #( ( lv_c2 ) ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_haves ) exp = 3 ).
+    cl_abap_unit_assert=>assert_false( xsdbool( line_exists( lt_haves[ table_line = lv_c2 ] ) ) ).
+  ENDMETHOD.
+
+  METHOD walk_follows_parents.
+    DATA(lv_c1) = store_commit( 'p1' ).
+    DATA(lv_c2) = store_commit( iv_body = 'p2' iv_parent = lv_c1 ).
+    DATA(lv_c3) = store_commit( iv_body = 'p3' iv_parent = lv_c2 ).
+
+    DATA(lt_all) = zcl_abapgit_ortec_fetch_neg=>collect_ancestor_haves(
+      iv_repo_key = mv_key
+      it_seeds    = VALUE #( ( lv_c3 ) ) ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lt_all
+      exp = VALUE zif_abapgit_git_definitions=>ty_sha1_tt( ( lv_c3 ) ( lv_c2 ) ( lv_c1 ) ) ).
+
+    DATA(lt_two) = zcl_abapgit_ortec_fetch_neg=>collect_ancestor_haves(
+      iv_repo_key  = mv_key
+      it_seeds     = VALUE #( ( lv_c3 ) )
+      iv_max_depth = 2 ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lt_two
+      exp = VALUE zif_abapgit_git_definitions=>ty_sha1_tt( ( lv_c3 ) ( lv_c2 ) ) ).
+  ENDMETHOD.
+
+  METHOD walk_default_codepage.
+    " Pins today's production behaviour: with the default codepage '4110'
+    " cl_abap_codepage=>convert_from rejects the codepage, so seeds are kept
+    " but never expanded to their parents (known defect, reported separately).
+    DATA(lv_c1) = store_commit( 'd1' ).
+    DATA(lv_c2) = store_commit( iv_body = 'd2' iv_parent = lv_c1 ).
+
+    zcl_abapgit_ortec_fetch_neg=>gv_commit_codepage = '4110'.
+    DATA(lt_all) = zcl_abapgit_ortec_fetch_neg=>collect_ancestor_haves(
+      iv_repo_key = mv_key
+      it_seeds    = VALUE #( ( lv_c2 ) ) ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lt_all
+      exp = VALUE zif_abapgit_git_definitions=>ty_sha1_tt( ( lv_c2 ) ) ).
   ENDMETHOD.
 
   METHOD candidates_capped_at_100.

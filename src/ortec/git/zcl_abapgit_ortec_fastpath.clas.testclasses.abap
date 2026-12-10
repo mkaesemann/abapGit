@@ -1235,6 +1235,13 @@ CLASS ltcl_fastpath_http DEFINITION FINAL
     METHODS buffer_thin_haves_and_force FOR TESTING RAISING cx_static_check.
     METHODS pull_resume_bad_raw_pack FOR TESTING RAISING cx_static_check.
     METHODS filtered_fetch_corrupt_pack FOR TESTING RAISING cx_static_check.
+    METHODS pull_lock_fault FOR TESTING RAISING cx_static_check.
+    METHODS pull_attempt_fault FOR TESTING RAISING cx_static_check.
+    METHODS pull_persist_fault FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_decode_fault FOR TESTING RAISING cx_static_check.
+    METHODS by_commit_unregistered_url FOR TESTING RAISING cx_static_check.
+    METHODS by_commit_no_commit_in_pack FOR TESTING RAISING cx_static_check.
+    METHODS range_faults FOR TESTING RAISING cx_static_check.
     "! Builds a raw pack of IT_OBJECTS plus an active decode session for
     "! MC_BRANCH, i.e. an interrupted fetch that PULL_BY_BRANCH can resume.
     METHODS prepare_resume
@@ -1291,7 +1298,8 @@ CLASS ltcl_fastpath_http IMPLEMENTATION.
     CLEAR: zcl_abapgit_ortec_fastpath=>go_test_client,
            zcl_abapgit_ortec_fastpath=>gv_test_branch_sha1,
            zcl_abapgit_ortec_fastpath=>gx_test_client_error,
-           zcl_abapgit_ortec_fastpath=>gr_test_active.
+           zcl_abapgit_ortec_fastpath=>gr_test_active,
+           zcl_abapgit_ortec_fastpath=>gv_test_fail.
     zcl_abapgit_git_injector=>set_git_transport( ).
     zcl_abapgit_progress=>set_instance( li_no_progress ).
     cleanup_store( ).
@@ -2375,5 +2383,145 @@ CLASS ltcl_fastpath_http IMPLEMENTATION.
     cl_abap_unit_assert=>assert_false( xsdbool( lv_buffer CS 'have ' ) ).
     cl_abap_unit_assert=>assert_false( xsdbool( lv_buffer CS 'shallow ' ) ).
     cl_abap_unit_assert=>assert_false( xsdbool( lv_buffer CS 'thin-pack' ) ).
+  ENDMETHOD.
+
+  METHOD pull_lock_fault.
+    " The repository lock cannot be acquired: no resume, no lock held, and
+    " (without a stored fetch state) the standard path takes over. Also
+    " covers the direct-caller defaults (own progress, deepen 0 -> 1).
+    prepare_resume( mt_objects ).
+    zcl_abapgit_ortec_fastpath=>gv_test_fail = 'LOCK'.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url          = mc_url
+      iv_branch_name  = mc_branch
+      iv_deepen_level = 0 ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_commit ) ).
+  ENDMETHOD.
+
+  METHOD pull_attempt_fault.
+    " Lock acquired but no attempt id: the lock is released at once and no
+    " resume is attempted.
+    prepare_resume( mt_objects ).
+    zcl_abapgit_ortec_fastpath=>gv_test_fail = 'ATTEMPT'.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ) ).
+
+    DATA(lv_lock) = zcl_abapgit_ortec_pack_dec=>acquire_repo_lock( iv_repo_key = mc_repo ).
+    zcl_abapgit_ortec_pack_dec=>release_repo_lock( lv_lock ).
+  ENDMETHOD.
+
+  METHOD pull_persist_fault.
+    " A failing state update after a completed resume is non-critical: the
+    " resumed result is still returned, only the fetch state is not moved.
+    prepare_resume( mt_objects ).
+    zcl_abapgit_ortec_fastpath=>gv_test_fail = 'PERSIST'.
+
+    DATA(ls_result) = zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_result-commit exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files ) exp = 2 ).
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_repo_state=>get_state( iv_repo_key = mc_repo iv_branch_name = mc_branch )-fetch_commit ).
+  ENDMETHOD.
+
+  METHOD by_branch_decode_fault.
+    " A streaming decode failure is re-raised (no fallback decoder) and
+    " drives the thin -> self-contained cascade.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+    zcl_abapgit_ortec_fastpath=>gv_test_fail = 'DECODE'.
+
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+          iv_url         = mc_url
+          iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'A decode failure must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'Test fault injected: DECODE' ) ).
+    ENDTRY.
+
+    " A standard exception during decode is wrapped, never re-decoded.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+    zcl_abapgit_ortec_fastpath=>gv_test_fail = 'STD_DECODE'.
+    CLEAR lx_error.
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+          iv_url         = mc_url
+          iv_branch_name = mc_branch ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_bound( lx_error ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'Ortec decode failed: Test fault injected: STD_DECODE' ) ).
+  ENDMETHOD.
+
+  METHOD range_faults.
+    DATA lt_branches TYPE zif_abapgit_git_definitions=>ty_git_branch_list_tt.
+    DATA lx_error    TYPE REF TO zcx_abapgit_ortec_git.
+    DATA lv_data     TYPE xstring VALUE '30303030'.
+
+    " An out-of-range access while reading the capability advertisement is
+    " treated as "no filter capability": nothing is requested.
+    APPEND VALUE #( name = mc_branch sha1 = mv_commit ) TO lt_branches.
+    zcl_abapgit_ortec_fastpath=>gv_test_fail = 'RANGE_CAPS'.
+    zcl_abapgit_ortec_fastpath=>fetch_tip_commits(
+      EXPORTING iv_url      = mc_url
+                iv_branch   = mc_branch
+                it_branches = lt_branches
+      IMPORTING et_objects  = DATA(lt_objects) ).
+    cl_abap_unit_assert=>assert_initial( lt_objects ).
+    cl_abap_unit_assert=>assert_initial( mo_client->mt_requests ).
+
+    " An out-of-range access while parsing is reported as a framing error.
+    zcl_abapgit_ortec_fastpath=>gv_test_fail = 'RANGE_PARSE'.
+    TRY.
+        zcl_abapgit_ortec_fastpath=>parse( CHANGING cv_data = lv_data ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_bound( lx_error ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'pkt-line framing error' ) ).
+  ENDMETHOD.
+
+  METHOD by_commit_no_commit_in_pack.
+    " A non-empty pack without any commit decodes to an empty (commit-only)
+    " result: the Ortec decode is reported as not applicable on every tier.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-blob ) ) TO mo_client->mt_responses.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-blob ) ) TO mo_client->mt_responses.
+
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_commit(
+          EXPORTING iv_url  = mc_url
+                    iv_hash = mv_commit ).
+        cl_abap_unit_assert=>fail( 'A pack without the wanted commit must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'not applicable' ) ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD by_commit_unregistered_url.
+    " No repository key for the URL: no haves are read, the "nothing new"
+    " answers cannot be served from the cache, and the recovery attempt
+    " fails the same way.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_commit(
+          EXPORTING iv_url  = 'https://example.invalid/ortec-fastpath-unregistered.git'
+                    iv_hash = mv_commit ).
+        cl_abap_unit_assert=>fail( 'An uncached nothing-new answer must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'recovery:' ) ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 3 ).
+    cl_abap_unit_assert=>assert_false( xsdbool( request_text( 1 ) CS 'have ' ) ).
   ENDMETHOD.
 ENDCLASS.

@@ -933,6 +933,11 @@ CLASS ltcl_porcelain_seam DEFINITION FINAL
     METHODS new_files_sha1_not_a_blob   FOR TESTING RAISING cx_static_check.
     METHODS is_active_without_override  FOR TESTING RAISING cx_static_check.
     METHODS new_files_in_windows        FOR TESTING RAISING cx_static_check.
+    METHODS branch_backfill_fails       FOR TESTING RAISING cx_static_check.
+    METHODS branch_walk_recovery        FOR TESTING RAISING cx_static_check.
+    METHODS branch_walk_recovery_fails  FOR TESTING RAISING cx_static_check.
+    METHODS branch_walk_inactive        FOR TESTING RAISING cx_static_check.
+    METHODS branch_lock_fault           FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 
 CLASS ltcl_porcelain_seam IMPLEMENTATION.
@@ -985,7 +990,8 @@ CLASS ltcl_porcelain_seam IMPLEMENTATION.
     CLEAR: zcl_abapgit_ortec_porcelain=>gv_test_remote,
            zcl_abapgit_ortec_porcelain=>gt_test_answers,
            zcl_abapgit_ortec_porcelain=>gt_test_calls,
-           zcl_abapgit_ortec_porcelain=>gr_test_active.
+           zcl_abapgit_ortec_porcelain=>gr_test_active,
+           zcl_abapgit_ortec_porcelain=>gv_test_fail.
     DELETE TABLE zcl_abapgit_ortec_porcelain=>gt_pull_cache WITH TABLE KEY repo_key = mc_repo.
     zcl_abapgit_git_injector=>set_git_transport( ).
     zcl_abapgit_progress=>set_instance( li_no_progress ).
@@ -1979,5 +1985,132 @@ CLASS ltcl_porcelain_seam IMPLEMENTATION.
     " Without the override the real switch decides; an unknown URL is never active
     CLEAR zcl_abapgit_ortec_porcelain=>gr_test_active.
     cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_porcelain=>is_active( mc_other_url ) ).
+  ENDMETHOD.
+
+  METHOD branch_backfill_fails.
+    " Nothing local (COLD_BRANCH) and the local backfill attempt fails
+    set_active( abap_true ).
+    mo_transport->mo_branches->mv_sha1 = mv_commit.
+    zcl_abapgit_ortec_porcelain=>gv_test_fail = 'BACKFILL'.
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                     iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'Backfill failure must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+                                             exp = '*Test fault injected: BACKFILL*' ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_porcelain=>gt_test_calls ).
+  ENDMETHOD.
+
+  METHOD branch_walk_recovery.
+    " A walk error triggers exactly one recovery fetch after the repository
+    " history was invalidated. NOTE: the original walk error is raised even
+    " when the recovery fetch and pull succeed (RAISE EXCEPTION lx_pull
+    " follows the recovery block unconditionally) - current behavior.
+    set_active( abap_true ).
+    certify( mc_other ).
+    mo_transport->mo_branches->mv_sha1 = mv_commit.
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+    zcl_abapgit_ortec_porcelain=>gv_test_fail = 'WALK'.
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                     iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'The walk error must be raised' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+                                             exp = 'Walk,*' ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_porcelain=>gt_test_calls
+                                        exp = VALUE string_table( ( `upload_pack_by_branch` )
+                                                                  ( `upload_pack_by_branch` ) ) ).
+    cl_abap_unit_assert=>assert_true( texts_contain( '*retrying with full history*' ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_repo_state=>get_complete_commits( mc_repo ) ).
+  ENDMETHOD.
+
+  METHOD branch_walk_recovery_fails.
+    " Recovery fetch fails (standard error) or the recovery itself fails
+    " (ORTEC error): the original walk error is raised in both cases.
+    set_active( abap_true ).
+    certify( mc_other ).
+    mo_transport->mo_branches->mv_sha1 = mv_commit.
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+    answer( ix_error = error( 'Test recovery fetch failed' ) ).
+    zcl_abapgit_ortec_porcelain=>gv_test_fail = 'WALK'.
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                     iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'The walk error must be raised' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+                                             exp = 'Walk,*' ).
+    ENDTRY.
+
+    " The first recovery invalidated the history: certify again for INCREMENTAL_UPDATE
+    certify( mc_other ).
+    CLEAR zcl_abapgit_ortec_porcelain=>gt_test_calls.
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+    zcl_abapgit_ortec_porcelain=>gv_test_fail = 'WALK RECOVERY'.
+    CLEAR lx_error.
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                     iv_branch_name = mc_branch ).
+      CATCH zcx_abapgit_exception INTO lx_error.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_bound( lx_error ).
+    cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+                                         exp = 'Walk,*' ).
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_porcelain=>gt_test_calls )
+                                        exp = 1 ).
+  ENDMETHOD.
+
+  METHOD branch_walk_inactive.
+    " ORTEC inactive: a walk error is raised without any recovery attempt
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+    zcl_abapgit_ortec_porcelain=>gv_test_fail = 'WALK'.
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                     iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'The walk error must be raised' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+                                             exp = 'Walk,*' ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_porcelain=>gt_test_calls )
+                                        exp = 1 ).
+  ENDMETHOD.
+
+  METHOD branch_lock_fault.
+    " The repository lock cannot be acquired: persistence still runs (with
+    " an internally minted attempt id), the result is returned and cached,
+    " and no lock is left behind.
+    set_active( abap_true ).
+    certify( mc_other ).
+    mo_transport->mo_branches->mv_sha1 = mv_commit.
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+    zcl_abapgit_ortec_porcelain=>gv_test_fail = 'LOCK'.
+
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                                   iv_branch_name = mc_branch ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_porcelain=>get_cached_pull( iv_repo_key = mc_repo
+                                                          iv_commit   = mv_commit )
+      exp = ls_result ).
+    DATA(lv_lock) = zcl_abapgit_ortec_pack_dec=>acquire_repo_lock( iv_repo_key = mc_repo ).
+    zcl_abapgit_ortec_pack_dec=>release_repo_lock( lv_lock ).
   ENDMETHOD.
 ENDCLASS.
