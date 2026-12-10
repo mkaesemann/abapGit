@@ -283,6 +283,12 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
   METHOD get_msag_i18n_data.
     CLEAR: et_i18n_langs, et_t100t, et_t100_i18n.
 
+    " The cache splits T100 into main and other languages by the prepared
+    " language; for any other main language let the caller read the database
+    IF iv_language <> mv_language.
+      RETURN.
+    ENDIF.
+
     READ TABLE mt_msag INTO DATA(ls_msag) WITH TABLE KEY msg_id = iv_msg_id.
     IF sy-subrc <> 0.
       RETURN.

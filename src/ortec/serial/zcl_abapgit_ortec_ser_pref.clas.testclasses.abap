@@ -758,9 +758,13 @@ CLASS ltcl_ser_pref_units IMPLEMENTATION.
 
   METHOD msag_other_language_is_miss.
     DATA ls_data TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_data.
+    DATA lt_langs TYPE zcl_abapgit_ortec_ser_pref=>ty_langu_tt.
+    DATA lt_t100_i18n TYPE zcl_abapgit_ortec_ser_pref=>ty_t100_tt.
 
     zcl_abapgit_ortec_ser_pref=>mv_language = 'E'.
-    INSERT VALUE #( msg_id = 'ZTEST_LANG' data = VALUE #( t100a = VALUE #( arbgb = 'ZTEST_LANG' ) ) )
+    INSERT VALUE #( msg_id = 'ZTEST_LANG'
+                    data   = VALUE #( t100a     = VALUE #( arbgb = 'ZTEST_LANG' )
+                                      t100_i18n = VALUE #( ( arbgb = 'ZTEST_LANG' sprsl = 'D' msgnr = '000' ) ) ) )
       INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_msag.
     ls_data-t100a-arbgb = 'X'.
 
@@ -768,6 +772,18 @@ CLASS ltcl_ser_pref_units IMPLEMENTATION.
       EXPORTING iv_msg_id = 'ZTEST_LANG' iv_language = 'D'
       IMPORTING es_data = ls_data ) ).
     cl_abap_unit_assert=>assert_initial( ls_data ).
+
+    " The i18n split belongs to the prepared main language E only
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>get_msag_i18n_data(
+      EXPORTING iv_msg_id = 'ZTEST_LANG' iv_language = 'E'
+      IMPORTING et_i18n_langs = lt_langs et_t100_i18n = lt_t100_i18n ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( lt_t100_i18n ) ).
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref=>get_msag_i18n_data(
+      EXPORTING iv_msg_id = 'ZTEST_LANG' iv_language = 'D'
+      IMPORTING et_i18n_langs = lt_langs et_t100_i18n = lt_t100_i18n ) ).
+    cl_abap_unit_assert=>assert_initial( lt_langs ).
+    cl_abap_unit_assert=>assert_initial( lt_t100_i18n ).
   ENDMETHOD.
 
   METHOD i18n_unknown_msag_is_miss.
