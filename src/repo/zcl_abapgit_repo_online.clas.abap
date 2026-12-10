@@ -266,6 +266,12 @@ CLASS zcl_abapgit_repo_online IMPLEMENTATION.
       RETURN.
     ENDIF.
 
+    IF mv_request_remote_refresh = abap_false AND mv_current_commit IS NOT INITIAL.
+      " Remote files are loaded: their commit, as upstream returns it, without a remote call
+      rv_sha1 = mv_current_commit.
+      RETURN.
+    ENDIF.
+
     lv_branch = get_selected_branch( ).
     IF lv_branch IS NOT INITIAL.
       TRY.
