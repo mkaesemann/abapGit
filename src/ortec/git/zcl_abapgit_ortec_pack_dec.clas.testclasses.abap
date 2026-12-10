@@ -1,5 +1,27 @@
 CLASS ltcl_zlib_fallback DEFINITION DEFERRED.
-CLASS zcl_abapgit_ortec_pack_dec DEFINITION LOCAL FRIENDS ltcl_zlib_fallback.
+CLASS ltcl_pack_dec_cov DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_pack_dec DEFINITION LOCAL FRIENDS ltcl_zlib_fallback ltcl_pack_dec_cov.
+
+"! Progress double: counts SHOW calls, optionally failing them
+CLASS ltd_progress DEFINITION FOR TESTING FINAL.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_progress.
+    DATA mv_calls TYPE i.
+    DATA mv_fail TYPE abap_bool.
+ENDCLASS.
+
+CLASS ltd_progress IMPLEMENTATION.
+  METHOD zif_abapgit_progress~show.
+    mv_calls = mv_calls + 1.
+    IF mv_fail = abap_true.
+      zcx_abapgit_exception=>raise( 'progress display failed' ).
+    ENDIF.
+  ENDMETHOD.
+  METHOD zif_abapgit_progress~set_total ##NEEDED.
+  ENDMETHOD.
+  METHOD zif_abapgit_progress~off ##NEEDED.
+  ENDMETHOD.
+ENDCLASS.
 
 "! Tests for {@link ZCL_ABAPGIT_ORTEC_PACK_DEC}.
 "! Verifies the full decode_and_persist and crash-resume flow.
@@ -728,6 +750,678 @@ CLASS ltcl_zlib_fallback IMPLEMENTATION.
       exp = -1
       act = zcl_abapgit_ortec_pack_dec=>find_zlib_end( iv_data         = lv_input
                                                        iv_decompressed = lv_empty ) ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+"! Coverage of the remaining decoder paths: hand-built packs with OFS/REF deltas, resume from a
+"! checkpoint with rehydrated rows, header errors, commit-only decode, locks and progress.
+CLASS ltcl_pack_dec_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+  PRIVATE SECTION.
+    CONSTANTS mc_repo TYPE zcl_abapgit_ortec_pack_dec=>ty_repo_key VALUE 'ZAOGT_PDCOV'.
+    CONSTANTS mc_pack TYPE zcl_abapgit_ortec_pack_dec=>ty_pack_id VALUE 'ZAOGTPDCOV0000000000000000000001'.
+    CONSTANTS mc_sess TYPE zcl_abapgit_ortec_pack_dec=>ty_session_id VALUE 'ZAOGTPDCOVSESSION000000000000001'.
+    CONSTANTS:
+      BEGIN OF c_bits,
+        commit TYPE i VALUE 1,
+        tree   TYPE i VALUE 2,
+        blob   TYPE i VALUE 3,
+        ofs_d  TYPE i VALUE 6,
+        ref_d  TYPE i VALUE 7,
+      END OF c_bits.
+
+    METHODS setup.
+    METHODS teardown.
+    METHODS cleanup.
+    "! Appends one pack entry: object header, optional prefix (delta base), zlib stream, Adler-32
+    METHODS add_entry
+      IMPORTING iv_type    TYPE i
+                iv_prefix  TYPE xstring OPTIONAL
+                iv_payload TYPE xstring
+      CHANGING  cv_body    TYPE xstring
+      RAISING   cx_static_check.
+    "! Pack header + body + SHA1 trailer
+    METHODS finish_pack
+      IMPORTING iv_count       TYPE i
+                iv_body        TYPE xstring
+      RETURNING VALUE(rv_pack) TYPE xstring
+      RAISING   cx_static_check.
+    METHODS raw_sha1
+      IMPORTING iv_sha1       TYPE zif_abapgit_git_definitions=>ty_sha1
+      RETURNING VALUE(rv_raw) TYPE xstring.
+    "! blob AAAA, OFS delta -> AAAA!, REF delta -> AAAA?, blob BBBB; exports pack offsets
+    METHODS delta_pack
+      EXPORTING ev_pack TYPE xstring
+                ev_off1 TYPE i
+                ev_off2 TYPE i
+                ev_off3 TYPE i
+                ev_off4 TYPE i
+      RAISING   cx_static_check.
+    METHODS stored_deflate
+      IMPORTING iv_data          TYPE xstring
+      RETURNING VALUE(rv_stream) TYPE xstring.
+    METHODS assert_decode_raises
+      IMPORTING iv_pack TYPE xstring
+                iv_msg  TYPE string.
+    METHODS insert_session
+      IMPORTING iv_obj_done    TYPE i
+                iv_curr_offset TYPE i.
+
+    "! OFS and REF deltas in one pack, flushed after every object (commit interval 1)
+    METHODS decode_deltas_interval_1 FOR TESTING RAISING cx_static_check.
+    "! commit interval 0 falls back to the default; progress is reported
+    METHODS decode_default_interval FOR TESTING RAISING cx_static_check.
+    "! a failing progress display must not break the decode
+    METHODS decode_progress_failure FOR TESTING RAISING cx_static_check.
+    METHODS predecoded_interval_1 FOR TESTING RAISING cx_static_check.
+    METHODS persist_skips_done FOR TESTING RAISING cx_static_check.
+    "! resume from a checkpoint after 3 objects: blob, OFS and REF delta rows are rehydrated
+    METHODS resume_rehydrates_checkpoint FOR TESTING RAISING cx_static_check.
+    METHODS resume_raw_pack_lost FOR TESTING RAISING cx_static_check.
+    METHODS resume_lock_held_no_session FOR TESTING RAISING cx_static_check.
+    METHODS resume_bad_checkpoint_raises FOR TESTING RAISING cx_static_check.
+    METHODS header_errors_clean_up FOR TESTING RAISING cx_static_check.
+    METHODS commits_only FOR TESTING RAISING cx_static_check.
+    METHODS commits_only_errors FOR TESTING RAISING cx_static_check.
+    METHODS type_bits FOR TESTING RAISING cx_static_check.
+    METHODS length_varint FOR TESTING RAISING cx_static_check.
+    "! pure ABAP inflate tolerates up to two bytes before the checksum
+    METHODS zlib_checksum_position FOR TESTING RAISING cx_static_check.
+    METHODS lock_invalid_and_foreign FOR TESTING RAISING cx_static_check.
+    "! a stored block with an inconsistent NLEN: whatever the kernel does with it, the
+    "! result must be the payload with the exact DEFLATE length (ABAP inflate ignores NLEN)
+    METHODS bad_nlen_uses_abap_inflate FOR TESTING RAISING cx_static_check.
+    "! a checkpoint without surviving temp rows only decodes the remaining objects
+    METHODS resume_checkpoint_no_rows FOR TESTING RAISING cx_static_check.
+ENDCLASS.
+
+CLASS ltcl_pack_dec_cov IMPLEMENTATION.
+
+  METHOD setup.
+    cleanup( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    ROLLBACK WORK. "#EC CI_ROLLBACK
+    cleanup( ).
+  ENDMETHOD.
+
+  METHOD cleanup.
+    DELETE FROM zaog_obj_store  WHERE repo_key = mc_repo.
+    DELETE FROM zaog_pack_meta  WHERE repo_key = mc_repo.
+    DELETE FROM zaog_pack_idx   WHERE repo_key = mc_repo.
+    DELETE FROM zaog_fetch_sess WHERE repo_key = mc_repo.
+    DELETE FROM zaog_raw_pack   WHERE repo_key = mc_repo.
+    COMMIT WORK.
+    zcl_abapgit_ortec_pack_dec=>release_repo_lock( CONV #( mc_repo ) ).
+  ENDMETHOD.
+
+  METHOD add_entry.
+    DATA lv_byte       TYPE x LENGTH 1.
+    DATA lv_int        TYPE i.
+    DATA lv_rest       TYPE i.
+    DATA lv_size       TYPE i.
+    DATA lv_compressed TYPE xstring.
+    DATA lv_adler      TYPE zif_abapgit_git_definitions=>ty_adler32.
+    DATA lv_zlib       TYPE x LENGTH 2 VALUE '789C'.
+
+    lv_size = xstrlen( iv_payload ).
+    lv_rest = lv_size DIV 16.
+    lv_int = iv_type * 16 + lv_size MOD 16.
+    IF lv_rest > 0.
+      lv_int = lv_int + 128.
+    ENDIF.
+    lv_byte = lv_int.
+    CONCATENATE cv_body lv_byte INTO cv_body IN BYTE MODE.
+    WHILE lv_rest > 0.
+      lv_int = lv_rest MOD 128.
+      lv_rest = lv_rest DIV 128.
+      IF lv_rest > 0.
+        lv_int = lv_int + 128.
+      ENDIF.
+      lv_byte = lv_int.
+      CONCATENATE cv_body lv_byte INTO cv_body IN BYTE MODE.
+    ENDWHILE.
+
+    cl_abap_gzip=>compress_binary( EXPORTING raw_in = iv_payload IMPORTING gzip_out = lv_compressed ).
+    lv_adler = zcl_abapgit_hash=>adler32( iv_payload ).
+    CONCATENATE cv_body iv_prefix lv_zlib lv_compressed lv_adler INTO cv_body IN BYTE MODE.
+  ENDMETHOD.
+
+  METHOD finish_pack.
+    DATA lv_magic   TYPE x LENGTH 4 VALUE '5041434B'.
+    DATA lv_version TYPE x LENGTH 4 VALUE '00000002'.
+    DATA lv_count   TYPE x LENGTH 4.
+    DATA lv_trailer TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lv_raw     TYPE xstring.
+
+    lv_count = iv_count.
+    CONCATENATE lv_magic lv_version lv_count iv_body INTO rv_pack IN BYTE MODE.
+    lv_trailer = zcl_abapgit_hash=>sha1_raw( rv_pack ).
+    lv_raw = raw_sha1( lv_trailer ).
+    CONCATENATE rv_pack lv_raw INTO rv_pack IN BYTE MODE.
+  ENDMETHOD.
+
+  METHOD raw_sha1.
+    DATA lv_raw TYPE x LENGTH 20.
+
+    lv_raw = to_upper( iv_sha1 ).
+    rv_raw = lv_raw.
+  ENDMETHOD.
+
+  METHOD delta_pack.
+    DATA lv_body   TYPE xstring.
+    DATA lv_prefix TYPE xstring.
+    DATA lv_byte   TYPE x LENGTH 1.
+
+    ev_off1 = 12.
+    add_entry( EXPORTING iv_type = c_bits-blob iv_payload = '41414141' CHANGING cv_body = lv_body ).
+
+    ev_off2 = 12 + xstrlen( lv_body ).
+    lv_byte = ev_off2 - ev_off1.
+    lv_prefix = lv_byte.
+    add_entry( EXPORTING iv_type = c_bits-ofs_d iv_prefix = lv_prefix iv_payload = '040590040121'
+               CHANGING cv_body = lv_body ).
+
+    ev_off3 = 12 + xstrlen( lv_body ).
+    add_entry( EXPORTING iv_type    = c_bits-ref_d
+                         iv_prefix  = raw_sha1( zcl_abapgit_hash=>sha1_blob( '41414141' ) )
+                         iv_payload = '04059004013F'
+               CHANGING  cv_body    = lv_body ).
+
+    ev_off4 = 12 + xstrlen( lv_body ).
+    add_entry( EXPORTING iv_type = c_bits-blob iv_payload = '42424242' CHANGING cv_body = lv_body ).
+
+    ev_pack = finish_pack( iv_count = 4 iv_body = lv_body ).
+  ENDMETHOD.
+
+  METHOD stored_deflate.
+    DATA lv_len  TYPE x LENGTH 2.
+    DATA lv_nlen TYPE x LENGTH 2.
+    DATA lv_fin  TYPE x LENGTH 1 VALUE '01'.
+
+    lv_len  = xstrlen( iv_data ).
+    lv_nlen = 65535 - xstrlen( iv_data ).
+    CONCATENATE lv_fin lv_len+1(1) lv_len(1) lv_nlen+1(1) lv_nlen(1) iv_data INTO rv_stream IN BYTE MODE.
+  ENDMETHOD.
+
+  METHOD assert_decode_raises.
+    DATA lv_count TYPE i.
+
+    TRY.
+        zcl_abapgit_ortec_pack_dec=>decode_and_persist( iv_data = iv_pack iv_repo_key = mc_repo ).
+        cl_abap_unit_assert=>fail( iv_msg ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+    SELECT COUNT(*) FROM zaog_raw_pack INTO lv_count WHERE repo_key = mc_repo.
+    cl_abap_unit_assert=>assert_equals( act = lv_count exp = 0 msg = |{ iv_msg }: raw pack removed| ).
+    SELECT COUNT(*) FROM zaog_fetch_sess INTO lv_count WHERE repo_key = mc_repo AND status = 'A'.
+    cl_abap_unit_assert=>assert_equals( act = lv_count exp = 0 msg = |{ iv_msg }: no active session left| ).
+  ENDMETHOD.
+
+  METHOD insert_session.
+    DATA ls_sess TYPE zaog_fetch_sess.
+
+    ls_sess-session_id  = mc_sess.
+    ls_sess-repo_key    = mc_repo.
+    ls_sess-pack_id     = mc_pack.
+    ls_sess-phase       = 'D'.
+    ls_sess-obj_done    = iv_obj_done.
+    ls_sess-obj_total   = 4.
+    ls_sess-curr_offset = iv_curr_offset.
+    ls_sess-status      = 'A'.
+    INSERT zaog_fetch_sess FROM ls_sess.
+  ENDMETHOD.
+
+  METHOD decode_deltas_interval_1.
+    DATA lv_pack TYPE xstring.
+    DATA lt_res  TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA ls_sess TYPE zaog_fetch_sess.
+
+    delta_pack( IMPORTING ev_pack = lv_pack ).
+    lt_res = zcl_abapgit_ortec_pack_dec=>decode_and_persist(
+      iv_data            = lv_pack
+      iv_repo_key        = mc_repo
+      iv_commit_interval = 1 ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_res ) exp = 4 ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '4141414121' ) ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '414141413F' ) ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '42424242' ) ) ).
+    SELECT SINGLE * FROM zaog_fetch_sess INTO ls_sess WHERE repo_key = mc_repo.
+    cl_abap_unit_assert=>assert_equals( act = ls_sess-status exp = 'C' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_sess-obj_done exp = 4 ).
+  ENDMETHOD.
+
+  METHOD decode_default_interval.
+    DATA lv_pack     TYPE xstring.
+    DATA lt_res      TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lo_progress TYPE REF TO ltd_progress.
+
+    lo_progress = NEW #( ).
+    delta_pack( IMPORTING ev_pack = lv_pack ).
+    lt_res = zcl_abapgit_ortec_pack_dec=>decode_and_persist(
+      iv_data            = lv_pack
+      iv_repo_key        = mc_repo
+      iv_commit_interval = 0
+      ii_progress        = lo_progress ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_res ) exp = 4 ).
+    cl_abap_unit_assert=>assert_equals( act = lo_progress->mv_calls exp = 2 msg = 'start and end reported' ).
+  ENDMETHOD.
+
+  METHOD decode_progress_failure.
+    DATA lv_pack     TYPE xstring.
+    DATA lt_res      TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lo_progress TYPE REF TO ltd_progress.
+
+    lo_progress = NEW #( ).
+    lo_progress->mv_fail = abap_true.
+    delta_pack( IMPORTING ev_pack = lv_pack ).
+    lt_res = zcl_abapgit_ortec_pack_dec=>decode_and_persist(
+      iv_data     = lv_pack
+      iv_repo_key = mc_repo
+      ii_progress = lo_progress ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_res ) exp = 4 ).
+    cl_abap_unit_assert=>assert_equals( act = lo_progress->mv_calls exp = 2 ).
+  ENDMETHOD.
+
+  METHOD predecoded_interval_1.
+    DATA lt_obj TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA ls_obj TYPE zif_abapgit_definitions=>ty_object.
+    DATA lt_res TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lv_count TYPE i.
+
+    ls_obj-type = zif_abapgit_git_definitions=>c_type-blob.
+    ls_obj-data = '31'.
+    ls_obj-sha1 = zcl_abapgit_hash=>sha1_blob( ls_obj-data ).
+    ls_obj-index = 1.
+    APPEND ls_obj TO lt_obj.
+    ls_obj-data = '32'.
+    ls_obj-sha1 = zcl_abapgit_hash=>sha1_blob( ls_obj-data ).
+    ls_obj-index = 2.
+    APPEND ls_obj TO lt_obj.
+
+    lt_res = zcl_abapgit_ortec_pack_dec=>decode_and_persist(
+      iv_data            = zcl_abapgit_git_pack=>encode( lt_obj )
+      iv_repo_key        = mc_repo
+      iv_commit_interval = 1
+      it_objects         = lt_obj ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_res ) exp = 2 ).
+    SELECT COUNT(*) FROM zaog_pack_idx INTO lv_count WHERE repo_key = mc_repo.
+    cl_abap_unit_assert=>assert_equals( act = lv_count exp = 2 ).
+  ENDMETHOD.
+
+  METHOD persist_skips_done.
+    DATA lt_obj TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA ls_obj TYPE zif_abapgit_definitions=>ty_object.
+
+    ls_obj-type = zif_abapgit_git_definitions=>c_type-blob.
+    ls_obj-data = '31'.
+    ls_obj-sha1 = zcl_abapgit_hash=>sha1_blob( ls_obj-data ).
+    ls_obj-index = 1.
+    APPEND ls_obj TO lt_obj.
+    ls_obj-data = '32'.
+    ls_obj-sha1 = zcl_abapgit_hash=>sha1_blob( ls_obj-data ).
+    ls_obj-index = 2.
+    APPEND ls_obj TO lt_obj.
+
+    zcl_abapgit_ortec_pack_dec=>persist_objects(
+      iv_repo_key   = mc_repo
+      iv_pack_id    = mc_pack
+      iv_session_id = mc_sess
+      iv_skip_count = 1
+      it_objects    = lt_obj ).
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '31' ) ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '32' ) ) ).
+  ENDMETHOD.
+
+  METHOD resume_rehydrates_checkpoint.
+    DATA lv_pack TYPE xstring.
+    DATA lv_off1 TYPE i.
+    DATA lv_off2 TYPE i.
+    DATA lv_off3 TYPE i.
+    DATA lv_off4 TYPE i.
+    DATA ls_raw  TYPE zaog_raw_pack.
+    DATA lt_idx  TYPE STANDARD TABLE OF zaog_pack_idx WITH DEFAULT KEY.
+    DATA lt_objs TYPE STANDARD TABLE OF zaog_obj_store WITH DEFAULT KEY.
+    DATA lt_res  TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lv_t0   TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lv_t1   TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lv_t2   TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lv_t3   TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    delta_pack( IMPORTING ev_pack = lv_pack ev_off1 = lv_off1 ev_off2 = lv_off2
+                          ev_off3 = lv_off3 ev_off4 = lv_off4 ).
+
+    " crash state: raw pack, session after 3 objects, their temp rows ('P')
+    ls_raw-repo_key = mc_repo.
+    ls_raw-pack_id  = mc_pack.
+    ls_raw-raw_data = lv_pack.
+    INSERT zaog_raw_pack FROM ls_raw.
+    insert_session( iv_obj_done = 3 iv_curr_offset = lv_off4 ).
+
+    lv_t0 = |{ mc_pack }00000000|.
+    lv_t1 = |{ mc_pack }00000001|.
+    lv_t2 = |{ mc_pack }00000002|.
+    lv_t3 = |{ mc_pack }00000003|.
+    lt_idx = VALUE #( repo_key = mc_repo pack_id = mc_pack dec_status = 'P'
+      ( obj_index = 0 obj_sha1 = lv_t0 obj_type = 'blob' pack_offset = 0 ) " temp row lost: skipped
+      ( obj_index = 1 obj_sha1 = lv_t1 obj_type = 'blob' pack_offset = lv_off1 )
+      ( obj_index = 2 obj_sha1 = lv_t2 obj_type = 'ofs_d' pack_offset = lv_off2 )
+      ( obj_index = 3 obj_sha1 = lv_t3 obj_type = 'ref_d' pack_offset = lv_off3
+        delta_base = zcl_abapgit_hash=>sha1_blob( '41414141' ) ) ).
+    INSERT zaog_pack_idx FROM TABLE lt_idx.
+    lt_objs = VALUE #( repo_key = mc_repo pack_id = mc_pack status = 'P'
+      ( obj_sha1 = lv_t1 obj_type = 'blob' obj_data = '41414141' )
+      ( obj_sha1 = lv_t2 obj_type = 'ofs_d' obj_data = '040590040121' )
+      ( obj_sha1 = lv_t3 obj_type = 'ref_d' obj_data = '04059004013F' ) ).
+    INSERT zaog_obj_store FROM TABLE lt_objs.
+    COMMIT WORK.
+
+    lt_res = zcl_abapgit_ortec_pack_dec=>resume_decode( mc_repo ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_res ) exp = 4 ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '4141414121' ) ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '414141413F' ) ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '42424242' ) ) ).
+  ENDMETHOD.
+
+  METHOD resume_raw_pack_lost.
+    DATA lt_res  TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA ls_sess TYPE zaog_fetch_sess.
+
+    insert_session( iv_obj_done = 2 iv_curr_offset = 0 ).
+    COMMIT WORK.
+    lt_res = zcl_abapgit_ortec_pack_dec=>resume_decode( mc_repo ).
+    cl_abap_unit_assert=>assert_initial( lt_res ).
+    SELECT SINGLE * FROM zaog_fetch_sess INTO ls_sess WHERE session_id = mc_sess.
+    cl_abap_unit_assert=>assert_equals( act = ls_sess-status exp = 'F' ).
+
+    " same with the caller holding the lock
+    DELETE FROM zaog_fetch_sess WHERE repo_key = mc_repo.
+    insert_session( iv_obj_done = 2 iv_curr_offset = 0 ).
+    COMMIT WORK.
+    lt_res = zcl_abapgit_ortec_pack_dec=>resume_decode( iv_repo_key = mc_repo iv_lock_held = abap_true ).
+    cl_abap_unit_assert=>assert_initial( lt_res ).
+    SELECT SINGLE * FROM zaog_fetch_sess INTO ls_sess WHERE session_id = mc_sess.
+    cl_abap_unit_assert=>assert_equals( act = ls_sess-status exp = 'F' ).
+  ENDMETHOD.
+
+  METHOD resume_lock_held_no_session.
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_pack_dec=>resume_decode( iv_repo_key = mc_repo iv_lock_held = abap_true ) ).
+  ENDMETHOD.
+
+  METHOD resume_bad_checkpoint_raises.
+    DATA lv_pack TYPE xstring.
+    DATA ls_raw  TYPE zaog_raw_pack.
+
+    delta_pack( IMPORTING ev_pack = lv_pack ).
+    ls_raw-repo_key = mc_repo.
+    ls_raw-pack_id  = mc_pack.
+    ls_raw-raw_data = lv_pack.
+    INSERT zaog_raw_pack FROM ls_raw.
+    insert_session( iv_obj_done = 0 iv_curr_offset = 100000 ).
+    COMMIT WORK.
+
+    TRY.
+        zcl_abapgit_ortec_pack_dec=>resume_decode( mc_repo ).
+        cl_abap_unit_assert=>fail( 'checkpoint behind the pack end must raise' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+
+    TRY.
+        zcl_abapgit_ortec_pack_dec=>resume_decode( iv_repo_key = mc_repo iv_lock_held = abap_true ).
+        cl_abap_unit_assert=>fail( 'checkpoint behind the pack end must raise (lock held)' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD header_errors_clean_up.
+    DATA lv_body TYPE xstring.
+    DATA lv_pack TYPE xstring.
+    DATA lv_hdr  TYPE x LENGTH 1 VALUE '31'.
+    DATA lv_bad  TYPE x LENGTH 4 VALUE 'FFFF0000'.
+
+    assert_decode_raises( iv_pack = '5041434B00000002' iv_msg = 'short pack' ).
+    assert_decode_raises( iv_pack = '4E4F5045000000020000000100000000000000000000000000000000'
+                          iv_msg  = 'bad magic' ).
+    assert_decode_raises( iv_pack = '5041434B000000030000000100000000000000000000000000000000'
+                          iv_msg  = 'bad version' ).
+
+    " a blob entry whose stream does not start with a zlib header
+    CONCATENATE lv_hdr lv_bad INTO lv_body IN BYTE MODE.
+    lv_pack = finish_pack( iv_count = 1 iv_body = lv_body ).
+    assert_decode_raises( iv_pack = lv_pack iv_msg = 'bad zlib header' ).
+  ENDMETHOD.
+
+  METHOD commits_only.
+    DATA lv_body   TYPE xstring.
+    DATA lv_pack   TYPE xstring.
+    DATA ls_commit TYPE zcl_abapgit_git_pack=>ty_commit.
+    DATA lt_nodes  TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA lv_tree   TYPE xstring.
+    DATA lt_res    TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    lv_tree = zcl_abapgit_git_pack=>encode_tree( lt_nodes ).
+    ls_commit-tree      = zcl_abapgit_hash=>sha1_tree( lv_tree ).
+    ls_commit-author    = 'Test <test@example.com> 0 +0000'.
+    ls_commit-committer = 'Test <test@example.com> 0 +0000'.
+    ls_commit-body      = 'commits only'.
+
+    add_entry( EXPORTING iv_type = c_bits-commit iv_payload = zcl_abapgit_git_pack=>encode_commit( ls_commit )
+               CHANGING cv_body = lv_body ).
+    add_entry( EXPORTING iv_type = c_bits-tree iv_payload = lv_tree CHANGING cv_body = lv_body ).
+    add_entry( EXPORTING iv_type = c_bits-blob iv_payload = '41414141' CHANGING cv_body = lv_body ).
+    add_entry( EXPORTING iv_type    = c_bits-ref_d
+                         iv_prefix  = raw_sha1( zcl_abapgit_hash=>sha1_blob( '41414141' ) )
+                         iv_payload = '040590040121'
+               CHANGING  cv_body    = lv_body ).
+    lv_pack = finish_pack( iv_count = 4 iv_body = lv_body ).
+
+    lt_res = zcl_abapgit_ortec_pack_dec=>decode_commits_only( lv_pack ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_res ) exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = lt_res[ 1 ]-type exp = zif_abapgit_git_definitions=>c_type-commit ).
+  ENDMETHOD.
+
+  METHOD commits_only_errors.
+    DATA lv_body TYPE xstring.
+    DATA lv_pack TYPE xstring.
+    DATA lv_hdr  TYPE x LENGTH 1 VALUE '31'.
+    DATA lv_bad  TYPE x LENGTH 4 VALUE 'FFFF0000'.
+    DATA lt_bad  TYPE STANDARD TABLE OF xstring WITH DEFAULT KEY.
+    DATA lv_data TYPE xstring.
+
+    CONCATENATE lv_hdr lv_bad INTO lv_body IN BYTE MODE.
+    lv_pack = finish_pack( iv_count = 1 iv_body = lv_body ).
+    APPEND '5041434B0000' TO lt_bad.
+    APPEND '4E4F5045000000020000000100' TO lt_bad.
+    APPEND '5041434B000000030000000100' TO lt_bad.
+    APPEND lv_pack TO lt_bad.
+
+    LOOP AT lt_bad INTO lv_data.
+      TRY.
+          zcl_abapgit_ortec_pack_dec=>decode_commits_only( lv_data ).
+          cl_abap_unit_assert=>fail( |case { sy-tabix } must raise| ).
+        CATCH zcx_abapgit_exception ##NO_HANDLER.
+      ENDTRY.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD type_bits.
+    DATA lv_x TYPE x LENGTH 1.
+
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_pack_dec=>get_type( '1F' )
+                                        exp = zif_abapgit_git_definitions=>c_type-commit ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_pack_dec=>get_type( '20' )
+                                        exp = zif_abapgit_git_definitions=>c_type-tree ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_pack_dec=>get_type( 'B0' )
+                                        exp = zif_abapgit_git_definitions=>c_type-blob ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_pack_dec=>get_type( '40' )
+                                        exp = zif_abapgit_git_definitions=>c_type-tag ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_pack_dec=>get_type( '60' )
+                                        exp = zcl_abapgit_ortec_delta=>c_type_ofs_d ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_pack_dec=>get_type( '70' )
+                                        exp = zif_abapgit_git_definitions=>c_type-ref_d ).
+    lv_x = '50'.
+    TRY.
+        zcl_abapgit_ortec_pack_dec=>get_type( lv_x ).
+        cl_abap_unit_assert=>fail( 'type 5 is reserved' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD length_varint.
+    DATA lv_data TYPE xstring.
+    DATA lv_len  TYPE i.
+
+    lv_data = '35AA'.
+    zcl_abapgit_ortec_pack_dec=>get_length( IMPORTING ev_length = lv_len CHANGING cv_data = lv_data ).
+    cl_abap_unit_assert=>assert_equals( act = lv_len exp = 5 ).
+    cl_abap_unit_assert=>assert_equals( act = lv_data exp = 'AA' msg = 'one byte consumed' ).
+
+    " 1 + 10 * 16
+    lv_data = '910A'.
+    zcl_abapgit_ortec_pack_dec=>get_length( IMPORTING ev_length = lv_len CHANGING cv_data = lv_data ).
+    cl_abap_unit_assert=>assert_equals( act = lv_len exp = 161 ).
+
+    " 1 + 127 * 16 + 1 * 2048
+    lv_data = 'F1FF01'.
+    zcl_abapgit_ortec_pack_dec=>get_length( IMPORTING ev_length = lv_len CHANGING cv_data = lv_data ).
+    cl_abap_unit_assert=>assert_equals( act = lv_len exp = 4081 ).
+
+    " continuation bit set but no more data
+    lv_data = '91'.
+    zcl_abapgit_ortec_pack_dec=>get_length( IMPORTING ev_length = lv_len CHANGING cv_data = lv_data ).
+    cl_abap_unit_assert=>assert_equals( act = lv_len exp = 1 ).
+  ENDMETHOD.
+
+  METHOD zlib_checksum_position.
+    DATA lv_plain  TYPE xstring.
+    DATA lv_stream TYPE xstring.
+    DATA lv_adler  TYPE zif_abapgit_git_definitions=>ty_adler32.
+    DATA lv_data   TYPE xstring.
+    DATA lv_out    TYPE xstring.
+    DATA lv_junk   TYPE x LENGTH 1 VALUE 'EE'.
+    DATA lv_adler_x TYPE xstring.
+
+    lv_plain = '48656C6C6F'.
+    lv_adler = zcl_abapgit_hash=>adler32( lv_plain ).
+    lv_adler_x = lv_adler.
+    lv_stream = stored_deflate( lv_plain ).
+
+    CONCATENATE lv_stream lv_adler INTO lv_data IN BYTE MODE.
+    zcl_abapgit_ortec_pack_dec=>zlib_decompress( CHANGING cv_data = lv_data cv_decompressed = lv_out ).
+    cl_abap_unit_assert=>assert_equals( act = lv_out exp = lv_plain ).
+
+    lv_adler_x = lv_data.
+    cl_abap_unit_assert=>assert_equals( act = xstrlen( lv_adler_x ) exp = 4 msg = 'cursor at the checksum' ).
+
+    " one stray byte before the checksum is skipped
+    CONCATENATE lv_stream lv_junk lv_adler INTO lv_data IN BYTE MODE.
+    zcl_abapgit_ortec_pack_dec=>zlib_decompress( CHANGING cv_data = lv_data cv_decompressed = lv_out ).
+    cl_abap_unit_assert=>assert_equals( act = lv_out exp = lv_plain ).
+
+    CONCATENATE lv_stream lv_junk lv_junk lv_junk lv_adler INTO lv_data IN BYTE MODE.
+    TRY.
+        zcl_abapgit_ortec_pack_dec=>zlib_decompress( CHANGING cv_data = lv_data cv_decompressed = lv_out ).
+        cl_abap_unit_assert=>fail( 'checksum three bytes away must raise' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD lock_invalid_and_foreign.
+    DATA lv_lock TYPE zcl_abapgit_ortec_pack_dec=>ty_session_id.
+
+    TRY.
+        zcl_abapgit_ortec_pack_dec=>acquire_repo_lock( iv_repo_key = mc_repo iv_max_attempts = 0 ).
+        cl_abap_unit_assert=>fail( 'zero attempts must raise' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+
+    " a non-cumulative X lock blocks the E lock even for the same owner
+    lv_lock = mc_repo.
+    CALL FUNCTION 'ENQUEUE_EZAOG_REPO_LOCK'
+      EXPORTING
+        mode_zaog_fetch_sess = 'X'
+        session_id           = lv_lock
+        _scope               = '2'
+      EXCEPTIONS
+        OTHERS               = 1.
+    cl_abap_unit_assert=>assert_subrc( msg = 'test lock not set' ).
+    TRY.
+        zcl_abapgit_ortec_pack_dec=>acquire_repo_lock(
+          iv_repo_key     = mc_repo
+          iv_max_attempts = 1
+          iv_base_wait_ms = 0 ).
+        cl_abap_unit_assert=>fail( 'a held lock must time out' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+    CALL FUNCTION 'DEQUEUE_EZAOG_REPO_LOCK'
+      EXPORTING
+        mode_zaog_fetch_sess = 'X'
+        session_id           = lv_lock
+        _scope               = '2'.
+
+    zcl_abapgit_ortec_pack_dec=>release_repo_lock( space ).
+  ENDMETHOD.
+
+  METHOD bad_nlen_uses_abap_inflate.
+    DATA lv_plain  TYPE xstring.
+    DATA lv_stream TYPE xstring.
+    DATA lv_adler  TYPE zif_abapgit_git_definitions=>ty_adler32.
+    DATA lv_input  TYPE xstring.
+    DATA lv_out    TYPE xstring.
+    DATA lv_len    TYPE i.
+    DATA lv_next   TYPE x LENGTH 2 VALUE 'FFFF'.
+    DATA lv_head   TYPE x LENGTH 5 VALUE '0105000000'.
+
+    lv_plain = '48656C6C6F'.
+    lv_adler = zcl_abapgit_hash=>adler32( lv_plain ).
+    " final stored block, LEN 5, NLEN 0000 instead of FFFA
+    CONCATENATE lv_head lv_plain INTO lv_stream IN BYTE MODE.
+    CONCATENATE lv_stream lv_adler lv_next INTO lv_input IN BYTE MODE.
+
+    zcl_abapgit_ortec_pack_dec=>stream_decompress(
+      EXPORTING
+        iv_data           = lv_input
+        iv_expected_len   = xstrlen( lv_plain )
+      IMPORTING
+        ev_decompressed   = lv_out
+        ev_compressed_len = lv_len ).
+    cl_abap_unit_assert=>assert_equals( act = lv_out exp = lv_plain ).
+    cl_abap_unit_assert=>assert_equals( act = lv_len exp = xstrlen( lv_stream ) ).
+  ENDMETHOD.
+
+  METHOD resume_checkpoint_no_rows.
+    DATA lv_pack TYPE xstring.
+    DATA lv_off4 TYPE i.
+    DATA ls_raw  TYPE zaog_raw_pack.
+    DATA lt_res  TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    delta_pack( IMPORTING ev_pack = lv_pack ev_off4 = lv_off4 ).
+    ls_raw-repo_key = mc_repo.
+    ls_raw-pack_id  = mc_pack.
+    ls_raw-raw_data = lv_pack.
+    INSERT zaog_raw_pack FROM ls_raw.
+    insert_session( iv_obj_done = 3 iv_curr_offset = lv_off4 ).
+    COMMIT WORK.
+
+    lt_res = zcl_abapgit_ortec_pack_dec=>resume_decode( mc_repo ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_res ) exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = lt_res[ 1 ]-sha1 exp = zcl_abapgit_hash=>sha1_blob( '42424242' ) ).
   ENDMETHOD.
 
 ENDCLASS.
