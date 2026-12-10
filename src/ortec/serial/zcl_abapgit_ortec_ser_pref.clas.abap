@@ -124,6 +124,12 @@ CLASS zcl_abapgit_ortec_ser_pref DEFINITION
     CLASS-METHODS prepare_dokil
       IMPORTING it_tadir TYPE zif_abapgit_definitions=>ty_tadir_tt.
 
+    "! Index (in secondary key OBJECT_PREFIX) of the first MT_DOKIL entry with
+    "! OBJECT >= iv_object; lines( ) + 1 if there is none.
+    CLASS-METHODS find_first_object_ge
+      IMPORTING iv_object       TYPE dokil-object
+      RETURNING VALUE(rv_index) TYPE i.
+
 ENDCLASS.
 
 CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
@@ -309,10 +315,16 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
           " Build an exclusive upper bound for object prefix range selection
           lv_object_high+lv_object_len(1) = cl_abap_char_utilities=>maxchar.
 
+          " Position on the first entry >= prefix via binary search and read forward
+          " on the sorted secondary key. A range WHERE (object >= x AND object < y)
+          " is not accepted for USING KEY on S/4HANA 2021 (756), only equality is.
+          DATA(lv_start) = find_first_object_ge( lv_object ).
           LOOP AT mt_dokil INTO DATA(ls_dokil)
                USING KEY object_prefix
-               WHERE object >= lv_object
-                 AND object <  lv_object_high.
+               FROM lv_start.
+            IF ls_dokil-object >= lv_object_high.
+              EXIT.
+            ENDIF.
             INSERT ls_dokil INTO TABLE lt_dokil.
           ENDLOOP.
         ELSE.
@@ -547,6 +559,32 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
       CATCH cx_root.
         CLEAR mt_dokil.
     ENDTRY.
+  ENDMETHOD.
+
+
+  METHOD find_first_object_ge.
+    DATA lv_low  TYPE i.
+    DATA lv_high TYPE i.
+    DATA lv_mid  TYPE i.
+
+    lv_low  = 1.
+    lv_high = lines( mt_dokil ).
+    rv_index = lv_high + 1.
+
+    WHILE lv_low <= lv_high.
+      lv_mid = ( lv_low + lv_high ) / 2.
+      READ TABLE mt_dokil INDEX lv_mid USING KEY object_prefix
+        ASSIGNING FIELD-SYMBOL(<ls_dokil>).
+      IF sy-subrc <> 0.
+        EXIT.
+      ENDIF.
+      IF <ls_dokil>-object >= iv_object.
+        rv_index = lv_mid.
+        lv_high  = lv_mid - 1.
+      ELSE.
+        lv_low = lv_mid + 1.
+      ENDIF.
+    ENDWHILE.
   ENDMETHOD.
 
 

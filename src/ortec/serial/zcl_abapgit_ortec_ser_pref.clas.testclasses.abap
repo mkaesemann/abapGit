@@ -48,6 +48,8 @@ CLASS ltcl_msag_batch_wire DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION S
     METHODS extract_no_msag_objects_empty   FOR TESTING.
     METHODS extract_not_prepared_empty      FOR TESTING.
     METHODS inject_does_not_touch_dokil     FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS extract_dokil_prefix_range      FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS extract_dokil_prefix_no_match   FOR TESTING RAISING zcx_abapgit_exception.
 
 ENDCLASS.
 
@@ -430,6 +432,46 @@ CLASS ltcl_msag_batch_wire IMPLEMENTATION.
 
     cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_pref=>mt_dokil ) ).
     cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+  ENDMETHOD.
+
+  METHOD extract_dokil_prefix_range.
+    " EXTRACT_FOR_OBJECT must return exactly the DOKIL rows whose OBJECT starts with
+    " the object name (prefix match), independent of the id. Seeded via friend access.
+    DATA lt_dokil TYPE zif_abapgit_definitions=>ty_dokil_tt.
+    DATA lt_msag  TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_cache_tt.
+    DATA lv_lang  TYPE spras.
+    DATA lv_prep  TYPE abap_bool.
+
+    INSERT VALUE #( id = 'DE' object = 'ZFOO' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    INSERT VALUE #( id = 'DE' object = 'ZFOO_A' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    INSERT VALUE #( id = 'DE' object = 'ZFOP' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    INSERT VALUE #( id = 'DE' object = 'ZFON' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    INSERT VALUE #( id = 'CO' object = 'ZFOO_B' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    INSERT VALUE #( id = 'DE' object = 'ZAAA' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared = abap_true.
+
+    DATA(lv_buffer) = zcl_abapgit_ortec_ser_pref=>extract_for_object(
+      VALUE #( object = 'CLAS' obj_name = 'ZFOO' ) ).
+
+    cl_abap_unit_assert=>assert_not_initial( lv_buffer ).
+    IMPORT msag = lt_msag dokil = lt_dokil language = lv_lang dokil_prepared = lv_prep
+      FROM DATA BUFFER lv_buffer.
+    cl_abap_unit_assert=>assert_equals( exp = 3 act = lines( lt_dokil ) ).
+    LOOP AT lt_dokil INTO DATA(ls_dokil).
+      cl_abap_unit_assert=>assert_true( boolc( ls_dokil-object CP 'ZFOO*' ) ).
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD extract_dokil_prefix_no_match.
+    " Prefix sorts after every entry / between entries: nothing may be returned.
+    INSERT VALUE #( id = 'DE' object = 'ZAAA' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    INSERT VALUE #( id = 'DE' object = 'ZFOP' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared = abap_true.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>extract_for_object(
+      VALUE #( object = 'CLAS' obj_name = 'ZZZZ' ) ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>extract_for_object(
+      VALUE #( object = 'CLAS' obj_name = 'ZFOO' ) ) ).
   ENDMETHOD.
 
 ENDCLASS.
