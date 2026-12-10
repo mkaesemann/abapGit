@@ -1,14 +1,42 @@
+"! Test helper: one ABAP SQL test environment that doubles every ORTEC git
+"! cache table plus ZABAPGIT (repository settings), so no test in this
+"! include reads or writes live rows. Each test class creates its own
+"! environment in CLASS_SETUP and destroys it in CLASS_TEARDOWN.
+CLASS lcl_db_doubles DEFINITION FINAL FOR TESTING.
+  PUBLIC SECTION.
+    CLASS-METHODS create
+      RETURNING VALUE(ri_environment) TYPE REF TO if_osql_test_environment.
+    "! Empties all doubles and the object store's static read cache.
+    CLASS-METHODS reset
+      IMPORTING ii_environment TYPE REF TO if_osql_test_environment.
+ENDCLASS.
+CLASS lcl_db_doubles IMPLEMENTATION.
+  METHOD create.
+    ri_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' ) ( 'ZAOG_OBJ_PIDX' ) ( 'ZAOG_PACK_IDX' ) ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_PACK_META' ) ( 'ZAOG_FETCH_SESS' ) ( 'ZABAPGIT' ) ) ).
+  ENDMETHOD.
+  METHOD reset.
+    ii_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+  ENDMETHOD.
+ENDCLASS.
+
 CLASS ltcl_missing_objects DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_MISOB'.
-    METHODS setup. METHODS teardown.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup. CLASS-METHODS class_teardown.
+    METHODS setup.
     METHODS noop_when_nothing_missing FOR TESTING RAISING cx_static_check.
     METHODS no_fetch_without_url FOR TESTING RAISING cx_static_check.
     METHODS no_fetch_when_opt_in_off FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_missing_objects IMPLEMENTATION.
-  METHOD setup. DELETE FROM zaog_obj_store WHERE repo_key = mc_repo. ENDMETHOD.
-  METHOD teardown. DELETE FROM zaog_obj_store WHERE repo_key = mc_repo. ROLLBACK WORK. ENDMETHOD.
+  METHOD class_setup. gi_environment = lcl_db_doubles=>create( ). ENDMETHOD.
+  METHOD class_teardown. gi_environment->destroy( ). ENDMETHOD.
+  METHOD setup. lcl_db_doubles=>reset( gi_environment ). ENDMETHOD.
   METHOD noop_when_nothing_missing.
     DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
     DATA lv TYPE xstring.
@@ -68,6 +96,9 @@ ENDCLASS.
 CLASS ltcl_ofs_delta DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_OFSDLT'.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup. CLASS-METHODS class_teardown.
+    METHODS setup.
     METHODS offset_single_byte    FOR TESTING RAISING cx_static_check.
     METHODS offset_multi_byte     FOR TESTING RAISING cx_static_check.
     METHODS apply_copy_and_insert FOR TESTING RAISING cx_static_check.
@@ -75,6 +106,10 @@ CLASS ltcl_ofs_delta DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
     METHODS resolve_ofs_chain     FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_ofs_delta IMPLEMENTATION.
+
+  METHOD class_setup. gi_environment = lcl_db_doubles=>create( ). ENDMETHOD.
+  METHOD class_teardown. gi_environment->destroy( ). ENDMETHOD.
+  METHOD setup. lcl_db_doubles=>reset( gi_environment ). ENDMETHOD.
 
   METHOD offset_single_byte.
     DATA lv_data   TYPE xstring.
@@ -257,8 +292,10 @@ ENDCLASS.
 CLASS ltcl_ref_delta DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_REFDLT'.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
     METHODS base_after_dependent FOR TESTING RAISING cx_static_check.
     METHODS resolve_after_prior_in_pass FOR TESTING RAISING cx_static_check.
     METHODS two_thin_bases_do_not_collide FOR TESTING RAISING cx_static_check.
@@ -266,13 +303,16 @@ CLASS ltcl_ref_delta DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
 ENDCLASS.
 CLASS ltcl_ref_delta IMPLEMENTATION.
 
-  METHOD setup.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+  METHOD class_setup.
+    gi_environment = lcl_db_doubles=>create( ).
   ENDMETHOD.
 
-  METHOD teardown.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    ROLLBACK WORK.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    lcl_db_doubles=>reset( gi_environment ).
   ENDMETHOD.
 
   METHOD base_after_dependent.
@@ -576,7 +616,9 @@ ENDCLASS.
 CLASS ltcl_filtered_fetch DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_FLTFCH'.
-    METHODS setup. METHODS teardown.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup. CLASS-METHODS class_teardown.
+    METHODS setup.
     "! Blank inputs must short-circuit before any network attempt - proven
     "! implicitly: a real HTTP call would fail/hang in this test
     "! environment, so a clean abap_false return proves the early guard
@@ -587,11 +629,9 @@ CLASS ltcl_filtered_fetch DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SH
     METHODS already_local_short_circuits FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_filtered_fetch IMPLEMENTATION.
-  METHOD setup. DELETE FROM zaog_obj_store WHERE repo_key = mc_repo. ENDMETHOD.
-  METHOD teardown.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    ROLLBACK WORK.
-  ENDMETHOD.
+  METHOD class_setup. gi_environment = lcl_db_doubles=>create( ). ENDMETHOD.
+  METHOD class_teardown. gi_environment->destroy( ). ENDMETHOD.
+  METHOD setup. lcl_db_doubles=>reset( gi_environment ). ENDMETHOD.
 
   METHOD blank_inputs_no_network.
     DATA lv_applicable TYPE abap_bool.
@@ -633,10 +673,14 @@ ENDCLASS.
 
 CLASS ltcl_switch DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup. CLASS-METHODS class_teardown.
     METHODS no_dump FOR TESTING.
     METHODS absent_strictness_default FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_switch IMPLEMENTATION.
+  METHOD class_setup. gi_environment = lcl_db_doubles=>create( ). ENDMETHOD.
+  METHOD class_teardown. gi_environment->destroy( ). ENDMETHOD.
   METHOD no_dump. DATA lv TYPE abap_bool. lv = zcl_abapgit_ortec_git_switch=>is_active_for_repo( 'https://dummy.test/repo.git' ). ENDMETHOD.
   METHOD absent_strictness_default.
     " D4: STRICT must be the shipping default. RELAXED exists only to
@@ -650,26 +694,15 @@ ENDCLASS.
 CLASS ltcl_persist_flow DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_url TYPE string VALUE 'https://test-persist.example.com/repo.git'.
-    METHODS setup. METHODS teardown.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup. CLASS-METHODS class_teardown.
+    METHODS setup.
     METHODS persist_creates_state FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_persist_flow IMPLEMENTATION.
-  METHOD setup.
-    DATA lv_key TYPE c LENGTH 12.
-    lv_key = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( mc_url ).
-    IF lv_key IS NOT INITIAL.
-      zcl_abapgit_ortec_repo_state=>clear_state( lv_key ).
-      DELETE FROM zaog_obj_store WHERE repo_key = lv_key.
-    ENDIF.
-  ENDMETHOD.
-  METHOD teardown.
-    DATA lv_key TYPE c LENGTH 12.
-    lv_key = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( mc_url ).
-    IF lv_key IS NOT INITIAL.
-      zcl_abapgit_ortec_repo_state=>clear_state( lv_key ).
-      DELETE FROM zaog_obj_store WHERE repo_key = lv_key.
-    ENDIF. ROLLBACK WORK.
-  ENDMETHOD.
+  METHOD class_setup. gi_environment = lcl_db_doubles=>create( ). ENDMETHOD.
+  METHOD class_teardown. gi_environment->destroy( ). ENDMETHOD.
+  METHOD setup. lcl_db_doubles=>reset( gi_environment ). ENDMETHOD.
   METHOD persist_creates_state.
     DATA lt_obj TYPE zif_abapgit_definitions=>ty_objects_tt.
     DATA ls_obj TYPE zif_abapgit_definitions=>ty_object.
@@ -697,8 +730,10 @@ ENDCLASS.
 CLASS ltcl_stream_resolve DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_RESOLV'.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
     METHODS ref_chain_resolves FOR TESTING RAISING cx_static_check.
     METHODS ofs_chain_resolves FOR TESTING RAISING cx_static_check.
     METHODS external_thin_base_resolves FOR TESTING RAISING cx_static_check.
@@ -711,15 +746,14 @@ CLASS ltcl_stream_resolve DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SH
     METHODS missing_base_no_http_retry FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_stream_resolve IMPLEMENTATION.
-  METHOD setup.
-    ROLLBACK WORK.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
+  METHOD class_setup.
+    gi_environment = lcl_db_doubles=>create( ).
   ENDMETHOD.
-  METHOD teardown.
-    ROLLBACK WORK.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+  METHOD setup.
+    lcl_db_doubles=>reset( gi_environment ).
   ENDMETHOD.
 
   METHOD ref_chain_resolves.
@@ -1134,8 +1168,10 @@ ENDCLASS.
 CLASS ltcl_spike_a_db_base_parity DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_SPIKEA'.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
     "! Streaming-decoder design Spike A (see .memory/state.md "Live crash
     "! confirms..." entry / streaming decoder open question 8): proves that
     "! zcl_abapgit_ortec_delta=>apply's result is identical whether its base
@@ -1150,12 +1186,14 @@ CLASS ltcl_spike_a_db_base_parity DEFINITION FOR TESTING RISK LEVEL HARMLESS DUR
     METHODS db_base_matches_in_memory FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_spike_a_db_base_parity IMPLEMENTATION.
-  METHOD setup.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+  METHOD class_setup.
+    gi_environment = lcl_db_doubles=>create( ).
   ENDMETHOD.
-  METHOD teardown.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    ROLLBACK WORK.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+  METHOD setup.
+    lcl_db_doubles=>reset( gi_environment ).
   ENDMETHOD.
 
   METHOD db_base_matches_in_memory.
