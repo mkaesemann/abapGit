@@ -106,12 +106,27 @@ CLASS zcl_abapgit_ortec_cache_admin DEFINITION
       RAISING   zcx_abapgit_ortec_git.
 
   PRIVATE SECTION.
+    TYPES ty_repo_state_tt TYPE STANDARD TABLE OF zaog_repo_state WITH DEFAULT KEY.
+
     CLASS-METHODS acquire_lock
       IMPORTING iv_repo_key      TYPE zcl_abapgit_ortec_repo_state=>ty_repo_key
       RETURNING VALUE(rv_locked) TYPE abap_bool.
 
     CLASS-METHODS release_lock
       IMPORTING iv_repo_key TYPE zcl_abapgit_ortec_repo_state=>ty_repo_key.
+
+    "! Test seam: raises a simulated database error when gv_test_fail_db is
+    "! set (only ever by unit tests), so the error handling can be tested.
+    CLASS-METHODS raise_if_test_fail_db
+      RAISING cx_sy_open_sql_db.
+
+    "! Test seam, never set in production code. See raise_if_test_fail_db.
+    CLASS-DATA gv_test_fail_db TYPE abap_bool.
+
+    "! Test seam, never set in production code. When bound, get_overview and
+    "! get_repo_f4_values use this table instead of reading ZAOG_REPO_STATE,
+    "! so the empty-state paths can be tested without touching live rows.
+    CLASS-DATA gr_test_repo_states TYPE REF TO ty_repo_state_tt.
 
 ENDCLASS.
 
@@ -155,9 +170,13 @@ CLASS zcl_abapgit_ortec_cache_admin IMPLEMENTATION.
 
     FIELD-SYMBOLS <ls_state> LIKE LINE OF lt_state.
 
-    SELECT * FROM zaog_repo_state
-      ORDER BY repo_key, branch_name
-      INTO TABLE @lt_state.
+    IF gr_test_repo_states IS BOUND.
+      lt_state = gr_test_repo_states->*.
+    ELSE.
+      SELECT * FROM zaog_repo_state
+        ORDER BY repo_key, branch_name
+        INTO TABLE @lt_state.
+    ENDIF.
     IF lt_state IS INITIAL.
       RETURN.
     ENDIF.
@@ -257,9 +276,13 @@ CLASS zcl_abapgit_ortec_cache_admin IMPLEMENTATION.
     DATA ls_repo_f4  TYPE ty_repo_f4.
     DATA lv_repo_key TYPE zcl_abapgit_ortec_repo_state=>ty_repo_key.
 
-    SELECT *
-      FROM zaog_repo_state
-      INTO TABLE @lt_state.
+    IF gr_test_repo_states IS BOUND.
+      lt_state = gr_test_repo_states->*.
+    ELSE.
+      SELECT *
+        FROM zaog_repo_state
+        INTO TABLE @lt_state.
+    ENDIF.
 
     LOOP AT lt_state ASSIGNING FIELD-SYMBOL(<ls_state>).
 
@@ -445,6 +468,7 @@ CLASS zcl_abapgit_ortec_cache_admin IMPLEMENTATION.
 
   METHOD clear_serialization_cache.
     TRY.
+        raise_if_test_fail_db( ).
         DELETE FROM zaog_fdt_cache.
         rv_deleted = sy-dbcnt.
         DELETE FROM zaog_ssfo_cache.
@@ -475,6 +499,7 @@ CLASS zcl_abapgit_ortec_cache_admin IMPLEMENTATION.
     DATA lv_batch TYPE i.
 
     TRY.
+        raise_if_test_fail_db( ).
         SELECT SINGLE COUNT( * ) FROM zaog_ssfo_cache INTO @lv_count.
         SELECT SINGLE SUM( payload_size ) FROM zaog_ssfo_cache INTO @lv_total_bytes.
           WHILE ( lv_count > c_max_rows OR lv_total_bytes > c_max_bytes )
@@ -486,11 +511,13 @@ CLASS zcl_abapgit_ortec_cache_admin IMPLEMENTATION.
           IF lt_oldest IS INITIAL.
             EXIT.
           ENDIF.
-          LOOP AT lt_oldest INTO DATA(ls_oldest).
-            APPEND VALUE #( sign = 'I' option = 'EQ' low = ls_oldest-formname ) TO lr_formnames.
-            lv_count = lv_count - 1.
-            lv_total_bytes = lv_total_bytes - ls_oldest-payload_size.
-          ENDLOOP.
+          " lt_oldest is never empty here, so no loop branch is needed
+          lr_formnames = VALUE #( FOR ls_oldest IN lt_oldest
+                                  ( sign = 'I' option = 'EQ' low = ls_oldest-formname ) ).
+          lv_count = lv_count - lines( lt_oldest ).
+          lv_total_bytes = lv_total_bytes - REDUCE int8( INIT lv_sum = CONV int8( 0 )
+                                                         FOR ls_size IN lt_oldest
+                                                         NEXT lv_sum = lv_sum + ls_size-payload_size ).
           DELETE FROM zaog_ssfo_cache WHERE formname IN @lr_formnames.
           rv_deleted = rv_deleted + sy-dbcnt.
           lv_batch = lv_batch + 1.
@@ -536,6 +563,12 @@ CLASS zcl_abapgit_ortec_cache_admin IMPLEMENTATION.
         _scope               = '2'
         _synchron            = space
         _collect             = space.
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_db.
+    IF gv_test_fail_db = abap_true.
+      RAISE EXCEPTION TYPE cx_sy_open_sql_db.
+    ENDIF.
   ENDMETHOD.
 
   METHOD format_clear_result.

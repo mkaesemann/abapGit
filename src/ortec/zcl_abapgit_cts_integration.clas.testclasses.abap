@@ -127,6 +127,30 @@ CLASS ltcl_cts_integration DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION S
     METHODS changed_by_bulk_types FOR TESTING.
     METHODS find_changed_by_remote FOR TESTING.
     METHODS transportable_transports FOR TESTING.
+
+    "! Requests returned by the selection dialog double (select_requests seam)
+    DATA mt_requests TYPE trwbo_request_headers.
+
+    "! Calls the popup with the dialog double and returns the raised error text, if any
+    METHODS call_popup
+      EXPORTING
+        et_r_trkorr     TYPE zif_abapgit_definitions=>ty_trrngtrkor_tt
+      RETURNING
+        VALUE(rv_error) TYPE string.
+
+    "! The selection dialog is replaced by the select_requests seam: selected requests,
+    "! cancel, no selection and too many selections
+    METHODS popup_select_requests FOR TESTING.
+    "! The own-task lookups also work on a single lock (binary search on one row)
+    METHODS default_comment_single_lock FOR TESTING.
+    METHODS default_body_without_locks FOR TESTING.
+    "! Nothing staged, and a staged file that cannot be mapped to an object
+    METHODS default_texts_unmapped_file FOR TESTING.
+    "! No remote files, and remote files that cannot be mapped to an object
+    METHODS find_changed_by_unmapped FOR TESTING.
+    "! Objects of every bulk type that do not exist, and no files at all
+    METHODS changed_by_bulk_missing FOR TESTING.
+    METHODS transportable_not_transported FOR TESTING.
 ENDCLASS.
 
 CLASS ltcl_cts_integration IMPLEMENTATION.
@@ -144,6 +168,8 @@ CLASS ltcl_cts_integration IMPLEMENTATION.
     zcl_abapgit_injector=>set_cts_api( li_cts ).
     zcl_abapgit_repo_srv=>inject_instance( ).
     CLEAR zcl_abapgit_cts_integration=>m_current_repo_key.
+    CLEAR zcl_abapgit_cts_integration=>gr_test_requests.
+    CLEAR zcl_abapgit_cts_integration=>gv_test_select_subrc.
   ENDMETHOD.
 
 
@@ -783,6 +809,197 @@ CLASS ltcl_cts_integration IMPLEMENTATION.
       act = lt_transports[ obj_type = 'CLAS' obj_name = ls_single-obj_name ]-trkorr
       exp = zif_abapgit_definitions=>c_multiple_transports ).
     cl_abap_unit_assert=>assert_not_initial( lt_transports[ obj_type = 'CLAS' obj_name = ls_single-obj_name ]-trkorr ).
+  ENDMETHOD.
+
+
+  METHOD call_popup.
+    DATA ls_selection TYPE trwbo_selection.
+
+    CLEAR et_r_trkorr.
+    TRY.
+        et_r_trkorr = zcl_abapgit_cts_integration=>popup_select_own_tr_requests(
+                        is_selection = ls_selection
+                        iv_title     = 'Test' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        rv_error = lx_error->get_text( ).
+    ENDTRY.
+  ENDMETHOD.
+
+
+  METHOD popup_select_requests.
+    DATA lo_srv TYPE REF TO ltd_repo_srv.
+    DATA lt_r_trkorr TYPE zif_abapgit_definitions=>ty_trrngtrkor_tt.
+
+    zcl_abapgit_cts_integration=>gr_test_requests = REF #( mt_requests ).
+
+    " Selected requests become an include range
+    mt_requests = VALUE #( ( trkorr = 'ZZZK900001' ) ( trkorr = 'ZZZK900002' ) ).
+    cl_abap_unit_assert=>assert_initial( call_popup( IMPORTING et_r_trkorr = lt_r_trkorr ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_r_trkorr )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = lt_r_trkorr[ 1 ]-low
+                                        exp = 'ZZZK900001' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_r_trkorr[ 1 ]-sign
+                                        exp = 'I' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_r_trkorr[ 1 ]-option
+                                        exp = 'EQ' ).
+
+    " The proposal of own open tasks depends on the repository: run both OS4 variants so
+    " that the open-task ranges are used at least in one of them when the user has tasks
+    CREATE OBJECT lo_srv.
+    zcl_abapgit_repo_srv=>inject_instance( lo_srv ).
+    zcl_abapgit_cts_integration=>m_current_repo_key = '000000000099'.
+    CREATE OBJECT lo_srv->mo_repo EXPORTING iv_package = '/LOT/OS'.
+    cl_abap_unit_assert=>assert_initial( call_popup( ) ).
+    CREATE OBJECT lo_srv->mo_repo EXPORTING iv_package = '$ZTEST_CTS'.
+    cl_abap_unit_assert=>assert_initial( call_popup( ) ).
+
+    " Dialog canceled
+    zcl_abapgit_cts_integration=>gv_test_select_subrc = 1.
+    cl_abap_unit_assert=>assert_equals( act = call_popup( )
+                                        exp = 'Selection canceled' ).
+    zcl_abapgit_cts_integration=>gv_test_select_subrc = 0.
+
+    " Nothing selected
+    CLEAR mt_requests.
+    cl_abap_unit_assert=>assert_equals( act = call_popup( )
+                                        exp = 'No Request Found' ).
+
+    " Too many requests selected
+    DO 10001 TIMES.
+      APPEND VALUE #( trkorr = |ZZZK{ sy-index WIDTH = 6 ALIGN = RIGHT PAD = '0' }| ) TO mt_requests.
+    ENDDO.
+    cl_abap_unit_assert=>assert_equals( act = call_popup( )
+                                        exp = 'Too many requests selected (max 10000)' ).
+  ENDMETHOD.
+
+
+  METHOD default_comment_single_lock.
+    DATA lt_lock_info TYPE zcl_abapgit_cts_integration=>tty_lock_info.
+
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZA' task = 'ZZZK900003' status = 'D' current_user = abap_true
+                    task_text = 'Own open' ) INTO TABLE lt_lock_info.
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>propose_default_comment( lt_lock_info )
+                                        exp = 'Own open' ).
+
+    CLEAR lt_lock_info.
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZB' task = 'ZZZK900002' status = 'R' current_user = abap_true
+                    transport_text = 'Own released' ) INTO TABLE lt_lock_info.
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>propose_default_comment( lt_lock_info )
+                                        exp = 'Own released' ).
+  ENDMETHOD.
+
+
+  METHOD default_body_without_locks.
+    DATA lt_lock_info TYPE zcl_abapgit_cts_integration=>tty_lock_info.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_cts_integration=>propose_default_body( lt_lock_info ) ).
+  ENDMETHOD.
+
+
+  METHOD default_texts_unmapped_file.
+    DATA lt_staged TYPE zif_abapgit_definitions=>ty_stage_tt.
+    DATA ls_stage TYPE zif_abapgit_definitions=>ty_stage.
+    DATA ls_commit TYPE zif_abapgit_services_git=>ty_commit_fields.
+
+    DATA(lo_form) = zcl_abapgit_string_map=>create( ).
+    ls_commit-comment = 'Keep'.
+
+    " Nothing staged
+    zcl_abapgit_cts_integration=>propose_default_texts( EXPORTING it_staged = lt_staged
+                                                                  io_form   = lo_form
+                                                                  io_repo   = create_repo( )
+                                                        CHANGING  cs_commit = ls_commit ).
+    cl_abap_unit_assert=>assert_initial( mo_cts->mt_items ).
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                        exp = 'Keep' ).
+
+    " A package file with an unexpected name cannot be mapped: the staged status is used
+    ls_stage = stage_entry( iv_type = 'PROG'
+                            iv_name = c_missing_prog ).
+    ls_stage-file-filename = 'other.devc.xml'.
+    INSERT ls_stage INTO TABLE lt_staged.
+    zcl_abapgit_cts_integration=>propose_default_texts( EXPORTING it_staged = lt_staged
+                                                                  io_form   = lo_form
+                                                                  io_repo   = create_repo( )
+                                                        CHANGING  cs_commit = ls_commit ).
+    cl_abap_unit_assert=>assert_equals( act = mo_cts->mt_items[ 1 ]-obj_type
+                                        exp = 'PROG' ).
+    cl_abap_unit_assert=>assert_equals( act = mo_cts->mt_items[ 1 ]-obj_name
+                                        exp = c_missing_prog ).
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                        exp = 'Keep' ).
+  ENDMETHOD.
+
+
+  METHOD find_changed_by_unmapped.
+    DATA ls_files TYPE zif_abapgit_definitions=>ty_stage_files.
+    DATA lt_transports TYPE zif_abapgit_cts_api=>ty_transport_list.
+
+    INSERT VALUE #( item-obj_type = 'CLAS' item-obj_name = 'CL_ABAP_TYPEDESCR'
+                    file-path = '/src/' file-filename = 'cl_abap_typedescr.clas.abap' ) INTO TABLE ls_files-local.
+
+    " No remote files: only the local file is returned
+    DATA(lt_changed_by) = zcl_abapgit_cts_integration=>find_changed_by( ii_repo       = NEW ltd_repo( '$ZTEST_CTS' )
+                                                                       it_files      = ls_files
+                                                                       it_transports = lt_transports ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_changed_by )
+                                        exp = 1 ).
+
+    " A remote file that cannot be mapped to an object is skipped
+    INSERT VALUE #( path = '/src/' filename = 'other.devc.xml' ) INTO TABLE ls_files-remote.
+    lt_changed_by = zcl_abapgit_cts_integration=>find_changed_by( ii_repo       = NEW ltd_repo( '$ZTEST_CTS' )
+                                                                 it_files      = ls_files
+                                                                 it_transports = lt_transports ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_changed_by )
+                                        exp = 1 ).
+  ENDMETHOD.
+
+
+  METHOD changed_by_bulk_missing.
+    TYPES:
+      BEGIN OF ty_object,
+        obj_type TYPE tadir-object,
+        obj_name TYPE tadir-obj_name,
+      END OF ty_object.
+    DATA lt_objects TYPE STANDARD TABLE OF ty_object WITH EMPTY KEY.
+    DATA lt_files TYPE zif_abapgit_definitions=>ty_files_item_tt.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_cts_integration=>changed_by_bulk( lt_files ) ).
+
+    " Every bulk type with an object that does not exist: the bulk reads find nothing
+    lt_objects = VALUE #( ( obj_type = 'PROG' obj_name = 'ZZZ_CTS_INT_MISSING' )
+                          ( obj_type = 'CLAS' obj_name = 'ZCL_CTS_INT_MISSING' )
+                          ( obj_type = 'INTF' obj_name = 'ZIF_CTS_INT_MISSING' )
+                          ( obj_type = 'TABL' obj_name = 'ZZZ_CTS_INT_MISS' )
+                          ( obj_type = 'VIEW' obj_name = 'ZZZ_CTS_INT_MISV' )
+                          ( obj_type = 'DTEL' obj_name = 'ZZZ_CTS_INT_MISSING' )
+                          ( obj_type = 'DOMA' obj_name = 'ZZZ_CTS_INT_MISSING' )
+                          ( obj_type = 'MSAG' obj_name = 'ZZZ_CTS_INT_MISS' ) ).
+    LOOP AT lt_objects INTO DATA(ls_object).
+      INSERT VALUE #( item-obj_type   = ls_object-obj_type
+                      item-obj_name   = ls_object-obj_name
+                      file-path       = '/src/'
+                      file-filename   = to_lower( |{ ls_object-obj_name }.{ ls_object-obj_type }.xml| ) )
+             INTO TABLE lt_files.
+    ENDLOOP.
+
+    DATA(lt_changed_by) = zcl_abapgit_cts_integration=>changed_by_bulk( lt_files ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_changed_by )
+                                        exp = lines( lt_objects ) ).
+    LOOP AT lt_changed_by INTO DATA(ls_changed_by).
+      cl_abap_unit_assert=>assert_not_initial( act = ls_changed_by-name
+                                               msg = |{ ls_changed_by-item-obj_type } { ls_changed_by-item-obj_name }| ).
+    ENDLOOP.
+  ENDMETHOD.
+
+
+  METHOD transportable_not_transported.
+    DATA lt_items TYPE zif_abapgit_definitions=>ty_items_tt.
+
+    INSERT VALUE #( obj_type = 'CLAS' obj_name = 'ZCL_CTS_INT_NOT_TRANSPORTED' ) INTO TABLE lt_items.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_cts_integration=>get_transportable_transports( lt_items ) ).
   ENDMETHOD.
 
 ENDCLASS.

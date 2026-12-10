@@ -135,6 +135,26 @@ CLASS zcl_abapgit_cts_integration DEFINITION
       IMPORTING i_trkorr      TYPE trkorr
       RETURNING VALUE(r_docu) TYPE string.
 
+    "! Shows the request selection dialog TRINT_SELECT_REQUESTS.
+    "! Test seam: when gr_test_requests is bound (only ever by unit tests), its
+    "! content and gv_test_select_subrc are returned instead of showing the dialog.
+    CLASS-METHODS select_requests
+      IMPORTING
+        iv_username_pattern TYPE any
+        is_selection        TYPE trwbo_selection
+        is_popup            TYPE zif_abapgit_popups=>ty_popup_position
+        iv_title            TYPE trwbo_title
+      EXPORTING
+        et_requests         TYPE trwbo_request_headers
+        ev_subrc            TYPE sysubrc
+      CHANGING
+        cs_ranges           TYPE trsel_ts_ranges.
+
+    "! Test seam, never set in production code. See select_requests.
+    CLASS-DATA gr_test_requests TYPE REF TO trwbo_request_headers.
+    "! Test seam, never set in production code. See select_requests.
+    CLASS-DATA gv_test_select_subrc TYPE sysubrc.
+
 ENDCLASS.
 
 
@@ -1025,22 +1045,18 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
       ls_ranges-request_status = ls_ranges-task_status.
     ENDIF.
 
-    CALL FUNCTION 'TRINT_SELECT_REQUESTS'
+    select_requests(
       EXPORTING
-        iv_username_pattern    = iv_username_pattern
-        is_selection           = ls_selection
-        iv_complete_projects   = abap_false
-        is_popup               = ls_position
-        iv_via_selscreen       = 'X'
-        iv_title               = iv_title
+        iv_username_pattern = iv_username_pattern
+        is_selection        = ls_selection
+        is_popup            = ls_position
+        iv_title            = iv_title
       IMPORTING
-        et_requests            = lt_request
+        et_requests         = lt_request
+        ev_subrc            = DATA(lv_subrc)
       CHANGING
-        cs_ranges              = ls_ranges
-      EXCEPTIONS
-        action_aborted_by_user = 1
-        OTHERS                 = 2.
-    IF sy-subrc <> 0.
+        cs_ranges           = ls_ranges ).
+    IF lv_subrc <> 0.
       zcx_abapgit_exception=>raise(
           'Selection canceled' ).
     ENDIF.
@@ -1061,6 +1077,34 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
       ls_r_trkorr-low    = lr_request->trkorr.
       INSERT ls_r_trkorr INTO TABLE rt_r_trkorr.
     ENDLOOP.
+
+  ENDMETHOD.
+
+
+  METHOD select_requests.
+
+    IF gr_test_requests IS BOUND.
+      et_requests = gr_test_requests->*.
+      ev_subrc    = gv_test_select_subrc.
+      RETURN.
+    ENDIF.
+
+    CALL FUNCTION 'TRINT_SELECT_REQUESTS'
+      EXPORTING
+        iv_username_pattern    = iv_username_pattern
+        is_selection           = is_selection
+        iv_complete_projects   = abap_false
+        is_popup               = is_popup
+        iv_via_selscreen       = 'X'
+        iv_title               = iv_title
+      IMPORTING
+        et_requests            = et_requests
+      CHANGING
+        cs_ranges              = cs_ranges
+      EXCEPTIONS
+        action_aborted_by_user = 1
+        OTHERS                 = 2.
+    ev_subrc = sy-subrc.
 
   ENDMETHOD.
 

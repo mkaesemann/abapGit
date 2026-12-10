@@ -1,3 +1,6 @@
+CLASS ltcl_cache_admin DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_cache_admin DEFINITION LOCAL FRIENDS ltcl_cache_admin.
+
 CLASS ltcl_cache_admin DEFINITION
   FOR TESTING
   RISK LEVEL HARMLESS
@@ -135,17 +138,52 @@ CLASS ltcl_cache_admin DEFINITION
       FOR TESTING
       RAISING cx_static_check.
 
+    "! A database error while clearing the serialization caches is wrapped
+    "! into zcx_abapgit_ortec_git (simulated through gv_test_fail_db).
+    METHODS clear_serial_cache_db_error
+      FOR TESTING.
+
+    "! A database error while purging the Smart Form cache is wrapped
+    "! into zcx_abapgit_ortec_git (simulated through gv_test_fail_db).
+    METHODS purge_ssfo_db_error
+      FOR TESTING.
+
+    "! Only ZAOG_COMMIT_HIST rows exist: clear_repo still accepts the key.
+    METHODS clear_history_only
+      FOR TESTING
+      RAISING cx_static_check.
+
+    "! A branch name without the refs/heads/ prefix is shown unchanged.
+    METHODS f4_branch_without_prefix
+      FOR TESTING
+      RAISING cx_static_check.
+
+    "! Without any repository state the overview is empty and returns
+    "! early (state injected through gr_test_repo_states).
+    METHODS overview_without_state
+      FOR TESTING.
+
+    "! Without any repository state the F4 help lists only orphaned
+    "! cache/certificate rows (state injected through gr_test_repo_states).
+    METHODS f4_without_state
+      FOR TESTING
+      RAISING cx_static_check.
+
 ENDCLASS.
 
 
 CLASS ltcl_cache_admin IMPLEMENTATION.
 
   METHOD setup.
+    zcl_abapgit_ortec_cache_admin=>gv_test_fail_db = abap_false.
+    CLEAR zcl_abapgit_ortec_cache_admin=>gr_test_repo_states.
     cleanup( ).
   ENDMETHOD.
 
 
   METHOD teardown.
+    zcl_abapgit_ortec_cache_admin=>gv_test_fail_db = abap_false.
+    CLEAR zcl_abapgit_ortec_cache_admin=>gr_test_repo_states.
     cleanup( ).
   ENDMETHOD.
 
@@ -1365,6 +1403,153 @@ CLASS ltcl_cache_admin IMPLEMENTATION.
       exp = lines( lt_fdt_backup ) + lines( lt_ssfo_backup ) + 2 ).
     cl_abap_unit_assert=>assert_equals( act = lv_fdt_after exp = 0 ).
     cl_abap_unit_assert=>assert_equals( act = lv_ssfo_after exp = 0 ).
+
+  ENDMETHOD.
+
+
+  METHOD clear_serial_cache_db_error.
+
+    DATA lx_caught TYPE REF TO zcx_abapgit_ortec_git.
+
+    SELECT COUNT(*) FROM zaog_fdt_cache INTO @DATA(lv_fdt_before).
+
+    zcl_abapgit_ortec_cache_admin=>gv_test_fail_db = abap_true.
+    TRY.
+        zcl_abapgit_ortec_cache_admin=>clear_serialization_cache( ).
+      CATCH zcx_abapgit_ortec_git INTO lx_caught.
+    ENDTRY.
+    zcl_abapgit_ortec_cache_admin=>gv_test_fail_db = abap_false.
+
+    cl_abap_unit_assert=>assert_bound(
+      act = lx_caught
+      msg = 'A database error must raise zcx_abapgit_ortec_git' ).
+    cl_abap_unit_assert=>assert_char_cp(
+      act = lx_caught->get_text( )
+      exp = '*failed to clear serialization caches*' ).
+
+    SELECT COUNT(*) FROM zaog_fdt_cache INTO @DATA(lv_fdt_after).
+    cl_abap_unit_assert=>assert_equals(
+      act = lv_fdt_after
+      exp = lv_fdt_before
+      msg = 'A failed clear must not delete cache rows' ).
+
+  ENDMETHOD.
+
+
+  METHOD purge_ssfo_db_error.
+
+    DATA lx_caught TYPE REF TO zcx_abapgit_ortec_git.
+
+    zcl_abapgit_ortec_cache_admin=>gv_test_fail_db = abap_true.
+    TRY.
+        zcl_abapgit_ortec_cache_admin=>purge_ssfo_cache( ).
+      CATCH zcx_abapgit_ortec_git INTO lx_caught.
+    ENDTRY.
+    zcl_abapgit_ortec_cache_admin=>gv_test_fail_db = abap_false.
+
+    cl_abap_unit_assert=>assert_bound(
+      act = lx_caught
+      msg = 'A database error must raise zcx_abapgit_ortec_git' ).
+    cl_abap_unit_assert=>assert_char_cp(
+      act = lx_caught->get_text( )
+      exp = '*failed to purge Smart Form serialization cache*' ).
+
+  ENDMETHOD.
+
+
+  METHOD clear_history_only.
+
+    DATA ls_commit TYPE zaog_commit_hist.
+
+    GET TIME STAMP FIELD ls_commit-fetched_at.
+    ls_commit-repo_key    = c_repo.
+    ls_commit-commit_sha1 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'.
+    ls_commit-branch_name = c_branch.
+    ls_commit-hist_level  = zcl_abapgit_ortec_mat_state=>cs_hist_level-full_complete.
+    ls_commit-snap_state  = zcl_abapgit_ortec_mat_state=>cs_snap_state-complete.
+    MODIFY zaog_commit_hist FROM ls_commit.
+    COMMIT WORK AND WAIT.
+
+    DATA(ls_result) = zcl_abapgit_ortec_cache_admin=>clear_repo( c_repo ).
+
+    cl_abap_unit_assert=>assert_equals(
+      act = ls_result-commit_hist
+      exp = 1 ).
+    cl_abap_unit_assert=>assert_equals(
+      act = ls_result-obj_store
+      exp = 0 ).
+    cl_abap_unit_assert=>assert_equals(
+      act = ls_result-repo_state
+      exp = 0 ).
+
+  ENDMETHOD.
+
+
+  METHOD f4_branch_without_prefix.
+
+    DATA ls_state TYPE zaog_repo_state.
+
+    ls_state-repo_key    = c_repo.
+    ls_state-branch_name = 'main'.
+    ls_state-remote_url  = c_url.
+    ls_state-changed_by  = sy-uname.
+    MODIFY zaog_repo_state FROM ls_state.
+    COMMIT WORK AND WAIT.
+
+    DATA(lt_values) = zcl_abapgit_ortec_cache_admin=>get_repo_f4_values( ).
+
+    READ TABLE lt_values INTO DATA(ls_value) WITH KEY repo_key = c_repo.
+    cl_abap_unit_assert=>assert_subrc( ).
+    cl_abap_unit_assert=>assert_equals(
+      act = ls_value-branch_name
+      exp = 'main' ).
+
+  ENDMETHOD.
+
+
+  METHOD overview_without_state.
+
+    DATA lt_no_states TYPE zcl_abapgit_ortec_cache_admin=>ty_repo_state_tt.
+
+    zcl_abapgit_ortec_cache_admin=>gr_test_repo_states = REF #( lt_no_states ).
+
+    DATA(lt_overview) = zcl_abapgit_ortec_cache_admin=>get_overview( ).
+
+    CLEAR zcl_abapgit_ortec_cache_admin=>gr_test_repo_states.
+
+    cl_abap_unit_assert=>assert_initial(
+      act = lt_overview
+      msg = 'Without repository state the overview must be empty' ).
+
+  ENDMETHOD.
+
+
+  METHOD f4_without_state.
+
+    DATA lt_no_states TYPE zcl_abapgit_ortec_cache_admin=>ty_repo_state_tt.
+
+    " The real state row of c_repo is hidden by the injected empty table.
+    seed_repo( iv_repo_key = c_repo ).
+
+    zcl_abapgit_ortec_cache_admin=>gr_test_repo_states = REF #( lt_no_states ).
+
+    DATA(lt_values) = zcl_abapgit_ortec_cache_admin=>get_repo_f4_values( ).
+
+    CLEAR zcl_abapgit_ortec_cache_admin=>gr_test_repo_states.
+
+    READ TABLE lt_values INTO DATA(ls_value) WITH KEY repo_key = c_repo.
+    cl_abap_unit_assert=>assert_subrc(
+      msg = 'F4 must still list the cached repository' ).
+    cl_abap_unit_assert=>assert_equals(
+      act = ls_value-branch_name
+      exp = '<orphaned cache>' ).
+
+    LOOP AT lt_values INTO ls_value.
+      cl_abap_unit_assert=>assert_char_cp(
+        act = ls_value-branch_name
+        exp = '<orphaned*>'
+        msg = 'Without repository state every F4 row must be orphaned' ).
+    ENDLOOP.
 
   ENDMETHOD.
 ENDCLASS.
