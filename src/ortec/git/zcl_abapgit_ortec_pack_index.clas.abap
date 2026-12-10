@@ -54,9 +54,14 @@ CLASS zcl_abapgit_ortec_pack_index IMPLEMENTATION.
   METHOD store_entries.
     DATA lt_rows TYPE STANDARD TABLE OF zaog_pack_idx.
 
-    lt_rows = CORRESPONDING #( it_entries MAPPING
-                repo_key = DEFAULT iv_repo_key
-                pack_id  = DEFAULT iv_pack_id ).
+    FIELD-SYMBOLS <ls_row> LIKE LINE OF lt_rows.
+
+    " CORRESPONDING ... MAPPING x = DEFAULT is not available on 756; set the keys in a loop
+    lt_rows = CORRESPONDING #( it_entries ).
+    LOOP AT lt_rows ASSIGNING <ls_row>.
+      <ls_row>-repo_key = iv_repo_key.
+      <ls_row>-pack_id  = iv_pack_id.
+    ENDLOOP.
 
     IF lt_rows IS NOT INITIAL.
       MODIFY zaog_pack_idx FROM TABLE lt_rows.
@@ -94,9 +99,14 @@ CLASS zcl_abapgit_ortec_pack_index IMPLEMENTATION.
 
     DATA lt_idx TYPE STANDARD TABLE OF ty_pack_idx WITH DEFAULT KEY.
 
-    lt_idx = CORRESPONDING #( it_entries MAPPING
-                                repo_key = DEFAULT iv_repo_key
-                                pack_id  = DEFAULT iv_pack_id ).
+    FIELD-SYMBOLS <ls_idx> LIKE LINE OF lt_idx.
+
+    " CORRESPONDING ... MAPPING x = DEFAULT is not available on 756; set the keys in a loop
+    lt_idx = CORRESPONDING #( it_entries ).
+    LOOP AT lt_idx ASSIGNING <ls_idx>.
+      <ls_idx>-repo_key = iv_repo_key.
+      <ls_idx>-pack_id  = iv_pack_id.
+    ENDLOOP.
 
     IF lt_idx IS NOT INITIAL.
       UPDATE zaog_pack_idx FROM TABLE @lt_idx INDICATORS SET STRUCTURE _control.
