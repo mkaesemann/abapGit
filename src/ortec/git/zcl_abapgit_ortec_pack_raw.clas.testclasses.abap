@@ -4,9 +4,11 @@ CLASS ltcl_pack_raw DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_RAW'.
     CONSTANTS mc_pack TYPE c LENGTH 32 VALUE 'ZAOGT_RAW_PACK_TEST'.
+    "! ABAP SQL test doubles: every read and write of the pack tables goes to the doubles, never to the live DB
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
-    METHODS cleanup_test_rows.
     "! D2B1 attempt-id correlation (target_design §9).
     METHODS attempt_id_on_fetch_sess FOR TESTING RAISING cx_static_check.
     METHODS store_load_delete FOR TESTING RAISING cx_static_check.
@@ -29,22 +31,22 @@ CLASS ltcl_pack_raw DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
     METHODS lock_invalid_attempts FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_pack_raw IMPLEMENTATION.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_FETCH_SESS' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_PACK_META' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    cleanup_test_rows( ).
-  ENDMETHOD.
-
-  METHOD teardown.
-    ROLLBACK WORK.
-    cleanup_test_rows( ).
-  ENDMETHOD.
-
-  METHOD cleanup_test_rows.
-    DELETE FROM zaog_fetch_sess WHERE repo_key = mc_repo.
-    DELETE FROM zaog_raw_pack WHERE repo_key = mc_repo.
-    DELETE FROM zaog_pack_idx WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    DELETE FROM zaog_pack_meta WHERE repo_key = mc_repo.
-    COMMIT WORK.
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD attempt_id_on_fetch_sess.
