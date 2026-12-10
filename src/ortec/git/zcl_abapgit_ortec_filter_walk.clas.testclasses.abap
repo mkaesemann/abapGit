@@ -113,8 +113,9 @@ ENDCLASS.
 
 
 "! get_remote_files_for_stage/_for_diff and pull_filtered. Uses its own
-"! test URL/repo key (ZAOG_REPO_STATE, ZAOG_OBJ_STORE rows are removed in
-"! setup and teardown) and an injected git transport, so no HTTP is done.
+"! test URL/repo key on ABAP SQL test doubles of the ZAOG tables (cleared
+"! before every test, the live tables are never touched) and an injected
+"! git transport, so no HTTP is done.
 CLASS ltcl_filter_walk DEFINITION FOR TESTING
   RISK LEVEL HARMLESS
   DURATION SHORT FINAL.
@@ -132,10 +133,15 @@ CLASS ltcl_filter_walk DEFINITION FOR TESTING
     DATA mo_transport TYPE REF TO ltd_git_transport.
     DATA mi_filter TYPE REF TO zif_abapgit_object_filter.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS:
+      class_setup,
+      class_teardown.
+
     METHODS:
       setup,
       teardown,
-      cleanup_db,
       register_state
         IMPORTING iv_branch TYPE string
                   iv_commit TYPE zif_abapgit_git_definitions=>ty_sha1
@@ -162,9 +168,28 @@ ENDCLASS.
 
 CLASS ltcl_filter_walk IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
     mv_repo_key = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( c_url ).
-    cleanup_db( ).
 
     mo_repo = NEW #( ).
     mo_repo->mv_url = c_url.
@@ -179,13 +204,6 @@ CLASS ltcl_filter_walk IMPLEMENTATION.
 
   METHOD teardown.
     zcl_abapgit_git_injector=>set_git_transport( ).
-    cleanup_db( ).
-  ENDMETHOD.
-
-  METHOD cleanup_db.
-    zcl_abapgit_ortec_repo_state=>clear_state( mv_repo_key ).
-    DELETE FROM zaog_obj_store WHERE repo_key = mv_repo_key.
-    COMMIT WORK.
   ENDMETHOD.
 
   METHOD register_state.
