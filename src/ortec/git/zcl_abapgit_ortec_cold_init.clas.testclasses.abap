@@ -82,11 +82,13 @@ ENDCLASS.
 
 CLASS ltcl_cold_init IMPLEMENTATION.
   METHOD class_setup.
-    DATA lt_tables TYPE if_osql_test_environment=>ty_t_sobjnames.
-
-    APPEND 'ZAOG_COMMIT_HIST' TO lt_tables.
-    APPEND 'ZAOG_REPO_STATE' TO lt_tables.
-    gi_environment = cl_osql_test_environment=>create( lt_tables ).
+    " Every git cache table the SUT touches (object store, materialization
+    " state, pack decode) plus ZABAPGIT is an ABAP SQL test double, so the
+    " COMMIT WORK issued by MATERIALIZE_TIP_SNAPSHOT never reaches live rows.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' ) ( 'ZAOG_OBJ_PIDX' ) ( 'ZAOG_PACK_IDX' ) ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_PACK_META' ) ( 'ZAOG_FETCH_SESS' ) ( 'ZABAPGIT' ) ) ).
   ENDMETHOD.
 
   METHOD class_teardown.
@@ -95,23 +97,10 @@ CLASS ltcl_cold_init IMPLEMENTATION.
 
   METHOD setup.
     gi_environment->clear_doubles( ).
-    " zaog_obj_store is real DB (not doubled, matching ltcl_obj_store's own
-    " pattern) - materialize_tip_snapshot issues its own COMMIT WORK, so a
-    " bare DELETE + ROLLBACK WORK would NOT actually clean up a previously
-    " committed row (see user memory: "DELETE + ROLLBACK WORK only cleans
-    " up correctly when the SUT never issues its own COMMIT WORK") -
-    " ROLLBACK first (discard anything uncommitted), then DELETE, then
-    " COMMIT the cleanup itself.
-    ROLLBACK WORK.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD teardown.
-    ROLLBACK WORK.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
@@ -517,7 +506,8 @@ CLASS ltcl_cold_init IMPLEMENTATION.
 
     " Remove the tree after the verified list has conceptually been produced.
     " The call can only succeed if MATERIALIZE_TIP_SNAPSHOT uses the supplied
-    " list and does not perform a second commit/tree traversal.
+    " list and does not perform a second commit/tree traversal. The DELETE
+    " and COMMIT WORK only reach the ZAOG_OBJ_STORE test double.
     DELETE FROM zaog_obj_store
       WHERE repo_key = mc_repo
         AND obj_type = zif_abapgit_git_definitions=>c_type-tree.
@@ -725,9 +715,12 @@ CLASS ltcl_cold_finalize DEFINITION
     CONSTANTS c_commit TYPE zif_abapgit_git_definitions=>ty_sha1
       VALUE '1234567890abcdef1234567890abcdef12345678'.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+
     METHODS setup.
-    METHODS teardown.
-    METHODS cleanup.
 
     METHODS finalize_writes_full_state
       FOR TESTING
@@ -738,28 +731,22 @@ ENDCLASS.
 
 CLASS ltcl_cold_finalize IMPLEMENTATION.
 
+  METHOD class_setup.
+    " FINALIZE_SNAPSHOT commits; the state tables are test doubles, so the
+    " COMMIT WORK only reaches the doubles and the test reads them back.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_OBJ_STORE' ) ( 'ZABAPGIT' ) ) ).
+  ENDMETHOD.
+
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+
   METHOD setup.
-    cleanup( ).
-  ENDMETHOD.
-
-
-  METHOD teardown.
-    cleanup( ).
-  ENDMETHOD.
-
-
-  METHOD cleanup.
-
-    ROLLBACK WORK.
-
-    DELETE FROM zaog_commit_hist
-      WHERE repo_key = c_repo.
-
-    DELETE FROM zaog_repo_state
-      WHERE repo_key = c_repo.
-
-    COMMIT WORK.
-
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
 
@@ -994,10 +981,10 @@ ENDCLASS.
 
 CLASS ltcl_cold_http IMPLEMENTATION.
   METHOD class_setup.
-    DATA lt_tables TYPE if_osql_test_environment=>ty_t_sobjnames.
-    APPEND 'ZAOG_COMMIT_HIST' TO lt_tables.
-    APPEND 'ZAOG_REPO_STATE' TO lt_tables.
-    gi_environment = cl_osql_test_environment=>create( lt_tables ).
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' ) ( 'ZAOG_OBJ_PIDX' ) ( 'ZAOG_PACK_IDX' ) ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_PACK_META' ) ( 'ZAOG_FETCH_SESS' ) ( 'ZABAPGIT' ) ) ).
   ENDMETHOD.
 
   METHOD class_teardown.
@@ -1159,11 +1146,8 @@ CLASS ltcl_cold_http IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD cleanup_store.
-    " The SUT commits (COMMIT WORK in decode/persist and finalize), so
-    " delete and commit explicitly; drop the store's session read cache.
-    ROLLBACK WORK. "#EC CI_ROLLBACK
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
+    " The git cache tables are test doubles (emptied in SETUP); only the
+    " store's session read cache has to be dropped.
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
