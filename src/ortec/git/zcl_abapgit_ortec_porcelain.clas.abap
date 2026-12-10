@@ -953,8 +953,12 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
             CATCH zcx_abapgit_exception.
               RAISE EXCEPTION lx_pull.
           ENDTRY.
+          " The recovery fetch and pull succeeded: continue with its result
+          " (progress, persistence and session cache below), exactly like a
+          " pull that succeeded on the first attempt.
+        ELSE.
+          RAISE EXCEPTION lx_pull.
         ENDIF.
-        RAISE EXCEPTION lx_pull.
     ENDTRY.
 
     report_progress( ii_progress = li_progress

@@ -2006,9 +2006,9 @@ CLASS ltcl_porcelain_seam IMPLEMENTATION.
 
   METHOD branch_walk_recovery.
     " A walk error triggers exactly one recovery fetch after the repository
-    " history was invalidated. NOTE: the original walk error is raised even
-    " when the recovery fetch and pull succeed (RAISE EXCEPTION lx_pull
-    " follows the recovery block unconditionally) - current behavior.
+    " history was invalidated. When the recovery fetch and pull succeed, the
+    " recovered result is returned (no exception) and runs through the normal
+    " completion path: progress, persistence and the session pull cache.
     set_active( abap_true ).
     certify( mc_other ).
     mo_transport->mo_branches->mv_sha1 = mv_commit.
@@ -2018,19 +2018,22 @@ CLASS ltcl_porcelain_seam IMPLEMENTATION.
             iv_commit  = mv_commit ).
     zcl_abapgit_ortec_porcelain=>gv_test_fail = 'WALK'.
 
-    TRY.
-        zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
-                                                     iv_branch_name = mc_branch ).
-        cl_abap_unit_assert=>fail( 'The walk error must be raised' ).
-      CATCH zcx_abapgit_exception INTO DATA(lx_error).
-        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
-                                             exp = 'Walk,*' ).
-    ENDTRY.
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                                   iv_branch_name = mc_branch ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_result-commit
+                                        exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files )
+                                        exp = 2 ).
     cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_porcelain=>gt_test_calls
                                         exp = VALUE string_table( ( `upload_pack_by_branch` )
                                                                   ( `upload_pack_by_branch` ) ) ).
     cl_abap_unit_assert=>assert_true( texts_contain( '*retrying with full history*' ) ).
-    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_repo_state=>get_complete_commits( mc_repo ) ).
+    cl_abap_unit_assert=>assert_true( texts_contain( '*Git: completed (2 files)*' ) ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_porcelain=>get_cached_pull( iv_repo_key = mc_repo
+                                                          iv_commit   = mv_commit )
+      exp = ls_result ).
   ENDMETHOD.
 
   METHOD branch_walk_recovery_fails.
