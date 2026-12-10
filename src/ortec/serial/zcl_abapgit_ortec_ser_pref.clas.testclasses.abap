@@ -817,6 +817,18 @@ CLASS ltcl_ser_pref_units IMPLEMENTATION.
     lt_dokil = zcl_abapgit_ortec_ser_pref=>get_dokil( iv_longtext_id = 'DE' iv_object_name = 'ZTEST_DTEL' ).
     cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( lt_dokil ) ).
     cl_abap_unit_assert=>assert_equals( exp = 'ZTEST_DTEL' act = lt_dokil[ 1 ]-object ).
+
+    " Rows with the same ID and OBJECT inserted one by one (per-object inject)
+    " end up in reverse order in the sorted index; the result is still in
+    " DOKIL primary key order (LANGU, TYP, VERSION)
+    INSERT VALUE #( id = 'DE' object = 'ZTEST_LANGS' langu = 'D' typ = 'E' version = '0001' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    INSERT VALUE #( id = 'DE' object = 'ZTEST_LANGS' langu = 'E' typ = 'E' version = '0001' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    lt_dokil = zcl_abapgit_ortec_ser_pref=>get_dokil( iv_longtext_id = 'DE' iv_object_name = 'ZTEST_LANGS' ).
+    cl_abap_unit_assert=>assert_equals( exp = 2 act = lines( lt_dokil ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 'D' act = lt_dokil[ 1 ]-langu ).
+    cl_abap_unit_assert=>assert_equals( exp = 'E' act = lt_dokil[ 2 ]-langu ).
   ENDMETHOD.
 
   METHOD single_object_round_trip.

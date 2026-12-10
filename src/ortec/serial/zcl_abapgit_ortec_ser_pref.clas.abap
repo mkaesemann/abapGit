@@ -184,6 +184,12 @@ CLASS zcl_abapgit_ortec_ser_pref IMPLEMENTATION.
         APPEND ls_dokil TO rt_dokil.
       ENDLOOP.
     ENDIF.
+
+    " MT_DOKIL is only sorted by ID and OBJECT; rows that were inserted one by
+    " one (per-object extract/inject) lose their relative order. Return the
+    " rows in DOKIL primary key order, like the standard SELECT ... ORDER BY
+    " PRIMARY KEY, so the serialized long texts are identical in all paths.
+    SORT rt_dokil BY id object langu typ version.
   ENDMETHOD.
 
   METHOD get_msag_data.
