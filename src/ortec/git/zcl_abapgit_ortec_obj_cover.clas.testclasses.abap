@@ -5,6 +5,11 @@ CLASS ltcl_obj_cover DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
     CONSTANTS mc_commit TYPE zif_abapgit_git_definitions=>ty_sha1
       VALUE 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'.
 
+    "! ABAP SQL test double for ZAOG_OBJ_COVER: no test reads or writes live rows
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
 
@@ -35,15 +40,21 @@ ENDCLASS.
 
 CLASS ltcl_obj_cover IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZAOG_OBJ_COVER' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
     zcl_abapgit_ortec_obj_cover=>gv_test_fail_modify = abap_false.
-    DELETE FROM zaog_obj_cover WHERE repo_key = mc_repo.
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
 
   METHOD teardown.
     zcl_abapgit_ortec_obj_cover=>gv_test_fail_modify = abap_false.
-    DELETE FROM zaog_obj_cover WHERE repo_key = mc_repo.
-    ROLLBACK WORK.
   ENDMETHOD.
 
   METHOD build_coverage.
