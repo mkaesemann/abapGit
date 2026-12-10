@@ -316,7 +316,7 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     lo_dot = ii_repo->get_dot_abapgit( ).
 
     " Search-next semantics: start at the first row of the NEXT page
-    lv_page_start = ( nmax( val1 = 0 val2 = iv_current_offset ) / iv_window_size ) * iv_window_size.
+    lv_page_start = ( nmax( val1 = 0 val2 = iv_current_offset ) DIV iv_window_size ) * iv_window_size.
     lv_start_idx = lv_page_start + iv_window_size.
     IF lv_start_idx >= lv_total.
       lv_start_idx = 0.
@@ -361,9 +361,9 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     ENDLOOP.
 
     IF lv_first_after >= 0.
-      rv_offset = ( lv_first_after / iv_window_size ) * iv_window_size.
+      rv_offset = ( lv_first_after DIV iv_window_size ) * iv_window_size.
     ELSEIF lv_first_before >= 0.
-      rv_offset = ( lv_first_before / iv_window_size ) * iv_window_size.
+      rv_offset = ( lv_first_before DIV iv_window_size ) * iv_window_size.
     ENDIF.
 
   ENDMETHOD.

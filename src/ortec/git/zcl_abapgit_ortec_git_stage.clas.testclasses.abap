@@ -266,6 +266,9 @@ CLASS ltcl_git_stage IMPLEMENTATION.
 
 
   METHOD jump_offset_search.
+    DATA ls_many TYPE zif_abapgit_definitions=>ty_stage_files.
+    DATA ls_row LIKE LINE OF ls_many-local.
+
     " Rows: 0 = local A, 1 = local B, 2 = remote C, 3 = remote D; one row per page
     cl_abap_unit_assert=>assert_equals( exp = 1 act = zcl_abapgit_ortec_git_stage=>find_jump_offset(
       ii_repo = mo_repo it_files = ms_files iv_query = 'zcl_test*' iv_window_size = 1 ) ).
@@ -290,6 +293,19 @@ CLASS ltcl_git_stage IMPLEMENTATION.
     add_remote( 'README.md' ).
     cl_abap_unit_assert=>assert_equals( exp = 4 act = zcl_abapgit_ortec_git_stage=>find_jump_offset(
       ii_repo = mo_repo it_files = ms_files iv_query = 'readme' iv_window_size = 1 ) ).
+
+    " Page numbers use integer division: a hit in the second half of a page
+    " (row 150, window 100) stays on that page instead of being rounded up
+    DO 200 TIMES.
+      APPEND ls_row TO ls_many-local.
+    ENDDO.
+    ls_many-local[ 151 ]-item-obj_name = 'ZCL_JUMP_TARGET'.
+    cl_abap_unit_assert=>assert_equals( exp = 100 act = zcl_abapgit_ortec_git_stage=>find_jump_offset(
+      ii_repo = mo_repo it_files = ls_many iv_query = 'ZCL_JUMP_TARGET' iv_window_size = 100 ) ).
+    " Current offset 150 is on page 100: the next page is the end, so the search wraps
+    cl_abap_unit_assert=>assert_equals( exp = 100 act = zcl_abapgit_ortec_git_stage=>find_jump_offset(
+      ii_repo = mo_repo it_files = ls_many iv_query = 'ZCL_JUMP_TARGET' iv_window_size = 100
+      iv_current_offset = 150 ) ).
   ENDMETHOD.
 
 
