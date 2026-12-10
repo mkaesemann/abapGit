@@ -1,3 +1,19 @@
+"! ABAP SQL test double for ZABAPGIT: the ORTEC settings records (the
+"! shared #REPO_CONFIG row and the per-user rows) are read and written by
+"! the class under test through ZCL_ABAPGIT_PERSISTENCE_DB, so every test
+"! class runs against an empty double instead of the live table.
+CLASS lcl_zabapgit_double DEFINITION FINAL FOR TESTING.
+  PUBLIC SECTION.
+    CLASS-METHODS create
+      RETURNING VALUE(ri_environment) TYPE REF TO if_osql_test_environment.
+ENDCLASS.
+
+CLASS lcl_zabapgit_double IMPLEMENTATION.
+  METHOD create.
+    ri_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZABAPGIT' ) ) ).
+  ENDMETHOD.
+ENDCLASS.
+
 CLASS ltcl_user DEFINITION
   FOR TESTING
   RISK LEVEL CRITICAL
@@ -11,14 +27,29 @@ CLASS ltcl_user DEFINITION
 
     DATA:
       mi_user TYPE REF TO zcl_abapgit_persistence_ortec.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
 
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS:
       set_get_settings   FOR TESTING RAISING zcx_abapgit_exception,
-      teardown RAISING zcx_abapgit_exception.
+      setup.
 
 ENDCLASS.
 
 CLASS ltcl_user IMPLEMENTATION.
+
+  METHOD class_setup.
+    gi_environment = lcl_zabapgit_double=>create( ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
+  ENDMETHOD.
 
   METHOD set_get_settings.
 
@@ -40,13 +71,6 @@ CLASS ltcl_user IMPLEMENTATION.
 
   ENDMETHOD.
 
-  METHOD teardown.
-    " Delete test user settings
-    zcl_abapgit_persistence_db=>get_instance( )->delete(
-      iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
-      iv_value = c_abap_user ).
-    CALL FUNCTION 'DB_COMMIT'.
-  ENDMETHOD.
 ENDCLASS.
 
 CLASS ltd_user_record DEFINITION FOR TESTING FINAL.
@@ -102,14 +126,13 @@ CLASS ltcl_serial_batch_setting DEFINITION
       other_user_new_instance FOR TESTING RAISING zcx_abapgit_exception,
       db_explanation_sets_value FOR TESTING RAISING zcx_abapgit_exception,
       db_explanation_without_value FOR TESTING RAISING zcx_abapgit_exception,
-      setup,
-      teardown RAISING zcx_abapgit_exception.
+      setup.
 
-    " Snapshot of the live shared repository configuration record, which
-    " these tests modify. Restored in TEARDOWN so real repository settings
-    " (e.g. the cache flag of a productive repository) survive a test run.
-    DATA mv_shared_xml     TYPE string.
-    DATA mv_shared_existed TYPE abap_bool.
+    " The shared repository configuration and the test users' records are
+    " written to the ZABAPGIT double only; the live table is never touched.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
 
 ENDCLASS.
 
@@ -411,39 +434,16 @@ CLASS ltcl_serial_batch_setting IMPLEMENTATION.
 
   ENDMETHOD.
 
-  METHOD setup.
-    TRY.
-        mv_shared_xml = zcl_abapgit_persistence_db=>get_instance( )->read(
-          iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
-          iv_value = zcl_abapgit_persistence_ortec=>c_shared_repo_config ).
-        mv_shared_existed = abap_true.
-      CATCH zcx_abapgit_not_found.
-        CLEAR: mv_shared_xml, mv_shared_existed.
-    ENDTRY.
+  METHOD class_setup.
+    gi_environment = lcl_zabapgit_double=>create( ).
   ENDMETHOD.
 
-  METHOD teardown.
-    " Restore the shared repository configuration exactly as it was before
-    " the test (it holds real, repository-scoped settings), then delete the
-    " test users' own records (correct type, unlike the sibling ltcl_user
-    " teardown above which deletes the wrong DB type).
-    IF mv_shared_existed = abap_true.
-      zcl_abapgit_persistence_db=>get_instance( )->modify(
-        iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
-        iv_value = zcl_abapgit_persistence_ortec=>c_shared_repo_config
-        iv_data  = mv_shared_xml ).
-    ELSE.
-      zcl_abapgit_persistence_db=>get_instance( )->delete(
-        iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
-        iv_value = zcl_abapgit_persistence_ortec=>c_shared_repo_config ).
-    ENDIF.
-    zcl_abapgit_persistence_db=>get_instance( )->delete(
-      iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
-      iv_value = c_abap_user ).
-    zcl_abapgit_persistence_db=>get_instance( )->delete(
-      iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
-      iv_value = c_abap_user_b ).
-    CALL FUNCTION 'DB_COMMIT'.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
 
 ENDCLASS.
