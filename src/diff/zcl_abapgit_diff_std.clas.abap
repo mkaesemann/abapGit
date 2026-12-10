@@ -79,11 +79,10 @@ ENDCLASS.
 CLASS zcl_abapgit_diff_std IMPLEMENTATION.
 
   METHOD build_cache_key.
-    " Build a unique key from content hashes + flags
-    DATA lv_combined TYPE xstring.
-    lv_combined = iv_old.
-    CONCATENATE lv_combined iv_new INTO lv_combined IN BYTE MODE.
-    rv_key = zcl_abapgit_hash=>sha1_raw( lv_combined )
+    " Build a unique key from content hashes + flags. Hash old and new separately:
+    " one hash of old && new would give old 'A'/new '' the key of old ''/new 'A'.
+    rv_key = zcl_abapgit_hash=>sha1_raw( iv_old )
+          && zcl_abapgit_hash=>sha1_raw( iv_new )
           && iv_ignore_indentation
           && iv_ignore_comments
           && iv_ignore_case.
