@@ -1070,7 +1070,7 @@ CLASS ltcl_completeness_gate IMPLEMENTATION.
     " no longer walks zaog_obj_store at all - it delegates to
     " is_graph_have_eligible, which requires an explicit certification row).
 
-    lv_complete = zcl_abapgit_ortec_fetch_neg=>is_commit_complete(
+    lv_complete = zcl_abapgit_ortec_mat_state=>is_graph_have_eligible(
       iv_repo_key = mc_repo
       iv_commit   = lv_commit_sha ).
 
@@ -1129,7 +1129,7 @@ CLASS ltcl_completeness_gate IMPLEMENTATION.
       iv_type     = zif_abapgit_git_definitions=>c_type-blob
       iv_data     = lv_blob_data ).
 
-    lv_complete = zcl_abapgit_ortec_fetch_neg=>is_commit_complete(
+    lv_complete = zcl_abapgit_ortec_mat_state=>is_graph_have_eligible(
       iv_repo_key = mc_repo
       iv_commit   = lv_commit_sha ).
 
@@ -1159,7 +1159,7 @@ CLASS ltcl_completeness_gate IMPLEMENTATION.
       iv_commit     = lv_commit_sha
       iv_attempt_id = lv_attempt_id ).
 
-    lv_complete = zcl_abapgit_ortec_fetch_neg=>is_commit_complete(
+    lv_complete = zcl_abapgit_ortec_mat_state=>is_graph_have_eligible(
       iv_repo_key = mc_repo
       iv_commit   = lv_commit_sha ).
 
@@ -1246,7 +1246,7 @@ CLASS ltcl_completeness_gate IMPLEMENTATION.
       iv_commit     = lv_commit_sha
       iv_attempt_id = lv_attempt_id ).
 
-    lv_complete = zcl_abapgit_ortec_fetch_neg=>is_commit_complete(
+    lv_complete = zcl_abapgit_ortec_mat_state=>is_graph_have_eligible(
       iv_repo_key = mc_repo
       iv_commit   = lv_commit_sha ).
 
@@ -1349,7 +1349,7 @@ CLASS ltcl_completeness_gate IMPLEMENTATION.
       iv_commit     = lv_commit_sha
       iv_attempt_id = lv_attempt_id ).
 
-    lv_complete = zcl_abapgit_ortec_fetch_neg=>is_commit_complete(
+    lv_complete = zcl_abapgit_ortec_mat_state=>is_graph_have_eligible(
       iv_repo_key = mc_repo
       iv_commit   = lv_commit_sha ).
 

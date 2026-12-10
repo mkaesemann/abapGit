@@ -462,9 +462,10 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
     " coexist with this method's own decode working set (raw pack +
     " decompressed objects) - confirmed as the direct cause of a
     " SYSTEM_NO_ROLL crash on a branch-switch fetch. The primary fix is
-    " that verification (zcl_abapgit_ortec_fetch_neg=>is_commit_complete)
-    " no longer populates it at all; this clears anything any OTHER path
-    " may still have left behind before the potentially large decode below.
+    " that have verification is a certificate read
+    " (zcl_abapgit_ortec_mat_state=>is_graph_have_eligible) that no longer
+    " populates it at all; this clears anything any OTHER path may still
+    " have left behind before the potentially large decode below.
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
 
     TRY.

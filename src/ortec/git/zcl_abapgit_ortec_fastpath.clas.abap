@@ -1337,13 +1337,11 @@ METHOD upload_pack.
     " have that turns out to be incomplete lets the server omit/delta-encode
     " objects against content we don't actually have, which is exactly the
     " failure class Phase 1 of the architecture hardening plan (.memory/
-    " state.md, 2026-07-20) exists to close - the unverified
-    " zcl_abapgit_ortec_fetch_neg=>get_have_commits must not be used for live
-    " negotiation for either mode. GET_CERTIFIED_HAVES is a single bulk SQL
-    " read against ZAOG_COMMIT_HIST scoped by repo_key (no per-candidate SQL,
-    " no object-store payload read, no graph walk - see its own docstring);
-    " ZCL_ABAPGIT_ORTEC_FETCH_NEG=>GET_VERIFIED_HAVE_COMMITS/GET_HAVE_COMMITS/
-    " COLLECT_ANCESTOR_HAVES are no longer called from this method.
+    " state.md, 2026-07-20) exists to close, so no unverified have may be
+    " used for live negotiation in either mode. GET_CERTIFIED_HAVES is a
+    " single bulk SQL read against ZAOG_COMMIT_HIST scoped by repo_key (no
+    " per-candidate SQL, no object-store payload read, no graph walk - see
+    " its own docstring).
     " RECOVERY_BRANCH_FULL and MATERIALIZE_BLOBS never negotiate haves
     " (lt_ortec_haves stays empty, per the Variant B mode table): used by the
     " thin+non-thin cascade's last-resort retry when a prior attempt
