@@ -18,6 +18,9 @@ CLASS ltcl_ser_planner DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT
     METHODS refill_applies_shrink_factor FOR TESTING.
     METHODS refill_capped_by_row_limit FOR TESTING.
     METHODS refill_never_below_one FOR TESTING.
+    METHODS refill_zero_workers_denom_one FOR TESTING.
+    METHODS refill_no_row_limit_uncapped FOR TESTING.
+    METHODS zero_workers_one_batch FOR TESTING.
 
 ENDCLASS.
 
@@ -175,6 +178,43 @@ CLASS ltcl_ser_planner IMPLEMENTATION.
       iv_row_limit        = 100 ).
 
     cl_abap_unit_assert=>assert_equals( act = lv_size exp = 1 ).
+  ENDMETHOD.
+
+  METHOD refill_zero_workers_denom_one.
+    " A non-positive worker count must not divide by zero: the denominator
+    " falls back to 1, so the whole remainder fits in one refill batch.
+    DATA(lv_size) = zcl_abapgit_ortec_ser_planner=>compute_refill_size(
+      iv_remaining_items = 7
+      iv_worker_count    = 0
+      iv_row_limit        = 100 ).
+
+    cl_abap_unit_assert=>assert_equals( act = lv_size exp = 7 ).
+  ENDMETHOD.
+
+  METHOD refill_no_row_limit_uncapped.
+    " A row limit of 0 means "no cap": denom = 1 * 2 = 2, ceil(100/2) = 50
+    DATA(lv_size) = zcl_abapgit_ortec_ser_planner=>compute_refill_size(
+      iv_remaining_items = 100
+      iv_worker_count    = 1
+      iv_row_limit        = 0 ).
+
+    cl_abap_unit_assert=>assert_equals( act = lv_size exp = 50 ).
+  ENDMETHOD.
+
+  METHOD zero_workers_one_batch.
+    " A non-positive worker budget is treated as one active batch.
+    DATA(lt_items) = VALUE zcl_abapgit_ortec_ser_planner=>tt_work_item(
+      ( build_item( iv_name = 'A' iv_ms = 10 ) )
+      ( build_item( iv_name = 'B' iv_ms = 5 ) ) ).
+
+    DATA(lt_batches) = zcl_abapgit_ortec_ser_planner=>build_initial_batches(
+      it_work_items   = lt_items
+      iv_worker_count = 0
+      iv_row_limit    = 100
+      iv_byte_limit   = 1000000 ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_batches ) exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_batches[ 1 ]-items ) exp = 2 ).
   ENDMETHOD.
 
 ENDCLASS.

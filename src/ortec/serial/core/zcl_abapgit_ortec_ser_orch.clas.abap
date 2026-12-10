@@ -417,6 +417,25 @@ CLASS zcl_abapgit_ortec_ser_orch DEFINITION
     "! queued batch but before dispatching/deleting it, so callback-side
     "! queued-failure accounting can be tested deterministically.
     CLASS-DATA mv_test_raise_drain TYPE abap_bool.
+    "! Stall budget used by WAIT_FOR_RUN_COMPLETION, in seconds. Always
+    "! C_BATCH_RFC_TIMEOUT_S in production; ABAP Unit lowers it so the
+    "! timeout path can be tested without waiting five minutes.
+    CLASS-DATA mv_stall_timeout_s TYPE i VALUE c_batch_rfc_timeout_s.
+
+    "! Post-RECEIVE half of ON_END_OF_BATCH (result-set check, merge,
+    "! zero-file guard, per-object failures, receive-failure bisection),
+    "! split out so it can be unit tested without a live aRFC callback.
+    "! Only ON_END_OF_BATCH calls this, for a dispatch in state
+    "! C_STATE_AWAITING, right after its RECEIVE.
+    "! @parameter iv_task          | Task name (MT_DISPATCH key)
+    "! @parameter iv_receive_subrc | SY-SUBRC of that RECEIVE statement
+    "! @parameter it_result        | ET_RESULT as received
+    "! @parameter iv_out_rows      | EV_OUTPUT_ROW_COUNT as received
+    CLASS-METHODS process_batch_result
+      IMPORTING iv_task          TYPE clike
+                iv_receive_subrc TYPE sy-subrc
+                it_result        TYPE zaog_ser_batch_result_tt
+                iv_out_rows      TYPE i.
 
     " ORTEC serialization run statistics (development instrumentation only,
     " gated by the repository-scoped ORTEC statistics setting). One
@@ -1279,6 +1298,7 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
     DATA lt_discard        TYPE zaog_ser_batch_result_tt.
     DATA lt_result         TYPE zaog_ser_batch_result_tt.
     DATA lv_out_rows       TYPE i.
+    DATA lv_receive_subrc  TYPE sy-subrc.
 
     ASSIGN mt_dispatch[ task_name = p_task ] TO FIELD-SYMBOL(<ls_d>).
     IF sy-subrc <> 0.
@@ -1295,147 +1315,161 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
         RECEIVE RESULTS FROM FUNCTION 'Z_ABAPGIT_ORTEC_SER_BATCH'
           IMPORTING et_result = lt_result ev_output_row_count = lv_out_rows
           EXCEPTIONS system_failure = 1 communication_failure = 2 OTHERS = 3.
-        IF sy-subrc <> 0.
-          <ls_d>-state = c_state_received_failure.
-          release_in_flight_budget( <ls_d>-run_id ).
-          record_task_outcome( iv_run_id = <ls_d>-run_id iv_success = abap_false ).
-          TRY.
-              handle_receive_failure( iv_run_id = <ls_d>-run_id is_dispatch = <ls_d> ).
-            CATCH zcx_abapgit_exception INTO DATA(lx_receive_fail_error).
-              " never let an exception escape the aRFC callback - the
-              " design's own "fall back rather than fail" philosophy
-              " means this should never happen; log if a sink exists.
-              ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_rf_ctx>).
-              IF <ls_rf_ctx> IS ASSIGNED AND <ls_rf_ctx>-ii_log IS BOUND.
-                <ls_rf_ctx>-ii_log->add_exception( lx_receive_fail_error ).
-              ENDIF.
-              mark_object_failures( iv_run_id = <ls_d>-run_id it_object_keys = <ls_d>-object_keys ).
-          ENDTRY.
-          RETURN.
-        ENDIF.
-
-        IF lv_out_rows <> lines( <ls_d>-object_keys )
-           OR object_key_sets_equal( it_result = lt_result it_object_keys = <ls_d>-object_keys ) = abap_false.
-          <ls_d>-state = c_state_received_failure.
-          release_in_flight_budget( <ls_d>-run_id ).
-          record_task_outcome( iv_run_id = <ls_d>-run_id iv_success = abap_false ).
-          ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_mismatch_ctx>).
-          IF <ls_mismatch_ctx> IS ASSIGNED AND <ls_mismatch_ctx>-ii_log IS BOUND.
-            <ls_mismatch_ctx>-ii_log->add_warning(
-              |ORTEC batch { p_task } returned a result set that does not match | &&
-              |its requested object list - treating as failed, routing to fallback| ).
-          ENDIF.
-          TRY.
-              route_to_sequential_fallback( iv_run_id = <ls_d>-run_id it_object_keys = <ls_d>-object_keys ).
-            CATCH zcx_abapgit_exception INTO DATA(lx_mismatch_error).
-              IF <ls_mismatch_ctx> IS ASSIGNED AND <ls_mismatch_ctx>-ii_log IS BOUND.
-                <ls_mismatch_ctx>-ii_log->add_exception( lx_mismatch_error ).
-              ENDIF.
-              mark_object_failures( iv_run_id = <ls_d>-run_id it_object_keys = <ls_d>-object_keys ).
-          ENDTRY.
-          RETURN.
-        ENDIF.
-
-        <ls_d>-state = c_state_received.
-        release_in_flight_budget( <ls_d>-run_id ).
-        record_task_outcome( iv_run_id = <ls_d>-run_id iv_success = abap_true ).
-
-        LOOP AT lt_result INTO DATA(ls_row).
-          IF line_exists( mt_resolved[ run_id = <ls_d>-run_id obj_type = ls_row-obj_type obj_name = ls_row-obj_name ] )
-             OR line_exists( mt_failed[ run_id = <ls_d>-run_id obj_type = ls_row-obj_type obj_name = ls_row-obj_name ] ).
-            CONTINUE.
-          ENDIF.
-
-          READ TABLE <ls_d>-object_keys INTO DATA(ls_tadir_row)
-            WITH KEY object = ls_row-obj_type obj_name = ls_row-obj_name.
-          DATA(lv_key_found) = xsdbool( sy-subrc = 0 ).
-
-          IF is_zero_file_success_bad( is_row = ls_row iv_key_found = lv_key_found ) = abap_true.
-            " SER-SLICE-3 parity incident fix (serialization_slice_3_
-            " dtel_doma_parity.md, H5): an ordinary object can never
-            " legitimately serialize to ZERO files while still reporting
-            " RC = 0 - a worker-side per-object RETURN-with-no-exception
-            " (e.g. a standard object class's own defensive "not found"
-            " early exit) must never be silently accepted as success here.
-            " Force the always-correct, single-object standard path to
-            " re-confirm the result instead of trusting a suspicious
-            " empty-but-successful row.
-            ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_zero_file_ctx>).
-            IF <ls_zero_file_ctx> IS ASSIGNED AND <ls_zero_file_ctx>-ii_log IS BOUND.
-              <ls_zero_file_ctx>-ii_log->add_warning(
-                |ORTEC batch { p_task }: { ls_row-obj_type } { ls_row-obj_name } reported success with | &&
-                |zero output files - falling back to per-object serialization| ).
-            ENDIF.
-            TRY.
-                route_to_sequential_fallback( iv_run_id = <ls_d>-run_id it_object_keys = VALUE #( ( ls_tadir_row ) ) ).
-              CATCH zcx_abapgit_exception INTO DATA(lx_zero_file_error).
-                IF <ls_zero_file_ctx> IS ASSIGNED AND <ls_zero_file_ctx>-ii_log IS BOUND.
-                  <ls_zero_file_ctx>-ii_log->add_exception( lx_zero_file_error ).
-                ENDIF.
-                mark_object_failures( iv_run_id = <ls_d>-run_id it_object_keys = VALUE #( ( ls_tadir_row ) ) ).
-            ENDTRY.
-            CONTINUE.
-          ENDIF.
-
-          IF ls_row-rc = 0 AND lv_key_found = abap_true.
-            IF merge_into_mt_files( iv_run_id = <ls_d>-run_id is_tadir = ls_tadir_row is_result = ls_row ) = abap_false.
-              " AR-1-004 (independent adversarial audit): the batch
-              " itself reported success (RC = 0), but this run's own
-              " local merge failed (missing run context, or a corrupted/
-              " incompatible FILES_XSTRING payload) - do NOT mark this
-              " object MT_RESOLVED with no actual output. Recover via the
-              " always-correct, single-object standard path instead
-              " (bypasses the batch RFC's EXPORT/IMPORT wire format
-              " entirely). ROUTE_TO_SEQUENTIAL_FALLBACK inserts
-              " MT_RESOLVED itself, so skip this row's own trailing
-              " insert/EWMA update below.
-              ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_merge_fail_ctx>).
-              IF <ls_merge_fail_ctx> IS ASSIGNED AND <ls_merge_fail_ctx>-ii_log IS BOUND.
-                <ls_merge_fail_ctx>-ii_log->add_warning(
-                  |ORTEC batch { p_task }: { ls_row-obj_type } { ls_row-obj_name } reported success but | &&
-                  |its result could not be merged locally - falling back to per-object serialization| ).
-              ENDIF.
-              TRY.
-                  route_to_sequential_fallback( iv_run_id = <ls_d>-run_id it_object_keys = VALUE #( ( ls_tadir_row ) ) ).
-                CATCH zcx_abapgit_exception INTO DATA(lx_merge_fallback_error).
-                  IF <ls_merge_fail_ctx> IS ASSIGNED AND <ls_merge_fail_ctx>-ii_log IS BOUND.
-                    <ls_merge_fail_ctx>-ii_log->add_exception( lx_merge_fallback_error ).
-                  ENDIF.
-                  mark_object_failures( iv_run_id = <ls_d>-run_id it_object_keys = VALUE #( ( ls_tadir_row ) ) ).
-              ENDTRY.
-              CONTINUE.
-            ENDIF.
-            mark_object_success( iv_run_id = <ls_d>-run_id is_tadir = ls_tadir_row ).
-          ELSE.
-            ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_fail_ctx>).
-            IF <ls_fail_ctx> IS ASSIGNED AND <ls_fail_ctx>-first_fail_detail IS INITIAL.
-              <ls_fail_ctx>-first_fail_detail =
-                |{ ls_row-msgv1 } { ls_row-msgv2 } { ls_row-msgv3 } { ls_row-msgv4 }|.
-              CONDENSE <ls_fail_ctx>-first_fail_detail.
-            ENDIF.
-            IF <ls_fail_ctx> IS ASSIGNED AND <ls_fail_ctx>-ii_log IS BOUND.
-              <ls_fail_ctx>-ii_log->add_error(
-                |ORTEC batch: { ls_row-obj_type } { ls_row-obj_name } failed ({ ls_row-msgid } { ls_row-msgno }): | &&
-                |{ ls_row-msgv1 } { ls_row-msgv2 } { ls_row-msgv3 } { ls_row-msgv4 }| ).
-            ENDIF.
-            IF lv_key_found = abap_true.
-              mark_object_failures( iv_run_id = <ls_d>-run_id it_object_keys = VALUE #( ( ls_tadir_row ) ) ).
-            ENDIF.
-          ENDIF.
-
-          IF ls_row-rc = 0.
-            collect_serial_stat( iv_run_id = <ls_d>-run_id is_row = ls_row ).
-            ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_ewma_ctx>).
-            IF <ls_ewma_ctx> IS ASSIGNED.
-              zcl_abapgit_ortec_ser_cost=>update_estimate(
-                EXPORTING iv_obj_type     = ls_row-obj_type
-                          iv_actual_ms    = ls_row-elapsed_ms
-                          iv_actual_bytes = ls_row-output_bytes
-                CHANGING  ct_ewma         = <ls_ewma_ctx>-ewma ).
-            ENDIF.
-          ENDIF.
-        ENDLOOP.
+        lv_receive_subrc = sy-subrc.
+        process_batch_result( iv_task          = p_task
+                              iv_receive_subrc = lv_receive_subrc
+                              it_result        = lt_result
+                              iv_out_rows      = lv_out_rows ).
     ENDCASE.
+  ENDMETHOD.
+
+
+  METHOD process_batch_result.
+    ASSIGN mt_dispatch[ task_name = iv_task ] TO FIELD-SYMBOL(<ls_d>).
+    IF sy-subrc <> 0 OR <ls_d>-state <> c_state_awaiting.
+      RETURN.
+    ENDIF.
+
+    IF iv_receive_subrc <> 0.
+      <ls_d>-state = c_state_received_failure.
+      release_in_flight_budget( <ls_d>-run_id ).
+      record_task_outcome( iv_run_id = <ls_d>-run_id iv_success = abap_false ).
+      TRY.
+          handle_receive_failure( iv_run_id = <ls_d>-run_id is_dispatch = <ls_d> ).
+        CATCH zcx_abapgit_exception INTO DATA(lx_receive_fail_error).
+          " never let an exception escape the aRFC callback - the
+          " design's own "fall back rather than fail" philosophy
+          " means this should never happen; log if a sink exists.
+          ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_rf_ctx>).
+          IF <ls_rf_ctx> IS ASSIGNED AND <ls_rf_ctx>-ii_log IS BOUND.
+            <ls_rf_ctx>-ii_log->add_exception( lx_receive_fail_error ).
+          ENDIF.
+          mark_object_failures( iv_run_id = <ls_d>-run_id it_object_keys = <ls_d>-object_keys ).
+      ENDTRY.
+      RETURN.
+    ENDIF.
+
+    IF iv_out_rows <> lines( <ls_d>-object_keys )
+       OR object_key_sets_equal( it_result = it_result it_object_keys = <ls_d>-object_keys ) = abap_false.
+      <ls_d>-state = c_state_received_failure.
+      release_in_flight_budget( <ls_d>-run_id ).
+      record_task_outcome( iv_run_id = <ls_d>-run_id iv_success = abap_false ).
+      ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_mismatch_ctx>).
+      IF <ls_mismatch_ctx> IS ASSIGNED AND <ls_mismatch_ctx>-ii_log IS BOUND.
+        <ls_mismatch_ctx>-ii_log->add_warning(
+          |ORTEC batch { iv_task } returned a result set that does not match | &&
+          |its requested object list - treating as failed, routing to fallback| ).
+      ENDIF.
+      TRY.
+          route_to_sequential_fallback( iv_run_id = <ls_d>-run_id it_object_keys = <ls_d>-object_keys ).
+        CATCH zcx_abapgit_exception INTO DATA(lx_mismatch_error).
+          IF <ls_mismatch_ctx> IS ASSIGNED AND <ls_mismatch_ctx>-ii_log IS BOUND.
+            <ls_mismatch_ctx>-ii_log->add_exception( lx_mismatch_error ).
+          ENDIF.
+          mark_object_failures( iv_run_id = <ls_d>-run_id it_object_keys = <ls_d>-object_keys ).
+      ENDTRY.
+      RETURN.
+    ENDIF.
+
+    <ls_d>-state = c_state_received.
+    release_in_flight_budget( <ls_d>-run_id ).
+    record_task_outcome( iv_run_id = <ls_d>-run_id iv_success = abap_true ).
+
+    LOOP AT it_result INTO DATA(ls_row).
+      IF line_exists( mt_resolved[ run_id = <ls_d>-run_id obj_type = ls_row-obj_type obj_name = ls_row-obj_name ] )
+         OR line_exists( mt_failed[ run_id = <ls_d>-run_id obj_type = ls_row-obj_type obj_name = ls_row-obj_name ] ).
+        CONTINUE.
+      ENDIF.
+
+      READ TABLE <ls_d>-object_keys INTO DATA(ls_tadir_row)
+        WITH KEY object = ls_row-obj_type obj_name = ls_row-obj_name.
+      DATA(lv_key_found) = xsdbool( sy-subrc = 0 ).
+
+      IF is_zero_file_success_bad( is_row = ls_row iv_key_found = lv_key_found ) = abap_true.
+        " SER-SLICE-3 parity incident fix (serialization_slice_3_
+        " dtel_doma_parity.md, H5): an ordinary object can never
+        " legitimately serialize to ZERO files while still reporting
+        " RC = 0 - a worker-side per-object RETURN-with-no-exception
+        " (e.g. a standard object class's own defensive "not found"
+        " early exit) must never be silently accepted as success here.
+        " Force the always-correct, single-object standard path to
+        " re-confirm the result instead of trusting a suspicious
+        " empty-but-successful row.
+        ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_zero_file_ctx>).
+        IF <ls_zero_file_ctx> IS ASSIGNED AND <ls_zero_file_ctx>-ii_log IS BOUND.
+          <ls_zero_file_ctx>-ii_log->add_warning(
+            |ORTEC batch { iv_task }: { ls_row-obj_type } { ls_row-obj_name } reported success with | &&
+            |zero output files - falling back to per-object serialization| ).
+        ENDIF.
+        TRY.
+            route_to_sequential_fallback( iv_run_id = <ls_d>-run_id it_object_keys = VALUE #( ( ls_tadir_row ) ) ).
+          CATCH zcx_abapgit_exception INTO DATA(lx_zero_file_error).
+            IF <ls_zero_file_ctx> IS ASSIGNED AND <ls_zero_file_ctx>-ii_log IS BOUND.
+              <ls_zero_file_ctx>-ii_log->add_exception( lx_zero_file_error ).
+            ENDIF.
+            mark_object_failures( iv_run_id = <ls_d>-run_id it_object_keys = VALUE #( ( ls_tadir_row ) ) ).
+        ENDTRY.
+        CONTINUE.
+      ENDIF.
+
+      IF ls_row-rc = 0 AND lv_key_found = abap_true.
+        IF merge_into_mt_files( iv_run_id = <ls_d>-run_id is_tadir = ls_tadir_row is_result = ls_row ) = abap_false.
+          " AR-1-004 (independent adversarial audit): the batch
+          " itself reported success (RC = 0), but this run's own
+          " local merge failed (missing run context, or a corrupted/
+          " incompatible FILES_XSTRING payload) - do NOT mark this
+          " object MT_RESOLVED with no actual output. Recover via the
+          " always-correct, single-object standard path instead
+          " (bypasses the batch RFC's EXPORT/IMPORT wire format
+          " entirely). ROUTE_TO_SEQUENTIAL_FALLBACK inserts
+          " MT_RESOLVED itself, so skip this row's own trailing
+          " insert/EWMA update below.
+          ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_merge_fail_ctx>).
+          IF <ls_merge_fail_ctx> IS ASSIGNED AND <ls_merge_fail_ctx>-ii_log IS BOUND.
+            <ls_merge_fail_ctx>-ii_log->add_warning(
+              |ORTEC batch { iv_task }: { ls_row-obj_type } { ls_row-obj_name } reported success but | &&
+              |its result could not be merged locally - falling back to per-object serialization| ).
+          ENDIF.
+          TRY.
+              route_to_sequential_fallback( iv_run_id = <ls_d>-run_id it_object_keys = VALUE #( ( ls_tadir_row ) ) ).
+            CATCH zcx_abapgit_exception INTO DATA(lx_merge_fallback_error).
+              IF <ls_merge_fail_ctx> IS ASSIGNED AND <ls_merge_fail_ctx>-ii_log IS BOUND.
+                <ls_merge_fail_ctx>-ii_log->add_exception( lx_merge_fallback_error ).
+              ENDIF.
+              mark_object_failures( iv_run_id = <ls_d>-run_id it_object_keys = VALUE #( ( ls_tadir_row ) ) ).
+          ENDTRY.
+          CONTINUE.
+        ENDIF.
+        mark_object_success( iv_run_id = <ls_d>-run_id is_tadir = ls_tadir_row ).
+      ELSE.
+        ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_fail_ctx>).
+        IF <ls_fail_ctx> IS ASSIGNED AND <ls_fail_ctx>-first_fail_detail IS INITIAL.
+          <ls_fail_ctx>-first_fail_detail =
+            |{ ls_row-msgv1 } { ls_row-msgv2 } { ls_row-msgv3 } { ls_row-msgv4 }|.
+          CONDENSE <ls_fail_ctx>-first_fail_detail.
+        ENDIF.
+        IF <ls_fail_ctx> IS ASSIGNED AND <ls_fail_ctx>-ii_log IS BOUND.
+          <ls_fail_ctx>-ii_log->add_error(
+            |ORTEC batch: { ls_row-obj_type } { ls_row-obj_name } failed ({ ls_row-msgid } { ls_row-msgno }): | &&
+            |{ ls_row-msgv1 } { ls_row-msgv2 } { ls_row-msgv3 } { ls_row-msgv4 }| ).
+        ENDIF.
+        IF lv_key_found = abap_true.
+          mark_object_failures( iv_run_id = <ls_d>-run_id it_object_keys = VALUE #( ( ls_tadir_row ) ) ).
+        ENDIF.
+      ENDIF.
+
+      IF ls_row-rc = 0.
+        collect_serial_stat( iv_run_id = <ls_d>-run_id is_row = ls_row ).
+        ASSIGN mt_run_context[ run_id = <ls_d>-run_id ] TO FIELD-SYMBOL(<ls_ewma_ctx>).
+        IF <ls_ewma_ctx> IS ASSIGNED.
+          zcl_abapgit_ortec_ser_cost=>update_estimate(
+            EXPORTING iv_obj_type     = ls_row-obj_type
+                      iv_actual_ms    = ls_row-elapsed_ms
+                      iv_actual_bytes = ls_row-output_bytes
+            CHANGING  ct_ewma         = <ls_ewma_ctx>-ewma ).
+        ENDIF.
+      ENDIF.
+    ENDLOOP.
   ENDMETHOD.
 
 
@@ -1839,7 +1873,7 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
     " illegal inside the ON_END_OF_BATCH callback.
     lv_last_progress = count_terminal_objects( iv_run_id ).
     GET TIME STAMP FIELD lv_stall_deadline.
-    lv_stall_deadline = cl_abap_tstmp=>add( tstmp = lv_stall_deadline secs = c_batch_rfc_timeout_s ).
+    lv_stall_deadline = cl_abap_tstmp=>add( tstmp = lv_stall_deadline secs = mv_stall_timeout_s ).
 
     WHILE is_run_complete( iv_run_id ) = abap_false.
       WAIT UNTIL is_run_complete( iv_run_id ) = abap_true
@@ -1855,7 +1889,7 @@ CLASS zcl_abapgit_ortec_ser_orch IMPLEMENTATION.
       IF lv_now_progress > lv_last_progress.
         lv_last_progress = lv_now_progress.
         GET TIME STAMP FIELD lv_stall_deadline.
-        lv_stall_deadline = cl_abap_tstmp=>add( tstmp = lv_stall_deadline secs = c_batch_rfc_timeout_s ).
+        lv_stall_deadline = cl_abap_tstmp=>add( tstmp = lv_stall_deadline secs = mv_stall_timeout_s ).
       ELSE.
         GET TIME STAMP FIELD lv_now.
         IF cl_abap_tstmp=>compare( tstmp1 = lv_now tstmp2 = lv_stall_deadline ) >= 0.

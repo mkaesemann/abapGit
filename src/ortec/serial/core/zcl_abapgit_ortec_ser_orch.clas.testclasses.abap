@@ -1,4 +1,6 @@
-CLASS zcl_abapgit_ortec_ser_orch DEFINITION LOCAL FRIENDS ltcl_ser_orch.
+CLASS ltcl_ser_orch_flow DEFINITION DEFERRED.
+CLASS lcl_progress_double DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_ser_orch DEFINITION LOCAL FRIENDS ltcl_ser_orch ltcl_ser_orch_flow lcl_progress_double.
 
 CLASS ltcl_ser_orch DEFINITION FINAL
   FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
@@ -1083,5 +1085,782 @@ CLASS ltcl_ser_orch IMPLEMENTATION.
       zcl_abapgit_ortec_ser_orch=>is_zero_file_success_bad(
         is_row       = ls_row
         iv_key_found = abap_false ) ).
+  ENDMETHOD.
+ENDCLASS.
+
+"! Progress test double: counts calls, can raise, and can simulate an
+"! object completing (as an aRFC callback would) on every SHOW.
+CLASS lcl_progress_double DEFINITION FINAL FOR TESTING.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_progress.
+    DATA mv_raise      TYPE abap_bool.
+    DATA mv_bump       TYPE abap_bool.
+    DATA mv_show_count TYPE i.
+    DATA mv_off_count  TYPE i.
+ENDCLASS.
+
+
+CLASS lcl_progress_double IMPLEMENTATION.
+  METHOD zif_abapgit_progress~show.
+    mv_show_count = mv_show_count + 1.
+    IF mv_bump = abap_true.
+      LOOP AT zcl_abapgit_ortec_ser_orch=>mt_run_context ASSIGNING FIELD-SYMBOL(<ls_ctx>).
+        <ls_ctx>-terminal_count = <ls_ctx>-terminal_count + 1.
+      ENDLOOP.
+    ENDIF.
+    IF mv_raise = abap_true.
+      zcx_abapgit_exception=>raise( 'progress double: show' ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD zif_abapgit_progress~set_total.
+    RETURN.
+  ENDMETHOD.
+
+  METHOD zif_abapgit_progress~off.
+    mv_off_count = mv_off_count + 1.
+    IF mv_raise = abap_true.
+      zcx_abapgit_exception=>raise( 'progress double: off' ).
+    ENDIF.
+  ENDMETHOD.
+ENDCLASS.
+
+
+"! Run-level flow tests: SERIALIZE end to end without RFC (forced
+"! sequential, empty and queued-only runs), the post-RECEIVE callback
+"! logic (PROCESS_BATCH_RESULT), the completion wait, statistics and the
+"! defensive no-context paths of the helpers.
+CLASS ltcl_ser_orch_flow DEFINITION FINAL
+  FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+
+  PRIVATE SECTION.
+    CONSTANTS c_missing_doma TYPE sobj_name VALUE 'ZZZZ_SLICE3_NOT_A_REAL_DOMAIN'.
+
+    DATA mo_progress TYPE REF TO lcl_progress_double.
+
+    METHODS setup.
+    METHODS teardown.
+
+    METHODS new_run_id
+      RETURNING VALUE(rv_run_id) TYPE sysuuid_x16.
+
+    METHODS tadir
+      IMPORTING iv_obj_type     TYPE trobjtype
+                iv_obj_name     TYPE sobj_name
+                iv_path         TYPE string DEFAULT '/src/'
+      RETURNING VALUE(rs_tadir) TYPE zif_abapgit_definitions=>ty_tadir.
+
+    METHODS add_context
+      IMPORTING iv_run_id   TYPE sysuuid_x16
+                iv_expected TYPE i DEFAULT 1
+                iv_with_log TYPE abap_bool DEFAULT abap_true
+      RETURNING VALUE(ri_log) TYPE REF TO zif_abapgit_log.
+
+    METHODS add_dispatch
+      IMPORTING iv_task   TYPE char40
+                iv_run_id TYPE sysuuid_x16
+                it_keys   TYPE zif_abapgit_definitions=>ty_tadir_tt
+                iv_state  TYPE c DEFAULT zcl_abapgit_ortec_ser_orch=>c_state_awaiting.
+
+    METHODS valid_payload
+      IMPORTING iv_obj_name      TYPE sobj_name
+      RETURNING VALUE(rv_buffer) TYPE xstring.
+
+    METHODS serialize_empty_run          FOR TESTING.
+    METHODS serialize_sequential_success FOR TESTING.
+    METHODS serialize_sequential_failure FOR TESTING.
+    METHODS serialize_queued_times_out   FOR TESTING.
+    METHODS wait_ends_on_progress        FOR TESTING.
+    METHODS wait_stall_times_out         FOR TESTING.
+    METHODS on_end_ignores_received      FOR TESTING.
+    METHODS process_unknown_task_noop    FOR TESTING.
+    METHODS process_receive_fail_bisects FOR TESTING.
+    METHODS process_receive_fail_single  FOR TESTING.
+    METHODS handle_failure_no_context    FOR TESTING.
+    METHODS process_result_mismatch      FOR TESTING.
+    METHODS process_mixed_rows           FOR TESTING.
+    METHODS process_rows_without_log     FOR TESTING.
+    METHODS process_rows_without_context FOR TESTING.
+    METHODS collect_stat_paths           FOR TESTING.
+    METHODS report_stats_noop_paths      FOR TESTING.
+    METHODS report_stats_renders         FOR TESTING.
+    METHODS helpers_without_context      FOR TESTING.
+    METHODS assert_run_messages          FOR TESTING.
+    METHODS mark_success_after_failure   FOR TESTING.
+    METHODS fallback_translation_override FOR TESTING.
+    METHODS partition_forced_sequential  FOR TESTING.
+ENDCLASS.
+
+
+CLASS ltcl_ser_orch_flow IMPLEMENTATION.
+  METHOD setup.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_dispatch.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_resolved.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_failed.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_task_outcomes.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_broken_runs.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_run_context.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mv_test_raise_drain.
+    CLEAR zcl_abapgit_ortec_ser_orch=>gt_serial_stats.
+    zcl_abapgit_ortec_ser_orch=>mv_stall_timeout_s = zcl_abapgit_ortec_ser_orch=>c_batch_rfc_timeout_s.
+
+    mo_progress = NEW #( ).
+    zcl_abapgit_progress=>set_instance( mo_progress ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    DATA li_no_progress TYPE REF TO zif_abapgit_progress.
+
+    zcl_abapgit_progress=>set_instance( li_no_progress ).
+    zcl_abapgit_ortec_ser_orch=>mv_stall_timeout_s = zcl_abapgit_ortec_ser_orch=>c_batch_rfc_timeout_s.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_dispatch.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_resolved.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_failed.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_task_outcomes.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_broken_runs.
+    CLEAR zcl_abapgit_ortec_ser_orch=>mt_run_context.
+    CLEAR zcl_abapgit_ortec_ser_orch=>gt_serial_stats.
+  ENDMETHOD.
+
+  METHOD new_run_id.
+    TRY.
+        rv_run_id = cl_system_uuid=>create_uuid_x16_static( ).
+      CATCH cx_uuid_error INTO DATA(lx_uuid).
+        cl_abap_unit_assert=>fail( msg = lx_uuid->get_text( ) ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD tadir.
+    rs_tadir-object   = iv_obj_type.
+    rs_tadir-obj_name = iv_obj_name.
+    rs_tadir-path     = iv_path.
+  ENDMETHOD.
+
+  METHOD add_context.
+    IF iv_with_log = abap_true.
+      ri_log = NEW zcl_abapgit_log( ).
+    ENDIF.
+    INSERT VALUE #( run_id         = iv_run_id
+                    expected_count = iv_expected
+                    worker_count   = 1
+                    ii_log         = ri_log
+                    is_i18n_params = VALUE #( main_language = sy-langu main_language_only = abap_true ) )
+      INTO TABLE zcl_abapgit_ortec_ser_orch=>mt_run_context.
+  ENDMETHOD.
+
+  METHOD add_dispatch.
+    INSERT VALUE #( task_name   = iv_task
+                    run_id      = iv_run_id
+                    batch_id    = 'B1'
+                    attempt     = 1
+                    object_keys = it_keys
+                    state       = iv_state )
+      INTO TABLE zcl_abapgit_ortec_ser_orch=>mt_dispatch.
+  ENDMETHOD.
+
+  METHOD valid_payload.
+    DATA ls_serialization TYPE zif_abapgit_objects=>ty_serialization.
+
+    ls_serialization-item-obj_type = 'CLAS'.
+    ls_serialization-item-obj_name = iv_obj_name.
+    APPEND INITIAL LINE TO ls_serialization-files ASSIGNING FIELD-SYMBOL(<ls_file>).
+    <ls_file>-filename = 'test.clas.abap'.
+    <ls_file>-data     = '4142'.
+    EXPORT data = ls_serialization TO DATA BUFFER rv_buffer.
+  ENDMETHOD.
+
+  METHOD serialize_empty_run.
+    DATA lt_tadir  TYPE zif_abapgit_definitions=>ty_tadir_tt.
+    DATA ls_params TYPE zif_abapgit_definitions=>ty_i18n_params.
+
+    ls_params-main_language = sy-langu.
+    TRY.
+        DATA(lt_files) = zcl_abapgit_ortec_ser_orch=>serialize(
+          it_tadir         = lt_tadir
+          iv_max_processes = 2
+          is_i18n_params   = ls_params ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>fail( msg = lx_error->get_text( ) ).
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_initial( lt_files ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_run_context ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = mo_progress->mv_off_count ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_fdt0_cache_active( ) ).
+  ENDMETHOD.
+
+  METHOD serialize_sequential_success.
+    " One worker forces the sequential fallback; the missing DOMA still
+    " yields metadata files (see FALLBACK_MISSING_DOMA_RESOLVES). The
+    " progress double raises on SHOW/OFF, which must never break the run.
+    DATA ls_params TYPE zif_abapgit_definitions=>ty_i18n_params.
+
+    ls_params-main_language      = sy-langu.
+    ls_params-main_language_only = abap_true.
+    mo_progress->mv_raise = abap_true.
+
+    TRY.
+        DATA(lt_files) = zcl_abapgit_ortec_ser_orch=>serialize(
+          it_tadir         = VALUE #( ( tadir( iv_obj_type = 'DOMA' iv_obj_name = c_missing_doma ) ) )
+          iv_max_processes = 1
+          is_i18n_params   = ls_params ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>fail( msg = lx_error->get_text( ) ).
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_not_initial( lt_files ).
+    LOOP AT lt_files INTO DATA(ls_file).
+      cl_abap_unit_assert=>assert_equals( exp = '/src/' act = ls_file-file-path ).
+    ENDLOOP.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_run_context ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_resolved ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = mo_progress->mv_off_count ).
+  ENDMETHOD.
+
+  METHOD serialize_sequential_failure.
+    DATA ls_params TYPE zif_abapgit_definitions=>ty_i18n_params.
+
+    ls_params-main_language = sy-langu.
+    mo_progress->mv_raise = abap_true.
+
+    TRY.
+        zcl_abapgit_ortec_ser_orch=>serialize(
+          it_tadir         = VALUE #( ( tadir( iv_obj_type = 'ZZZZ' iv_obj_name = 'NOPE' ) ) )
+          iv_max_processes = 1
+          is_i18n_params   = ls_params
+          ii_log           = NEW zcl_abapgit_log( ) ).
+        cl_abap_unit_assert=>fail( msg = 'failed object must fail the run' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( exp = '*object(s) failed*' act = lx_error->get_text( ) ).
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_run_context ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_failed ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = mo_progress->mv_off_count ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_ssfo_cache_active( ) ).
+  ENDMETHOD.
+
+  METHOD serialize_queued_times_out.
+    " Zero workers: the eligible object is planned and queued but never
+    " dispatched (no RFC). With a zero stall budget the wait gives up at
+    " once, the partial run is discarded and the timeout is reported.
+    DATA ls_params TYPE zif_abapgit_definitions=>ty_i18n_params.
+
+    ls_params-main_language = sy-langu.
+    zcl_abapgit_ortec_ser_orch=>mv_stall_timeout_s = 0.
+
+    TRY.
+        zcl_abapgit_ortec_ser_orch=>serialize(
+          it_tadir         = VALUE #( ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'ZCL_ABAPGIT_ORTEC_VERSION' ) ) )
+          iv_max_processes = 0
+          is_i18n_params   = ls_params ).
+        cl_abap_unit_assert=>fail( msg = 'queued run without workers must time out' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( exp = '*wait limit exceeded*' act = lx_error->get_text( ) ).
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_run_context ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_dispatch ).
+  ENDMETHOD.
+
+  METHOD wait_ends_on_progress.
+    DATA(lv_run) = new_run_id( ).
+    add_context( lv_run ).
+    ASSIGN zcl_abapgit_ortec_ser_orch=>mt_run_context[ run_id = lv_run ] TO FIELD-SYMBOL(<ls_ctx>).
+    <ls_ctx>-ii_progress = mo_progress.
+    mo_progress->mv_bump = abap_true.
+
+    TRY.
+        DATA(lv_result) = zcl_abapgit_ortec_ser_orch=>wait_for_run_completion( lv_run ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>fail( msg = lx_error->get_text( ) ).
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_equals( exp = 0 act = lv_result ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = mo_progress->mv_show_count ).
+  ENDMETHOD.
+
+  METHOD wait_stall_times_out.
+    DATA(lv_run) = new_run_id( ).
+    add_context( lv_run ).
+    zcl_abapgit_ortec_ser_orch=>mv_stall_timeout_s = 0.
+
+    TRY.
+        DATA(lv_result) = zcl_abapgit_ortec_ser_orch=>wait_for_run_completion( lv_run ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>fail( msg = lx_error->get_text( ) ).
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_equals( exp = 8 act = lv_result ).
+  ENDMETHOD.
+
+  METHOD on_end_ignores_received.
+    " A duplicate/late callback for an already received dispatch must not
+    " RECEIVE again or change anything.
+    DATA(lv_run) = new_run_id( ).
+    add_dispatch( iv_task   = 'T1'
+                  iv_run_id = lv_run
+                  it_keys   = VALUE #( ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'A' ) ) )
+                  iv_state  = zcl_abapgit_ortec_ser_orch=>c_state_received ).
+
+    zcl_abapgit_ortec_ser_orch=>on_end_of_batch( 'T1' ).
+
+    READ TABLE zcl_abapgit_ortec_ser_orch=>mt_dispatch INTO DATA(ls_d) WITH TABLE KEY task_name = 'T1'.
+    cl_abap_unit_assert=>assert_equals( exp = zcl_abapgit_ortec_ser_orch=>c_state_received act = ls_d-state ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_task_outcomes ).
+  ENDMETHOD.
+
+  METHOD process_unknown_task_noop.
+    DATA lt_result TYPE zaog_ser_batch_result_tt.
+
+    zcl_abapgit_ortec_ser_orch=>process_batch_result(
+      iv_task          = 'UNKNOWN'
+      iv_receive_subrc = 0
+      it_result        = lt_result
+      iv_out_rows      = 0 ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_dispatch ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_task_outcomes ).
+  ENDMETHOD.
+
+  METHOD process_receive_fail_bisects.
+    DATA lt_result TYPE zaog_ser_batch_result_tt.
+
+    DATA(lv_run) = new_run_id( ).
+    add_context( iv_run_id = lv_run iv_expected = 3 ).
+    ASSIGN zcl_abapgit_ortec_ser_orch=>mt_run_context[ run_id = lv_run ] TO FIELD-SYMBOL(<ls_ctx>).
+    <ls_ctx>-in_flight = 1.
+    add_dispatch( iv_task   = 'T1'
+                  iv_run_id = lv_run
+                  it_keys   = VALUE #( ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'A' ) )
+                                       ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'B' ) )
+                                       ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'C' ) ) ) ).
+
+    zcl_abapgit_ortec_ser_orch=>process_batch_result(
+      iv_task          = 'T1'
+      iv_receive_subrc = 2
+      it_result        = lt_result
+      iv_out_rows      = 0 ).
+
+    READ TABLE zcl_abapgit_ortec_ser_orch=>mt_dispatch INTO DATA(ls_d) WITH TABLE KEY task_name = 'T1'.
+    cl_abap_unit_assert=>assert_equals( exp = zcl_abapgit_ortec_ser_orch=>c_state_received_failure act = ls_d-state ).
+    cl_abap_unit_assert=>assert_equals( exp = 0 act = <ls_ctx>-in_flight ).
+    cl_abap_unit_assert=>assert_equals( exp = 2 act = lines( <ls_ctx>-queue ) ).
+    READ TABLE <ls_ctx>-queue INDEX 1 INTO DATA(ls_half_1).
+    READ TABLE <ls_ctx>-queue INDEX 2 INTO DATA(ls_half_2).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( ls_half_1-items ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 2 act = lines( ls_half_2-items ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_orch=>mt_task_outcomes ) ).
+  ENDMETHOD.
+
+  METHOD process_receive_fail_single.
+    DATA lt_result TYPE zaog_ser_batch_result_tt.
+
+    DATA(lv_run) = new_run_id( ).
+    add_context( lv_run ).
+    add_dispatch( iv_task   = 'T1'
+                  iv_run_id = lv_run
+                  it_keys   = VALUE #( ( tadir( iv_obj_type = 'ZZZZ' iv_obj_name = 'NOPE' ) ) ) ).
+
+    zcl_abapgit_ortec_ser_orch=>process_batch_result(
+      iv_task          = 'T1'
+      iv_receive_subrc = 1
+      it_result        = lt_result
+      iv_out_rows      = 0 ).
+
+    cl_abap_unit_assert=>assert_true( xsdbool( line_exists(
+      zcl_abapgit_ortec_ser_orch=>mt_failed[ run_id = lv_run obj_type = 'ZZZZ' obj_name = 'NOPE' ] ) ) ).
+  ENDMETHOD.
+
+  METHOD handle_failure_no_context.
+    " Without a run context the halves cannot be queued; the fallback is
+    " a no-op then, and nothing may be recorded.
+    DATA ls_dispatch TYPE zcl_abapgit_ortec_ser_orch=>ty_dispatch.
+
+    ls_dispatch-run_id      = new_run_id( ).
+    ls_dispatch-object_keys = VALUE #( ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'A' ) )
+                                       ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'B' ) ) ).
+    TRY.
+        zcl_abapgit_ortec_ser_orch=>handle_receive_failure(
+          iv_run_id   = ls_dispatch-run_id
+          is_dispatch = ls_dispatch ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>fail( msg = lx_error->get_text( ) ).
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_failed ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_resolved ).
+  ENDMETHOD.
+
+  METHOD process_result_mismatch.
+    DATA(lv_run) = new_run_id( ).
+    DATA(li_log) = add_context( lv_run ).
+    add_dispatch( iv_task   = 'T1'
+                  iv_run_id = lv_run
+                  it_keys   = VALUE #( ( tadir( iv_obj_type = 'ZZZZ' iv_obj_name = 'NOPE' ) ) ) ).
+
+    zcl_abapgit_ortec_ser_orch=>process_batch_result(
+      iv_task          = 'T1'
+      iv_receive_subrc = 0
+      it_result        = VALUE #( ( obj_type = 'ZZZZ' obj_name = 'OTHER' ) )
+      iv_out_rows      = 1 ).
+
+    READ TABLE zcl_abapgit_ortec_ser_orch=>mt_dispatch INTO DATA(ls_d) WITH TABLE KEY task_name = 'T1'.
+    cl_abap_unit_assert=>assert_equals( exp = zcl_abapgit_ortec_ser_orch=>c_state_received_failure act = ls_d-state ).
+    cl_abap_unit_assert=>assert_true( xsdbool( line_exists(
+      zcl_abapgit_ortec_ser_orch=>mt_failed[ run_id = lv_run obj_type = 'ZZZZ' obj_name = 'NOPE' ] ) ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( li_log->count( ) >= 2 ) ).
+  ENDMETHOD.
+
+  METHOD process_mixed_rows.
+    " One callback carrying every per-row outcome:
+    " A merged ok, B zero-file -> fallback resolves, C bad payload -> fallback
+    " fails, D worker error, E already resolved earlier -> skipped.
+    DATA(lv_run) = new_run_id( ).
+    DATA(li_log) = add_context( iv_run_id = lv_run iv_expected = 5 ).
+    ASSIGN zcl_abapgit_ortec_ser_orch=>mt_run_context[ run_id = lv_run ] TO FIELD-SYMBOL(<ls_ctx>).
+    <ls_ctx>-serial_stats_active = abap_true.
+    INSERT VALUE #( run_id = lv_run obj_type = 'CLAS' obj_name = 'ZCL_ORCH_TEST_E' )
+      INTO TABLE zcl_abapgit_ortec_ser_orch=>mt_resolved.
+
+    add_dispatch( iv_task   = 'T1'
+                  iv_run_id = lv_run
+                  it_keys   = VALUE #( ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'ZCL_ORCH_TEST_A' ) )
+                                       ( tadir( iv_obj_type = 'DOMA' iv_obj_name = c_missing_doma ) )
+                                       ( tadir( iv_obj_type = 'ZZZZ' iv_obj_name = 'MERGE_FAIL' ) )
+                                       ( tadir( iv_obj_type = 'ZZZZ' iv_obj_name = 'RC_FAIL' ) )
+                                       ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'ZCL_ORCH_TEST_E' ) ) ) ).
+
+    DATA(lt_result) = VALUE zaog_ser_batch_result_tt(
+      ( obj_type = 'CLAS' obj_name = 'ZCL_ORCH_TEST_A' rc = 0 output_file_count = 1
+        elapsed_ms = 10 output_bytes = 100 files_xstring = valid_payload( 'ZCL_ORCH_TEST_A' ) )
+      ( obj_type = 'DOMA' obj_name = c_missing_doma rc = 0 output_file_count = 0 )
+      ( obj_type = 'ZZZZ' obj_name = 'MERGE_FAIL' rc = 0 output_file_count = 1 files_xstring = '0102' )
+      ( obj_type = 'ZZZZ' obj_name = 'RC_FAIL' rc = 4 msgid = 'ZZ' msgno = '001' msgv1 = 'boom' )
+      ( obj_type = 'CLAS' obj_name = 'ZCL_ORCH_TEST_E' rc = 0 output_file_count = 1 ) ).
+
+    zcl_abapgit_ortec_ser_orch=>process_batch_result(
+      iv_task          = 'T1'
+      iv_receive_subrc = 0
+      it_result        = lt_result
+      iv_out_rows      = 5 ).
+
+    READ TABLE zcl_abapgit_ortec_ser_orch=>mt_dispatch INTO DATA(ls_d) WITH TABLE KEY task_name = 'T1'.
+    cl_abap_unit_assert=>assert_equals( exp = zcl_abapgit_ortec_ser_orch=>c_state_received act = ls_d-state ).
+
+    cl_abap_unit_assert=>assert_true( xsdbool( line_exists(
+      zcl_abapgit_ortec_ser_orch=>mt_resolved[ run_id = lv_run obj_type = 'CLAS' obj_name = 'ZCL_ORCH_TEST_A' ] ) ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( line_exists(
+      zcl_abapgit_ortec_ser_orch=>mt_resolved[ run_id = lv_run obj_type = 'DOMA' obj_name = c_missing_doma ] ) ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( line_exists(
+      zcl_abapgit_ortec_ser_orch=>mt_failed[ run_id = lv_run obj_type = 'ZZZZ' obj_name = 'MERGE_FAIL' ] ) ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( line_exists(
+      zcl_abapgit_ortec_ser_orch=>mt_failed[ run_id = lv_run obj_type = 'ZZZZ' obj_name = 'RC_FAIL' ] ) ) ).
+
+    cl_abap_unit_assert=>assert_equals( exp = 'boom' act = <ls_ctx>-first_fail_detail ).
+    cl_abap_unit_assert=>assert_equals( exp = 2 act = <ls_ctx>-failed_count ).
+    cl_abap_unit_assert=>assert_not_initial( <ls_ctx>-ewma ).
+    cl_abap_unit_assert=>assert_true( xsdbool( line_exists(
+      zcl_abapgit_ortec_ser_orch=>gt_serial_stats[ obj_type = 'CLAS' obj_name = 'ZCL_ORCH_TEST_A' ] ) ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( li_log->count( ) >= 3 ) ).
+  ENDMETHOD.
+
+  METHOD process_rows_without_log.
+    " Same outcomes as PROCESS_MIXED_ROWS, but the run has no log sink:
+    " nothing may be logged, outcomes must still be recorded. Two worker
+    " errors: only the first one's detail is kept.
+    DATA(lv_run) = new_run_id( ).
+    add_context( iv_run_id = lv_run iv_expected = 6 iv_with_log = abap_false ).
+    ASSIGN zcl_abapgit_ortec_ser_orch=>mt_run_context[ run_id = lv_run ] TO FIELD-SYMBOL(<ls_ctx>).
+
+    add_dispatch( iv_task   = 'T1'
+                  iv_run_id = lv_run
+                  it_keys   = VALUE #( ( tadir( iv_obj_type = 'ZZZZ' iv_obj_name = 'MISMATCH' ) ) ) ).
+    zcl_abapgit_ortec_ser_orch=>process_batch_result(
+      iv_task          = 'T1'
+      iv_receive_subrc = 0
+      it_result        = VALUE #( ( obj_type = 'ZZZZ' obj_name = 'MISMATCH' ) )
+      iv_out_rows      = 2 ).
+
+    add_dispatch( iv_task   = 'T2'
+                  iv_run_id = lv_run
+                  it_keys   = VALUE #( ( tadir( iv_obj_type = 'DOMA' iv_obj_name = c_missing_doma ) )
+                                       ( tadir( iv_obj_type = 'ZZZZ' iv_obj_name = 'MERGE_FAIL' ) )
+                                       ( tadir( iv_obj_type = 'ZZZZ' iv_obj_name = 'RC_FAIL_1' ) )
+                                       ( tadir( iv_obj_type = 'ZZZZ' iv_obj_name = 'RC_FAIL_2' ) ) ) ).
+    zcl_abapgit_ortec_ser_orch=>process_batch_result(
+      iv_task          = 'T2'
+      iv_receive_subrc = 0
+      it_result        = VALUE #(
+        ( obj_type = 'DOMA' obj_name = c_missing_doma rc = 0 output_file_count = 0 )
+        ( obj_type = 'ZZZZ' obj_name = 'MERGE_FAIL' rc = 0 output_file_count = 1 files_xstring = '0102' )
+        ( obj_type = 'ZZZZ' obj_name = 'RC_FAIL_1' rc = 4 msgv1 = 'first' )
+        ( obj_type = 'ZZZZ' obj_name = 'RC_FAIL_2' rc = 4 msgv1 = 'second' ) )
+      iv_out_rows      = 4 ).
+
+    cl_abap_unit_assert=>assert_equals( exp = 4 act = <ls_ctx>-failed_count ).
+    cl_abap_unit_assert=>assert_equals( exp = 5 act = <ls_ctx>-terminal_count ).
+    cl_abap_unit_assert=>assert_equals( exp = 'first' act = <ls_ctx>-first_fail_detail ).
+    cl_abap_unit_assert=>assert_equals( exp = 'ZZZZ' act = <ls_ctx>-first_fail_type ).
+    cl_abap_unit_assert=>assert_equals( exp = 'MISMATCH' act = <ls_ctx>-first_fail_name ).
+  ENDMETHOD.
+
+  METHOD process_rows_without_context.
+    " A callback whose run context is already gone: the dispatch row is
+    " still updated, merges fail safely, and failures are recorded once.
+    DATA(lv_run) = new_run_id( ).
+    add_dispatch( iv_task   = 'T1'
+                  iv_run_id = lv_run
+                  it_keys   = VALUE #( ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'ZCL_ORCH_TEST_A' ) )
+                                       ( tadir( iv_obj_type = 'DOMA' iv_obj_name = c_missing_doma ) )
+                                       ( tadir( iv_obj_type = 'ZZZZ' iv_obj_name = 'RC_FAIL' ) ) ) ).
+
+    zcl_abapgit_ortec_ser_orch=>process_batch_result(
+      iv_task          = 'T1'
+      iv_receive_subrc = 0
+      it_result        = VALUE #(
+        ( obj_type = 'CLAS' obj_name = 'ZCL_ORCH_TEST_A' rc = 0 output_file_count = 1
+          files_xstring = valid_payload( 'ZCL_ORCH_TEST_A' ) )
+        ( obj_type = 'DOMA' obj_name = c_missing_doma rc = 0 output_file_count = 0 )
+        ( obj_type = 'ZZZZ' obj_name = 'RC_FAIL' rc = 4 msgv1 = 'boom' ) )
+      iv_out_rows      = 3 ).
+
+    READ TABLE zcl_abapgit_ortec_ser_orch=>mt_dispatch INTO DATA(ls_d) WITH TABLE KEY task_name = 'T1'.
+    cl_abap_unit_assert=>assert_equals( exp = zcl_abapgit_ortec_ser_orch=>c_state_received act = ls_d-state ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_resolved ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_orch=>mt_failed ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>gt_serial_stats ).
+
+    " receive failure of a single object without context: no-op fallback
+    add_dispatch( iv_task   = 'T2'
+                  iv_run_id = lv_run
+                  it_keys   = VALUE #( ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'ZCL_ORCH_TEST_B' ) ) ) ).
+    zcl_abapgit_ortec_ser_orch=>process_batch_result(
+      iv_task          = 'T2'
+      iv_receive_subrc = 1
+      it_result        = VALUE #( )
+      iv_out_rows      = 0 ).
+    READ TABLE zcl_abapgit_ortec_ser_orch=>mt_dispatch INTO ls_d WITH TABLE KEY task_name = 'T2'.
+    cl_abap_unit_assert=>assert_equals( exp = zcl_abapgit_ortec_ser_orch=>c_state_received_failure act = ls_d-state ).
+  ENDMETHOD.
+
+  METHOD collect_stat_paths.
+    DATA(lv_run) = new_run_id( ).
+    DATA(ls_row) = VALUE zaog_ser_batch_result( obj_type = 'CLAS' obj_name = 'A' elapsed_ms = 5 ).
+
+    " no context: ignored
+    zcl_abapgit_ortec_ser_orch=>collect_serial_stat( iv_run_id = lv_run is_row = ls_row ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>gt_serial_stats ).
+
+    " context with statistics off: ignored
+    add_context( lv_run ).
+    zcl_abapgit_ortec_ser_orch=>collect_serial_stat( iv_run_id = lv_run is_row = ls_row ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>gt_serial_stats ).
+
+    " statistics on: insert, then the same key again overwrites
+    ASSIGN zcl_abapgit_ortec_ser_orch=>mt_run_context[ run_id = lv_run ] TO FIELD-SYMBOL(<ls_ctx>).
+    <ls_ctx>-serial_stats_active = abap_true.
+    zcl_abapgit_ortec_ser_orch=>collect_serial_stat( iv_run_id = lv_run is_row = ls_row ).
+    ls_row-elapsed_ms = 7.
+    zcl_abapgit_ortec_ser_orch=>collect_serial_stat( iv_run_id = lv_run is_row = ls_row ).
+
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_orch=>gt_serial_stats ) ).
+    READ TABLE zcl_abapgit_ortec_ser_orch=>gt_serial_stats INTO DATA(ls_stat)
+      WITH TABLE KEY obj_type = 'CLAS' obj_name = 'A'.
+    cl_abap_unit_assert=>assert_equals( exp = 7 act = ls_stat-elapsed_ms ).
+
+    " reset only when active
+    zcl_abapgit_ortec_ser_orch=>reset_serial_stats( abap_false ).
+    cl_abap_unit_assert=>assert_not_initial( zcl_abapgit_ortec_ser_orch=>gt_serial_stats ).
+    zcl_abapgit_ortec_ser_orch=>reset_serial_stats( abap_true ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>gt_serial_stats ).
+  ENDMETHOD.
+
+  METHOD report_stats_noop_paths.
+    INSERT VALUE #( obj_type = 'CLAS' obj_name = 'A' elapsed_ms = 5 ) INTO TABLE zcl_abapgit_ortec_ser_orch=>gt_serial_stats.
+    " inactive: nothing rendered even with data
+    zcl_abapgit_ortec_ser_orch=>report_serial_stats( abap_false ).
+    CLEAR zcl_abapgit_ortec_ser_orch=>gt_serial_stats.
+    " active but empty: nothing rendered
+    zcl_abapgit_ortec_ser_orch=>report_serial_stats( abap_true ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>gt_serial_stats ).
+  ENDMETHOD.
+
+  METHOD report_stats_renders.
+    " More than 20 rows so the top-20 cut is exercised. CL_DEMO_OUTPUT has
+    " no front end in an ABAP Unit run; the call must simply not fail.
+    DO 22 TIMES.
+      INSERT VALUE #( obj_type     = COND #( WHEN sy-index MOD 2 = 0 THEN 'CLAS' ELSE 'PROG' )
+                      obj_name     = |OBJ{ sy-index }|
+                      elapsed_ms   = sy-index
+                      output_bytes = 10 ) INTO TABLE zcl_abapgit_ortec_ser_orch=>gt_serial_stats.
+    ENDDO.
+
+    zcl_abapgit_ortec_ser_orch=>report_serial_stats( abap_true ).
+
+    cl_abap_unit_assert=>assert_equals( exp = 22 act = lines( zcl_abapgit_ortec_ser_orch=>gt_serial_stats ) ).
+  ENDMETHOD.
+
+  METHOD helpers_without_context.
+    DATA(lv_run) = new_run_id( ).
+    DATA(ls_key) = tadir( iv_obj_type = 'CLAS' iv_obj_name = 'A' ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_orch=>has_no_pending_callbacks( lv_run ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_orch=>has_dispatchable_capacity( lv_run ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_orch=>is_run_complete( lv_run ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 0 act = zcl_abapgit_ortec_ser_orch=>count_terminal_objects( lv_run ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 0 act = zcl_abapgit_ortec_ser_orch=>count_failed_objects( lv_run ) ).
+    zcl_abapgit_ortec_ser_orch=>report_progress( lv_run ).
+    zcl_abapgit_ortec_ser_orch=>release_in_flight_budget( lv_run ).
+    zcl_abapgit_ortec_ser_orch=>mark_queued_failures( lv_run ).
+    TRY.
+        zcl_abapgit_ortec_ser_orch=>drain_queue( lv_run ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>fail( msg = lx_error->get_text( ) ).
+    ENDTRY.
+    " failures are still recorded without a context
+    zcl_abapgit_ortec_ser_orch=>mark_object_failures( iv_run_id = lv_run it_object_keys = VALUE #( ( ls_key ) ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_orch=>mt_failed ) ).
+    zcl_abapgit_ortec_ser_orch=>mark_object_success( iv_run_id = lv_run is_tadir = ls_key ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_failed ).
+
+    cl_abap_unit_assert=>assert_equals(
+      exp = 2
+      act = zcl_abapgit_ortec_ser_orch=>count_expected_objects( VALUE #(
+              ( ls_key ) ( ls_key ) ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'B' ) ) ) ) ).
+
+    " with a context: in-flight work, free capacity, awaiting dispatch
+    add_context( lv_run ).
+    ASSIGN zcl_abapgit_ortec_ser_orch=>mt_run_context[ run_id = lv_run ] TO FIELD-SYMBOL(<ls_ctx>).
+    <ls_ctx>-in_flight = 2.
+    <ls_ctx>-worker_count = 3.
+    APPEND VALUE #( items = VALUE #( ( tadir = ls_key ) ) ) TO <ls_ctx>-queue.
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_orch=>has_no_pending_callbacks( lv_run ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_orch=>has_dispatchable_capacity( lv_run ) ).
+    zcl_abapgit_ortec_ser_orch=>release_in_flight_budget( lv_run ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = <ls_ctx>-in_flight ).
+    " no progress instance bound: silently skipped
+    zcl_abapgit_ortec_ser_orch=>report_progress( lv_run ).
+
+    CLEAR <ls_ctx>-queue.
+    add_dispatch( iv_task = 'T9' iv_run_id = lv_run it_keys = VALUE #( ( ls_key ) ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_orch=>is_run_complete( lv_run ) ).
+
+    " queued work but no free worker: drain must not dispatch
+    <ls_ctx>-worker_count = 1.
+    APPEND VALUE #( items = VALUE #( ( tadir = ls_key ) ) ) TO <ls_ctx>-queue.
+    TRY.
+        zcl_abapgit_ortec_ser_orch=>drain_queue( lv_run ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_drain).
+        cl_abap_unit_assert=>fail( msg = lx_drain->get_text( ) ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( <ls_ctx>-queue ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_orch=>mt_dispatch ) ).
+  ENDMETHOD.
+
+  METHOD assert_run_messages.
+    DATA(lv_run) = new_run_id( ).
+
+    TRY.
+        zcl_abapgit_ortec_ser_orch=>assert_successful_run( iv_run_id = lv_run iv_wait_result = 0 ).
+        cl_abap_unit_assert=>fail( msg = 'missing context must fail' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_no_ctx).
+        cl_abap_unit_assert=>assert_char_cp( exp = '*run context missing*' act = lx_no_ctx->get_text( ) ).
+    ENDTRY.
+
+    add_context( lv_run ).
+    TRY.
+        zcl_abapgit_ortec_ser_orch=>assert_successful_run( iv_run_id = lv_run iv_wait_result = 8 ).
+        cl_abap_unit_assert=>fail( msg = 'wait timeout must fail' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_timeout).
+        cl_abap_unit_assert=>assert_char_cp( exp = '*wait limit exceeded*' act = lx_timeout->get_text( ) ).
+    ENDTRY.
+
+    zcl_abapgit_ortec_ser_orch=>mark_object_failures(
+      iv_run_id      = lv_run
+      it_object_keys = VALUE #( ( tadir( iv_obj_type = 'PROG' iv_obj_name = 'ZFAIL' ) ) ) ).
+    ASSIGN zcl_abapgit_ortec_ser_orch=>mt_run_context[ run_id = lv_run ] TO FIELD-SYMBOL(<ls_ctx>).
+    <ls_ctx>-first_fail_detail = 'worker said no'.
+    TRY.
+        zcl_abapgit_ortec_ser_orch=>assert_successful_run( iv_run_id = lv_run iv_wait_result = 0 ).
+        cl_abap_unit_assert=>fail( msg = 'failed object must fail' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_detail).
+        cl_abap_unit_assert=>assert_char_cp( exp = '*PROG ZFAIL: worker said no*' act = lx_detail->get_text( ) ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD mark_success_after_failure.
+    " A later success upgrades an earlier failure exactly once.
+    DATA(lv_run) = new_run_id( ).
+    DATA(ls_key) = tadir( iv_obj_type = 'CLAS' iv_obj_name = 'A' ).
+    add_context( lv_run ).
+
+    zcl_abapgit_ortec_ser_orch=>mark_object_failures( iv_run_id = lv_run it_object_keys = VALUE #( ( ls_key ) ) ).
+    zcl_abapgit_ortec_ser_orch=>mark_object_failures( iv_run_id = lv_run it_object_keys = VALUE #( ( ls_key ) ) ).
+    zcl_abapgit_ortec_ser_orch=>mark_object_success( iv_run_id = lv_run is_tadir = ls_key ).
+    zcl_abapgit_ortec_ser_orch=>mark_object_success( iv_run_id = lv_run is_tadir = ls_key ).
+
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = zcl_abapgit_ortec_ser_orch=>count_terminal_objects( lv_run ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 0 act = zcl_abapgit_ortec_ser_orch=>count_failed_objects( lv_run ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_orch=>mt_failed ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_orch=>is_run_complete( lv_run ) ).
+  ENDMETHOD.
+
+  METHOD fallback_translation_override.
+    " Run-level MAIN_LANGUAGE_ONLY is off and a no-translation pattern
+    " exists: the fallback recomputes the flag per object. An already
+    " resolved object is skipped.
+    DATA(lv_run) = new_run_id( ).
+    add_context( iv_run_id = lv_run iv_expected = 2 ).
+    ASSIGN zcl_abapgit_ortec_ser_orch=>mt_run_context[ run_id = lv_run ] TO FIELD-SYMBOL(<ls_ctx>).
+    <ls_ctx>-is_i18n_params-main_language_only = abap_false.
+    <ls_ctx>-wo_translation_patterns = VALUE #( ( `*/no_tran/*` ) ).
+    INSERT VALUE #( run_id = lv_run obj_type = 'CLAS' obj_name = 'DONE' )
+      INTO TABLE zcl_abapgit_ortec_ser_orch=>mt_resolved.
+
+    TRY.
+        zcl_abapgit_ortec_ser_orch=>route_to_sequential_fallback(
+          iv_run_id      = lv_run
+          it_object_keys = VALUE #( ( tadir( iv_obj_type = 'DOMA'
+                                             iv_obj_name = c_missing_doma
+                                             iv_path     = '/src/no_tran/' ) )
+                                    ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'DONE' ) ) ) ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>fail( msg = lx_error->get_text( ) ).
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_true( xsdbool( line_exists(
+      zcl_abapgit_ortec_ser_orch=>mt_resolved[ run_id = lv_run obj_type = 'DOMA' obj_name = c_missing_doma ] ) ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = <ls_ctx>-terminal_count ).
+    LOOP AT <ls_ctx>-files INTO DATA(ls_file).
+      cl_abap_unit_assert=>assert_equals( exp = '/src/no_tran/' act = ls_file-file-path ).
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD partition_forced_sequential.
+    DATA ls_params TYPE zif_abapgit_definitions=>ty_i18n_params.
+
+    DATA(lt_input) = VALUE zif_abapgit_definitions=>ty_tadir_tt(
+      ( tadir( iv_obj_type = 'ECTC' iv_obj_name = 'ZECTC' ) )
+      ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'ZCL_NT' iv_path = '/src/no_tran/' ) )
+      ( tadir( iv_obj_type = 'CLAS' iv_obj_name = 'ZCL_OK' ) ) ).
+
+    TRY.
+        DATA(ls_parallel) = zcl_abapgit_ortec_ser_orch=>partition_objects(
+          it_tadir                   = lt_input
+          iv_max_processes           = 4
+          is_i18n_params             = ls_params
+          it_wo_translation_patterns = VALUE #( ( `*/no_tran/*` ) ) ).
+        DATA(ls_single) = zcl_abapgit_ortec_ser_orch=>partition_objects(
+          it_tadir         = lt_input
+          iv_max_processes = 1
+          is_i18n_params   = ls_params ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>fail( msg = lx_error->get_text( ) ).
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_equals( exp = 2 act = lines( ls_parallel-forced_seq ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( ls_parallel-eligible ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 3 act = lines( ls_single-forced_seq ) ).
   ENDMETHOD.
 ENDCLASS.

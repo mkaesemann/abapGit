@@ -9,6 +9,12 @@ CLASS ltcl_ser_cost DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FI
     METHODS update_creates_first_sample FOR TESTING.
     METHODS update_blends_existing_sample FOR TESTING.
     METHODS update_only_touches_own_type FOR TESTING.
+    METHODS default_family_heavy_types FOR TESTING.
+
+    METHODS assert_family
+      IMPORTING iv_obj_type TYPE trobjtype
+                iv_ms       TYPE i
+                iv_bytes    TYPE i.
 
 ENDCLASS.
 
@@ -119,6 +125,38 @@ CLASS ltcl_ser_cost IMPLEMENTATION.
     READ TABLE lt_ewma WITH TABLE KEY obj_type = 'INTF' INTO DATA(ls_intf).
     cl_abap_unit_assert=>assert_subrc( exp = 0 ).
     cl_abap_unit_assert=>assert_equals( act = ls_intf-est_ms exp = 77 ).
+  ENDMETHOD.
+
+  METHOD assert_family.
+    DATA(ls_estimate) = zcl_abapgit_ortec_ser_cost=>get_estimate(
+      iv_obj_type = iv_obj_type
+      it_ewma     = VALUE #( ) ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_estimate-est_ms exp = iv_ms msg = |{ iv_obj_type } ms| ).
+    cl_abap_unit_assert=>assert_equals( act = ls_estimate-est_bytes exp = iv_bytes msg = |{ iv_obj_type } bytes| ).
+    cl_abap_unit_assert=>assert_equals( act = ls_estimate-est_source exp = zcl_abapgit_ortec_ser_cost=>c_source_family ).
+  ENDMETHOD.
+
+  METHOD default_family_heavy_types.
+    " Every static family other than OO/DDIC/generic maps to its own seed
+    assert_family( iv_obj_type = 'DDLS'
+                   iv_ms       = zcl_abapgit_ortec_ser_cost=>c_default_ms_cds
+                   iv_bytes    = zcl_abapgit_ortec_ser_cost=>c_default_bytes_cds ).
+    assert_family( iv_obj_type = 'ENHO'
+                   iv_ms       = zcl_abapgit_ortec_ser_cost=>c_default_ms_enh
+                   iv_bytes    = zcl_abapgit_ortec_ser_cost=>c_default_bytes_enh ).
+    assert_family( iv_obj_type = 'TABL'
+                   iv_ms       = zcl_abapgit_ortec_ser_cost=>c_default_ms_ddic_agg
+                   iv_bytes    = zcl_abapgit_ortec_ser_cost=>c_default_bytes_ddic_agg ).
+    assert_family( iv_obj_type = 'FDT0'
+                   iv_ms       = zcl_abapgit_ortec_ser_cost=>c_default_ms_brf
+                   iv_bytes    = zcl_abapgit_ortec_ser_cost=>c_default_bytes_brf ).
+    assert_family( iv_obj_type = 'WDYN'
+                   iv_ms       = zcl_abapgit_ortec_ser_cost=>c_default_ms_heavy
+                   iv_bytes    = zcl_abapgit_ortec_ser_cost=>c_default_bytes_heavy ).
+    assert_family( iv_obj_type = 'FUGR'
+                   iv_ms       = zcl_abapgit_ortec_ser_cost=>c_default_ms_fugr
+                   iv_bytes    = zcl_abapgit_ortec_ser_cost=>c_default_bytes_fugr ).
   ENDMETHOD.
 
 ENDCLASS.

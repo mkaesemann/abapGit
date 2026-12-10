@@ -32,6 +32,11 @@ CLASS zcl_abapgit_ortec_ssfo_cache DEFINITION
              serialization    TYPE zif_abapgit_objects=>ty_serialization,
            END OF ty_payload.
 
+    " Effective signature input caps of COMPUTE_ACTIVE_SIGNATURE; always the
+    " C_MAX_SIGNATURE_* constants in production, lowered only by ABAP Unit tests.
+    CLASS-DATA gv_max_signature_rows TYPE i VALUE c_max_signature_rows.
+    CLASS-DATA gv_max_signature_bytes TYPE int8 VALUE c_max_signature_bytes.
+
     CLASS-METHODS resolve_effective_language
       IMPORTING iv_formname TYPE tdsfname
       EXPORTING eo_form     TYPE REF TO cl_ssf_fb_smart_form
@@ -253,49 +258,49 @@ CLASS zcl_abapgit_ortec_ssfo_cache IMPLEMENTATION.
           RETURN.
         ENDIF.
 
-        lv_limit = c_max_signature_rows + 1.
+        lv_limit = gv_max_signature_rows + 1.
         SELECT * FROM stxfcont
           WHERE relid = 'XX' AND formname = @iv_formname
           ORDER BY relid, formname, srtf2
           INTO TABLE @lt_cont UP TO @lv_limit ROWS.
         ev_row_count = ev_row_count + lines( lt_cont ).
-        IF ev_row_count > c_max_signature_rows.
+        IF ev_row_count > gv_max_signature_rows.
           RETURN.
         ENDIF.
-        lv_limit = c_max_signature_rows - ev_row_count + 1.
+        lv_limit = gv_max_signature_rows - ev_row_count + 1.
         SELECT * FROM stxfobjt
           WHERE formname = @iv_formname
           ORDER BY PRIMARY KEY
           INTO TABLE @lt_objt UP TO @lv_limit ROWS.
         ev_row_count = ev_row_count + lines( lt_objt ).
-        IF ev_row_count > c_max_signature_rows.
+        IF ev_row_count > gv_max_signature_rows.
           RETURN.
         ENDIF.
-        lv_limit = c_max_signature_rows - ev_row_count + 1.
+        lv_limit = gv_max_signature_rows - ev_row_count + 1.
         SELECT * FROM stxftxt
           WHERE formname = @iv_formname
           ORDER BY PRIMARY KEY
           INTO TABLE @lt_txt UP TO @lv_limit ROWS.
         ev_row_count = ev_row_count + lines( lt_txt ).
-        IF ev_row_count > c_max_signature_rows.
+        IF ev_row_count > gv_max_signature_rows.
           RETURN.
         ENDIF.
-        lv_limit = c_max_signature_rows - ev_row_count + 1.
+        lv_limit = gv_max_signature_rows - ev_row_count + 1.
         SELECT * FROM stxfadmt
           WHERE langu = @iv_language AND formname = @iv_formname
           ORDER BY langu, formname
           INTO TABLE @lt_admt UP TO @lv_limit ROWS.
         ev_row_count = ev_row_count + lines( lt_admt ).
-        IF ev_row_count > c_max_signature_rows.
+        IF ev_row_count > gv_max_signature_rows.
           RETURN.
         ENDIF.
-        lv_limit = c_max_signature_rows - ev_row_count + 1.
+        lv_limit = gv_max_signature_rows - ev_row_count + 1.
         SELECT * FROM stxfvart
           WHERE langu = @iv_language AND formname = @iv_formname
           ORDER BY langu, formname, vari
           INTO TABLE @lt_vart UP TO @lv_limit ROWS.
         ev_row_count = ev_row_count + lines( lt_vart ).
-        IF ev_row_count > c_max_signature_rows.
+        IF ev_row_count > gv_max_signature_rows.
           RETURN.
         ENDIF.
 
@@ -311,7 +316,7 @@ CLASS zcl_abapgit_ortec_ssfo_cache IMPLEMENTATION.
         ls_signature-vart     = lt_vart.
         EXPORT signature = ls_signature TO DATA BUFFER lv_buffer.
         ev_input_bytes = xstrlen( lv_buffer ).
-        IF ev_input_bytes > c_max_signature_bytes.
+        IF ev_input_bytes > gv_max_signature_bytes.
           RETURN.
         ENDIF.
         rv_signature = to_upper( zcl_abapgit_hash=>sha1_blob( lv_buffer ) ).

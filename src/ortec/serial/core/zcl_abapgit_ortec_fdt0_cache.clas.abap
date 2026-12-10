@@ -49,6 +49,10 @@ CLASS zcl_abapgit_ortec_fdt0_cache DEFINITION
              obsolete     TYPE fdt_admn_0000s-obsolete,
            END OF ty_sig_row.
 
+    "! Effective graph row cap of COMPUTE_SIGNATURE; always
+    "! C_MAX_SIGNATURE_ROWS in production, lowered only by ABAP Unit tests.
+    CLASS-DATA gv_max_signature_rows TYPE i VALUE c_max_signature_rows.
+
     "! Mirrors ZCL_ABAPGIT_OBJECT_FDT0's own private GET_APPLICATION_ID
     "! lookup (that method is PRIVATE on a standard class and out of
     "! scope to touch). Initial result means "cache not usable".
@@ -159,7 +163,7 @@ CLASS zcl_abapgit_ortec_fdt0_cache IMPLEMENTATION.
     DATA lv_max_rows TYPE i.
 
     CLEAR rv_signature.
-    lv_max_rows = c_max_signature_rows + 1.
+    lv_max_rows = gv_max_signature_rows + 1.
 
     SELECT id, object_type, version, ch_timestamp, deleted, tv_state, tv_timestamp, obsolete
       FROM fdt_admn_0000s
@@ -168,7 +172,7 @@ CLASS zcl_abapgit_ortec_fdt0_cache IMPLEMENTATION.
       INTO TABLE @lt_rows
       UP TO @lv_max_rows ROWS.
 
-    IF lt_rows IS INITIAL OR lines( lt_rows ) > c_max_signature_rows.
+    IF lt_rows IS INITIAL OR lines( lt_rows ) > gv_max_signature_rows.
       RETURN.
     ENDIF.
 
