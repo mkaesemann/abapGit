@@ -1,7 +1,6 @@
-"! User-branch feature against the real ORTEC persistence of the current
-"! user. SETUP snapshots the user's raw ORTEC record from the abapGit DB,
-"! TEARDOWN restores it byte for byte (or deletes it if it did not exist),
-"! so the user's real settings and repository entries are never changed.
+"! User-branch feature against the ORTEC persistence of the current user.
+"! ZABAPGIT is replaced by an ABAP SQL test double, so the user's real
+"! settings and repository entries are neither read nor changed.
 "! Only a dedicated test URL is used for user-branch entries.
 CLASS ltcl_user_branch DEFINITION FOR TESTING
   RISK LEVEL HARMLESS
@@ -36,11 +35,11 @@ CLASS ltcl_user_branch DEFINITION FOR TESTING
       END OF ty_no_key,
       ty_no_key_tt TYPE STANDARD TABLE OF ty_no_key WITH EMPTY KEY.
 
-    DATA mv_record_existed TYPE abap_bool.
-    DATA mv_record         TYPE zif_abapgit_persistence=>ty_content-data_str.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
 
-    METHODS setup RAISING zcx_abapgit_exception.
-    METHODS teardown RAISING zcx_abapgit_exception.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+    METHODS setup.
 
     METHODS use_flag_roundtrip FOR TESTING RAISING zcx_abapgit_exception.
     METHODS inactive_is_noop FOR TESTING RAISING zcx_abapgit_exception.
@@ -57,32 +56,16 @@ ENDCLASS.
 
 CLASS ltcl_user_branch IMPLEMENTATION.
 
-  METHOD setup.
-    TRY.
-        mv_record = zcl_abapgit_persistence_db=>get_instance( )->read(
-          iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
-          iv_value = sy-uname ).
-        mv_record_existed = abap_true.
-      CATCH zcx_abapgit_not_found.
-        mv_record_existed = abap_false.
-    ENDTRY.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZABAPGIT' ) ) ).
   ENDMETHOD.
 
-  METHOD teardown.
-    IF mv_record_existed = abap_true.
-      zcl_abapgit_persistence_db=>get_instance( )->modify(
-        iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
-        iv_value = sy-uname
-        iv_data  = mv_record ).
-    ELSE.
-      TRY.
-          zcl_abapgit_persistence_db=>get_instance( )->delete(
-            iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
-            iv_value = sy-uname ).
-        CATCH zcx_abapgit_exception ##NO_HANDLER.
-      ENDTRY.
-    ENDIF.
-    CALL FUNCTION 'DB_COMMIT'.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
 
   METHOD use_flag_roundtrip.
