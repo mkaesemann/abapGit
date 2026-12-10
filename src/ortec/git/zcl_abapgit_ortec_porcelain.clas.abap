@@ -233,7 +233,8 @@ CLASS zcl_abapgit_ortec_porcelain DEFINITION
                 iv_branch_name TYPE string
                 iv_tip_commit  TYPE zif_abapgit_git_definitions=>ty_sha1
                 ii_progress    TYPE REF TO zif_abapgit_progress OPTIONAL
-      RAISING   zcx_abapgit_ortec_git.
+      RAISING   zcx_abapgit_ortec_git
+                zcx_abapgit_auth_required.
 
     "! ZCL_ABAPGIT_GIT_TRANSPORT=>RECEIVE_PACK (test seam)
     CLASS-METHODS send_pack

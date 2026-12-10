@@ -11,7 +11,8 @@ CLASS zcl_abapgit_ortec_walk_prep DEFINITION
                 it_objects           TYPE zif_abapgit_definitions=>ty_objects_tt
       CHANGING  ct_objects           TYPE zif_abapgit_definitions=>ty_objects_tt
       RETURNING VALUE(rt_blob_sha1s) TYPE zif_abapgit_git_definitions=>ty_sha1_tt
-      RAISING   zcx_abapgit_ortec_git.
+      RAISING   zcx_abapgit_ortec_git
+                zcx_abapgit_auth_required.
 
     CLASS-METHODS fetch_blobs_bulk
       IMPORTING iv_repo_key        TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
@@ -39,7 +40,8 @@ CLASS zcl_abapgit_ortec_walk_prep DEFINITION
                 iv_url        TYPE string
                 iv_commit     TYPE zif_abapgit_git_definitions=>ty_sha1
                 it_blob_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt
-      RAISING   zcx_abapgit_ortec_git.
+      RAISING   zcx_abapgit_ortec_git
+                zcx_abapgit_auth_required.
 
     CLASS-METHODS has_complete_object_graph
       IMPORTING iv_root_tree       TYPE zif_abapgit_git_definitions=>ty_sha1

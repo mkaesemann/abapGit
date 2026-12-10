@@ -101,7 +101,8 @@ CLASS zcl_abapgit_ortec_cold_init DEFINITION
                 iv_repo_key   TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
                 iv_tip_commit TYPE zif_abapgit_git_definitions=>ty_sha1
       EXPORTING et_tip_blob_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt
-      RAISING   zcx_abapgit_ortec_git.
+      RAISING   zcx_abapgit_ortec_git
+                zcx_abapgit_auth_required.
 
     "! Variant B / Package B checkpoints B2+B3 (combined per the design's
     "! checkpoint-shape decision, .memory/logs/variant_b_package_b_design.md
@@ -139,7 +140,8 @@ CLASS zcl_abapgit_ortec_cold_init DEFINITION
                 iv_branch_name     TYPE string
                 iv_tip_commit      TYPE zif_abapgit_git_definitions=>ty_sha1
                 it_tip_blob_sha1s  TYPE zif_abapgit_git_definitions=>ty_sha1_tt OPTIONAL
-      RAISING   zcx_abapgit_ortec_git.
+      RAISING   zcx_abapgit_ortec_git
+                zcx_abapgit_auth_required.
 
     "! Variant B D2 TIME_OUT incident fix
     "! (.memory/incidents/variant_b_d2_it8_system_no_roll_timeout.md,
@@ -174,7 +176,8 @@ CLASS zcl_abapgit_ortec_cold_init DEFINITION
       IMPORTING iv_url      TYPE string
                 iv_repo_key TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
                 it_sha1s    TYPE zif_abapgit_git_definitions=>ty_sha1_tt
-      RAISING   zcx_abapgit_ortec_git.
+      RAISING   zcx_abapgit_ortec_git
+                zcx_abapgit_auth_required.
 
     "! Pure, HTTP-free chunking of a (possibly duplicate-containing)
     "! candidate SHA1 list into batches of at most
@@ -240,7 +243,8 @@ CLASS zcl_abapgit_ortec_cold_init DEFINITION
         ev_response_bytes TYPE i
         ev_split_used     TYPE abap_bool
       RAISING
-        zcx_abapgit_ortec_git.
+        zcx_abapgit_ortec_git
+        zcx_abapgit_auth_required.
 
     "! Legacy per-batch payload verification retained temporarily for existing
     "! Package B unit tests. MATERIALIZE_TIP_SNAPSHOT no longer calls this
@@ -283,7 +287,8 @@ CLASS zcl_abapgit_ortec_cold_init DEFINITION
         eo_client      TYPE REF TO zcl_abapgit_http_client
         ev_server_caps TYPE string
       RAISING
-        zcx_abapgit_ortec_git.
+        zcx_abapgit_ortec_git
+        zcx_abapgit_auth_required.
 
     "! Deduplicate SHA1 values while preserving the order of their first
     "! occurrence. This is executed once before adaptive batching begins.
@@ -636,6 +641,16 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
         ENDIF.
 
         RAISE EXCEPTION lx_materialize.
+
+      CATCH zcx_abapgit_auth_required INTO DATA(lx_auth).
+
+        " Same client ownership; the GUI prompts for credentials and retries.
+        IF lo_client IS BOUND.
+          lo_client->close( ).
+          CLEAR lo_client.
+        ENDIF.
+
+        RAISE EXCEPTION lx_auth.
 
     ENDTRY.
 

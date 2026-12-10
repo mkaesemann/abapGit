@@ -1056,8 +1056,9 @@ CLASS ltcl_cold_http IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD assert_auth_reached.
-    DATA(lv_reached) = xsdbool( ix_error IS INSTANCE OF zcx_abapgit_auth_required
-      OR ( ix_error->previous IS BOUND AND ix_error->previous IS INSTANCE OF zcx_abapgit_auth_required ) ).
+    " The request must arrive unchanged (declared in RAISING), not wrapped
+    " into CX_SY_NO_HANDLER or ZCX_ABAPGIT_ORTEC_GIT
+    DATA(lv_reached) = xsdbool( ix_error IS INSTANCE OF zcx_abapgit_auth_required ).
     cl_abap_unit_assert=>assert_true( act = lv_reached msg = 'Authentication request must reach the caller' ).
   ENDMETHOD.
 
@@ -1096,6 +1097,21 @@ CLASS ltcl_cold_http IMPLEMENTATION.
       CATCH cx_root INTO DATA(lx_error).
         assert_auth_reached( lx_error ).
     ENDTRY.
+
+    " Authentication requested by a batch POST: the open client is closed
+    CLEAR zcl_abapgit_ortec_cold_init=>gx_test_client_error.
+    mo_client->mv_raise_auth = abap_true.
+    CLEAR lx_error.
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_missing_batches(
+          iv_url      = mc_url
+          iv_repo_key = mc_repo
+          it_sha1s    = VALUE #( ( mv_blob1 ) ) ).
+      CATCH cx_root INTO lx_error.
+        assert_auth_reached( lx_error ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_bound( lx_error ).
+    cl_abap_unit_assert=>assert_equals( act = mo_client->mv_close_count exp = 1 ).
   ENDMETHOD.
 
   METHOD graph_connect_error_wrapped.

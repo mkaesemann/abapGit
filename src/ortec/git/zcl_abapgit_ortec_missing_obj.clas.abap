@@ -62,7 +62,8 @@ CLASS zcl_abapgit_ortec_missing_obj DEFINITION
         iv_commit   TYPE zif_abapgit_git_definitions=>ty_sha1
         it_sha1s    TYPE zif_abapgit_git_definitions=>ty_sha1_tt
       RAISING
-        zcx_abapgit_ortec_git.
+        zcx_abapgit_ortec_git
+        zcx_abapgit_auth_required.
 
   PROTECTED SECTION.
   PRIVATE SECTION.
@@ -88,7 +89,8 @@ CLASS zcl_abapgit_ortec_missing_obj DEFINITION
       IMPORTING iv_url      TYPE string
                 iv_repo_key TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
                 it_sha1s    TYPE zif_abapgit_git_definitions=>ty_sha1_tt
-      RAISING   zcx_abapgit_ortec_git.
+      RAISING   zcx_abapgit_ortec_git
+                zcx_abapgit_auth_required.
 ENDCLASS.
 
 
