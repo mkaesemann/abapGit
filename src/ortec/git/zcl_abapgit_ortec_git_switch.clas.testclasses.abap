@@ -1,52 +1,19 @@
 CLASS ltcl_persist_failures DEFINITION DEFERRED.
 CLASS zcl_abapgit_ortec_git_switch DEFINITION LOCAL FRIENDS ltcl_persist_failures.
 
-"! Snapshot/restore of the live ORTEC persistence rows (ZABAPGIT type
-"! ORTEC: the shared #REPO_CONFIG row and the current user's row). The
-"! persisted switch setters rewrite these whole rows, which also hold real
-"! repository settings - every test class that calls a persisted setter
-"! must take a snapshot in setup and restore it exactly in teardown.
-CLASS ltc_ortec_config_guard DEFINITION FOR TESTING CREATE PUBLIC.
+"! ABAP SQL test double for ZABAPGIT. The persisted switch setters rewrite
+"! whole ORTEC persistence rows (shared #REPO_CONFIG and the user row) that
+"! also hold real repository settings, so every test class that reaches the
+"! persistence layer runs against an empty double instead of the live table.
+CLASS lcl_zabapgit_double DEFINITION FINAL FOR TESTING.
   PUBLIC SECTION.
-    METHODS snapshot.
-    METHODS restore.
-  PRIVATE SECTION.
-    TYPES ty_rows TYPE STANDARD TABLE OF zabapgit WITH DEFAULT KEY.
-    DATA mt_rows TYPE ty_rows.
-    METHODS read_rows
-      RETURNING VALUE(rt_rows) TYPE ty_rows.
+    CLASS-METHODS create
+      RETURNING VALUE(ri_environment) TYPE REF TO if_osql_test_environment.
 ENDCLASS.
 
-CLASS ltc_ortec_config_guard IMPLEMENTATION.
-  METHOD read_rows.
-    SELECT * FROM zabapgit INTO TABLE rt_rows
-      WHERE type = zcl_abapgit_persistence_ortec=>c_type_ortec
-        AND ( value = zcl_abapgit_persistence_ortec=>c_shared_repo_config
-           OR value = sy-uname ).
-  ENDMETHOD.
-
-  METHOD snapshot.
-    mt_rows = read_rows( ).
-  ENDMETHOD.
-
-  METHOD restore.
-    DATA lt_current TYPE ty_rows.
-    FIELD-SYMBOLS <ls_row> TYPE zabapgit.
-
-    ROLLBACK WORK.
-    lt_current = read_rows( ).
-    " Rows that did not exist before the test are removed; pre-existing rows
-    " are written back unchanged (never deleted).
-    LOOP AT lt_current ASSIGNING <ls_row>.
-      READ TABLE mt_rows WITH KEY type = <ls_row>-type value = <ls_row>-value TRANSPORTING NO FIELDS.
-      IF sy-subrc <> 0.
-        DELETE zabapgit FROM <ls_row>.
-      ENDIF.
-    ENDLOOP.
-    IF mt_rows IS NOT INITIAL.
-      MODIFY zabapgit FROM TABLE mt_rows.
-    ENDIF.
-    COMMIT WORK AND WAIT.
+CLASS lcl_zabapgit_double IMPLEMENTATION.
+  METHOD create.
+    ri_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZABAPGIT' ) ) ).
   ENDMETHOD.
 ENDCLASS.
 
@@ -59,8 +26,10 @@ CLASS ltcl_serial_batch_switch DEFINITION FOR TESTING
       c_url_a TYPE string VALUE 'https://test-git-switch-batch-a.example.com/repo.git',
       c_url_b TYPE string VALUE 'https://test-git-switch-batch-b.example.com/repo.git'.
 
-    DATA mo_config_guard TYPE REF TO ltc_ortec_config_guard.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
 
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS:
       setup,
       teardown,
@@ -74,9 +43,16 @@ ENDCLASS.
 
 CLASS ltcl_serial_batch_switch IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = lcl_zabapgit_double=>create( ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    CREATE OBJECT mo_config_guard.
-    mo_config_guard->snapshot( ).
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
 
   METHOD teardown.
@@ -84,7 +60,6 @@ CLASS ltcl_serial_batch_switch IMPLEMENTATION.
     " class does not leak state into other test classes sharing the
     " no-URL fallback path.
     zcl_abapgit_ortec_git_switch=>set_serial_batch_active( abap_false ).
-    mo_config_guard->restore( ).
   ENDMETHOD.
 
   METHOD roundtrip_via_switch.
@@ -225,7 +200,7 @@ ENDCLASS.
 
 "! Session switches and per-repository flags not covered above. Every
 "! session switch is saved in setup and restored in teardown; persisted
-"! flags only use the dedicated test URL and are reset to OFF afterwards.
+"! flags only use the dedicated test URL and land in the ZABAPGIT double.
 CLASS ltcl_session_switches DEFINITION FOR TESTING
   RISK LEVEL HARMLESS
   DURATION SHORT FINAL.
@@ -237,8 +212,10 @@ CLASS ltcl_session_switches DEFINITION FOR TESTING
     DATA mv_avoid_timeout TYPE abap_bool.
     DATA mv_fdt0 TYPE abap_bool.
     DATA mv_ssfo TYPE abap_bool.
-    DATA mo_config_guard TYPE REF TO ltc_ortec_config_guard.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
 
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS:
       setup,
       teardown,
@@ -258,13 +235,20 @@ ENDCLASS.
 
 CLASS ltcl_session_switches IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = lcl_zabapgit_double=>create( ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
+    gi_environment->clear_doubles( ).
     mv_bulk_exists = zcl_abapgit_ortec_git_switch=>is_bulk_exists_active( ).
     mv_avoid_timeout = zcl_abapgit_ortec_git_switch=>is_avoid_timeout_active( ).
     mv_fdt0 = zcl_abapgit_ortec_git_switch=>is_fdt0_cache_active( ).
     mv_ssfo = zcl_abapgit_ortec_git_switch=>is_ssfo_cache_active( ).
-    CREATE OBJECT mo_config_guard.
-    mo_config_guard->snapshot( ).
   ENDMETHOD.
 
   METHOD teardown.
@@ -272,7 +256,6 @@ CLASS ltcl_session_switches IMPLEMENTATION.
     zcl_abapgit_ortec_git_switch=>set_avoid_timeout_active( mv_avoid_timeout ).
     zcl_abapgit_ortec_git_switch=>set_fdt0_cache_active( mv_fdt0 ).
     zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( mv_ssfo ).
-    mo_config_guard->restore( ).
   ENDMETHOD.
 
   METHOD bulk_exists_roundtrip.
@@ -358,9 +341,8 @@ ENDCLASS.
 
 "! Persistence failures inside the switch wrappers (fault injected via
 "! gv_test_fail_persist): getters must degrade to OFF, setters must
-"! swallow the error. The fault is raised before any persistence access,
-"! so no live ZABAPGIT row is read or written; the config guard is kept
-"! as a safety net anyway.
+"! swallow the error. The fault is raised before any persistence access;
+"! the reference reads without the fault go to the ZABAPGIT double.
 CLASS ltcl_persist_failures DEFINITION FOR TESTING
   RISK LEVEL HARMLESS
   DURATION SHORT FINAL.
@@ -368,8 +350,10 @@ CLASS ltcl_persist_failures DEFINITION FOR TESTING
   PRIVATE SECTION.
     CONSTANTS c_url TYPE string VALUE 'https://test-git-switch-batch-a.example.com/repo.git'.
 
-    DATA mo_config_guard TYPE REF TO ltc_ortec_config_guard.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
 
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS:
       setup,
       teardown,
@@ -381,15 +365,21 @@ ENDCLASS.
 
 CLASS ltcl_persist_failures IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = lcl_zabapgit_double=>create( ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    CREATE OBJECT mo_config_guard.
-    mo_config_guard->snapshot( ).
+    gi_environment->clear_doubles( ).
     zcl_abapgit_ortec_git_switch=>gv_test_fail_persist = abap_true.
   ENDMETHOD.
 
   METHOD teardown.
     zcl_abapgit_ortec_git_switch=>gv_test_fail_persist = abap_false.
-    mo_config_guard->restore( ).
   ENDMETHOD.
 
   METHOD getters_degrade_to_off.
