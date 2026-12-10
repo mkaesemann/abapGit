@@ -1092,6 +1092,7 @@ CLASS zcl_abapgit_ortec_pack_stream IMPLEMENTATION.
     DATA lt_batch          TYPE zif_abapgit_definitions=>ty_objects_tt.
     DATA lx_abapgit        TYPE REF TO zcx_abapgit_exception.
     DATA lx_ortec          TYPE REF TO zcx_abapgit_ortec_git.
+    DATA lx_range          TYPE REF TO cx_sy_range_out_of_bounds.
 
     lv_pack_id = build_pack_id( iv_repo_key ).
     ev_pack_id = lv_pack_id.
@@ -1099,7 +1100,9 @@ CLASS zcl_abapgit_ortec_pack_stream IMPLEMENTATION.
     TRY.
         lv_data = iv_data.
 
-        IF xstrlen( lv_data ) < 12.
+        " 12-byte header plus the 20-byte trailer SHA1: anything shorter
+        " would make the trailer length below negative
+        IF xstrlen( lv_data ) < 32.
           zcx_abapgit_ortec_git=>raise( 'Streaming pack too short' ).
         ENDIF.
         IF lv_data(4) <> c_pack_start.
@@ -1295,6 +1298,13 @@ CLASS zcl_abapgit_ortec_pack_stream IMPLEMENTATION.
         COMMIT WORK.
         CLEAR rt_meta.
         RAISE EXCEPTION lx_ortec.
+      CATCH cx_sy_range_out_of_bounds INTO lx_range.
+        " A pack that ends inside an object (truncated transfer, wrong
+        " object count) must not dump: clean up like any other decode error
+        cleanup_incomplete( iv_repo_key = iv_repo_key iv_pack_id = lv_pack_id ).
+        COMMIT WORK.
+        CLEAR rt_meta.
+        zcx_abapgit_ortec_git=>raise( |Streaming pack truncated: { lx_range->get_text( ) }| ).
     ENDTRY.
   ENDMETHOD.
 ENDCLASS.

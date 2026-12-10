@@ -1690,26 +1690,42 @@ CLASS ltcl_pack_stream_units IMPLEMENTATION.
     DATA lv_data TYPE xstring.
     DATA lv_tail TYPE xstring.
 
+    " Room for the 20-byte trailer SHA1 every pack ends with
+    lv_tail = '0000000000000000000000000000000000000000'.
+
     lv_data = '0102'.
     cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*too short*' ).
 
+    " A complete header without the trailer used to compute a negative
+    " trailer length and dump with CX_SY_RANGE_OUT_OF_BOUNDS
+    lv_data = '5041434B0000000200000000'.
+    cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*too short*' ).
+
     lv_data = '000000000000000200000000'.
+    CONCATENATE lv_data lv_tail INTO lv_data IN BYTE MODE.
     cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*header mismatch*' ).
 
     lv_data = '5041434B0000000300000000'.
+    CONCATENATE lv_data lv_tail INTO lv_data IN BYTE MODE.
     cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*version mismatch*' ).
 
     " One blob object whose zlib header is neither 789C nor 7801.
-    lv_data = '5041434B0000000200000001340000000000000000'.
+    lv_data = '5041434B000000020000000134'.
+    CONCATENATE lv_data lv_tail INTO lv_data IN BYTE MODE.
     cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*unexpected zlib header*' ).
 
-    " OFS_DELTA whose base-offset varint is truncated: a zcx_abapgit_exception
-    " from the varint reader must be converted.
-    lv_data = '5041434B00000002000000016680'.
-    lv_tail = '0000000000000000'.
+    " Object of the unknown type 0: a zcx_abapgit_exception from the type
+    " reader must be converted.
+    lv_data = '5041434B000000020000000105'.
     CONCATENATE lv_data lv_tail INTO lv_data IN BYTE MODE.
-    lv_data = lv_data(14).
-    cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*truncated*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*unknown git pack type*' ).
+
+    " REF_DELTA whose 20-byte base SHA1 is cut off by the end of the pack:
+    " the out-of-bounds access must be converted instead of dumping.
+    lv_data = '5041434B00000002000000017F'.
+    CONCATENATE lv_data lv_tail INTO lv_data IN BYTE MODE.
+    lv_data = lv_data(32).
+    cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*Streaming pack truncated*' ).
   ENDMETHOD.
 
   METHOD decode_streaming_ofs_pack.
