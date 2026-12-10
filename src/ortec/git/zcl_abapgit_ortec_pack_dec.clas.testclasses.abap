@@ -770,14 +770,24 @@ CLASS ltcl_pack_dec_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHOR
         ref_d  TYPE i VALUE 7,
       END OF c_bits.
 
+    DATA mv_avoid_timeout TYPE abap_bool.
+
     METHODS setup.
     METHODS teardown.
     METHODS cleanup.
-    "! Appends one pack entry: object header, optional prefix (delta base), zlib stream, Adler-32
+    "! Resets the decoder's test seams to their production defaults
+    METHODS reset_seams.
+    "! Appends one pack entry: object header, optional prefix (delta base), zlib stream, Adler-32.
+    "! Optional overrides: DEFLATE stream (default kernel-compressed), zlib header (default 789C),
+    "! declared size (default payload length) and Adler-32 (default checksum of the payload).
     METHODS add_entry
       IMPORTING iv_type    TYPE i
                 iv_prefix  TYPE xstring OPTIONAL
                 iv_payload TYPE xstring
+                iv_deflate TYPE xstring OPTIONAL
+                iv_zlib    TYPE xstring OPTIONAL
+                iv_size    TYPE i DEFAULT -1
+                iv_adler   TYPE xstring OPTIONAL
       CHANGING  cv_body    TYPE xstring
       RAISING   cx_static_check.
     "! Pack header + body + SHA1 trailer
@@ -833,17 +843,50 @@ CLASS ltcl_pack_dec_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHOR
     METHODS bad_nlen_uses_abap_inflate FOR TESTING RAISING cx_static_check.
     "! a checkpoint without surviving temp rows only decodes the remaining objects
     METHODS resume_checkpoint_no_rows FOR TESTING RAISING cx_static_check.
+    "! Legacy decode (opt6 off, opt1 off): kernel 789C stream found by recompressing, foreign
+    "! 789C and 7801 streams inflated in ABAP; redispatch interval 0 runs the timeout check
+    METHODS legacy_decode_paths FOR TESTING RAISING cx_static_check.
+    "! Legacy decode with the Adler-32 scan (opt1 on) for foreign 789C and kernel 7801 streams
+    METHODS legacy_adler_scan_paths FOR TESTING RAISING cx_static_check.
+    "! Adler-32 scan without a hit falls back to the ABAP inflate, which rejects the checksum
+    METHODS legacy_scan_miss_raises FOR TESTING RAISING cx_static_check.
+    "! Declared object size differs from the kernel-inflated length on both legacy paths
+    METHODS legacy_length_mismatch FOR TESTING RAISING cx_static_check.
+    METHODS commits_only_needs_opt6 FOR TESTING RAISING cx_static_check.
+    "! A failing pack UUID aborts before a session exists and leaves nothing behind
+    METHODS uuid_failure_cleans_up FOR TESTING RAISING cx_static_check.
+    "! A failing pack index write is tolerated (index is only used for resume)
+    METHODS store_idx_failure_ignored FOR TESTING RAISING cx_static_check.
+    "! The exponential back-off wait is capped at 2 seconds
+    METHODS lock_wait_capped FOR TESTING RAISING cx_static_check.
+    "! the pure ABAP inflate consumes nothing from empty input: must raise
+    METHODS zlib_empty_input_raises FOR TESTING RAISING cx_static_check.
+    METHODS zlib_end_too_short FOR TESTING RAISING cx_static_check.
+    "! A tiny computed input slice is raised to the 256 byte minimum
+    METHODS kernel_min_input_slice FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 
 CLASS ltcl_pack_dec_cov IMPLEMENTATION.
 
   METHOD setup.
+    mv_avoid_timeout = zcl_abapgit_ortec_git_switch=>is_avoid_timeout_active( ).
+    reset_seams( ).
     cleanup( ).
   ENDMETHOD.
 
   METHOD teardown.
     ROLLBACK WORK. "#EC CI_ROLLBACK
+    reset_seams( ).
+    zcl_abapgit_ortec_git_switch=>set_avoid_timeout_active( mv_avoid_timeout ).
     cleanup( ).
+  ENDMETHOD.
+
+  METHOD reset_seams.
+    zcl_abapgit_ortec_pack_dec=>gv_opt6_stream_decompress = zcl_abapgit_ortec_pack_dec=>c_opt6_stream_decompress.
+    zcl_abapgit_ortec_pack_dec=>gv_opt1_kernel_adler_scan = zcl_abapgit_ortec_pack_dec=>c_opt1_kernel_adler_scan.
+    zcl_abapgit_ortec_pack_dec=>gv_redispatch_interval_s  = zcl_abapgit_ortec_pack_dec=>c_redispatch_interval.
+    zcl_abapgit_ortec_pack_dec=>gv_test_fail_uuid         = abap_false.
+    zcl_abapgit_ortec_pack_dec=>gv_test_fail_store_idx    = abap_false.
   ENDMETHOD.
 
   METHOD cleanup.
@@ -862,10 +905,13 @@ CLASS ltcl_pack_dec_cov IMPLEMENTATION.
     DATA lv_rest       TYPE i.
     DATA lv_size       TYPE i.
     DATA lv_compressed TYPE xstring.
-    DATA lv_adler      TYPE zif_abapgit_git_definitions=>ty_adler32.
-    DATA lv_zlib       TYPE x LENGTH 2 VALUE '789C'.
+    DATA lv_adler      TYPE xstring.
+    DATA lv_zlib       TYPE xstring VALUE '789C'.
 
     lv_size = xstrlen( iv_payload ).
+    IF iv_size >= 0.
+      lv_size = iv_size.
+    ENDIF.
     lv_rest = lv_size DIV 16.
     lv_int = iv_type * 16 + lv_size MOD 16.
     IF lv_rest > 0.
@@ -883,8 +929,19 @@ CLASS ltcl_pack_dec_cov IMPLEMENTATION.
       CONCATENATE cv_body lv_byte INTO cv_body IN BYTE MODE.
     ENDWHILE.
 
-    cl_abap_gzip=>compress_binary( EXPORTING raw_in = iv_payload IMPORTING gzip_out = lv_compressed ).
-    lv_adler = zcl_abapgit_hash=>adler32( iv_payload ).
+    IF iv_deflate IS SUPPLIED.
+      lv_compressed = iv_deflate.
+    ELSE.
+      cl_abap_gzip=>compress_binary( EXPORTING raw_in = iv_payload IMPORTING gzip_out = lv_compressed ).
+    ENDIF.
+    IF iv_zlib IS SUPPLIED.
+      lv_zlib = iv_zlib.
+    ENDIF.
+    IF iv_adler IS SUPPLIED.
+      lv_adler = iv_adler.
+    ELSE.
+      lv_adler = zcl_abapgit_hash=>adler32( iv_payload ).
+    ENDIF.
     CONCATENATE cv_body iv_prefix lv_zlib lv_compressed lv_adler INTO cv_body IN BYTE MODE.
   ENDMETHOD.
 
@@ -1422,6 +1479,250 @@ CLASS ltcl_pack_dec_cov IMPLEMENTATION.
     lt_res = zcl_abapgit_ortec_pack_dec=>resume_decode( mc_repo ).
     cl_abap_unit_assert=>assert_equals( act = lines( lt_res ) exp = 1 ).
     cl_abap_unit_assert=>assert_equals( act = lt_res[ 1 ]-sha1 exp = zcl_abapgit_hash=>sha1_blob( '42424242' ) ).
+  ENDMETHOD.
+
+  METHOD legacy_decode_paths.
+    DATA lv_body TYPE xstring.
+    DATA lt_res  TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    zcl_abapgit_ortec_pack_dec=>gv_opt6_stream_decompress = abap_false.
+    zcl_abapgit_ortec_pack_dec=>gv_opt1_kernel_adler_scan = abap_false.
+    " every object passes the timeout check; TH_REDISPATCH itself stays off in tests
+    zcl_abapgit_ortec_pack_dec=>gv_redispatch_interval_s = 0.
+    zcl_abapgit_ortec_git_switch=>set_avoid_timeout_active( abap_false ).
+
+    add_entry( EXPORTING iv_type = c_bits-blob iv_payload = '41414141' CHANGING cv_body = lv_body ).
+    add_entry( EXPORTING iv_type    = c_bits-blob
+                         iv_payload = '42424242'
+                         iv_deflate = stored_deflate( '42424242' )
+               CHANGING  cv_body    = lv_body ).
+    add_entry( EXPORTING iv_type    = c_bits-blob
+                         iv_payload = '43434343'
+                         iv_zlib    = '7801'
+               CHANGING  cv_body    = lv_body ).
+
+    lt_res = zcl_abapgit_ortec_pack_dec=>decode_and_persist(
+      iv_data     = finish_pack( iv_count = 3 iv_body = lv_body )
+      iv_repo_key = mc_repo ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_res ) exp = 3 ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '41414141' ) ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '42424242' ) ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '43434343' ) ) ).
+  ENDMETHOD.
+
+  METHOD legacy_adler_scan_paths.
+    DATA lv_body TYPE xstring.
+    DATA lt_res  TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    zcl_abapgit_ortec_pack_dec=>gv_opt6_stream_decompress = abap_false.
+    zcl_abapgit_ortec_pack_dec=>gv_opt1_kernel_adler_scan = abap_true.
+
+    add_entry( EXPORTING iv_type    = c_bits-blob
+                         iv_payload = '42424242'
+                         iv_deflate = stored_deflate( '42424242' )
+               CHANGING  cv_body    = lv_body ).
+    add_entry( EXPORTING iv_type    = c_bits-blob
+                         iv_payload = '43434343'
+                         iv_zlib    = '7801'
+               CHANGING  cv_body    = lv_body ).
+
+    lt_res = zcl_abapgit_ortec_pack_dec=>decode_and_persist(
+      iv_data     = finish_pack( iv_count = 2 iv_body = lv_body )
+      iv_repo_key = mc_repo ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_res ) exp = 2 ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '42424242' ) ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '43434343' ) ) ).
+  ENDMETHOD.
+
+  METHOD legacy_scan_miss_raises.
+    DATA lv_body TYPE xstring.
+
+    zcl_abapgit_ortec_pack_dec=>gv_opt6_stream_decompress = abap_false.
+    zcl_abapgit_ortec_pack_dec=>gv_opt1_kernel_adler_scan = abap_true.
+
+    add_entry( EXPORTING iv_type    = c_bits-blob
+                         iv_payload = '42424242'
+                         iv_deflate = stored_deflate( '42424242' )
+                         iv_adler   = '00000000'
+               CHANGING  cv_body    = lv_body ).
+    assert_decode_raises( iv_pack = finish_pack( iv_count = 1 iv_body = lv_body )
+                          iv_msg  = 'foreign 789C stream with a wrong checksum' ).
+
+    CLEAR lv_body.
+    add_entry( EXPORTING iv_type    = c_bits-blob
+                         iv_payload = '43434343'
+                         iv_zlib    = '7801'
+                         iv_adler   = '00000000'
+               CHANGING  cv_body    = lv_body ).
+    assert_decode_raises( iv_pack = finish_pack( iv_count = 1 iv_body = lv_body )
+                          iv_msg  = '7801 stream with a wrong checksum' ).
+  ENDMETHOD.
+
+  METHOD legacy_length_mismatch.
+    DATA lv_body TYPE xstring.
+
+    zcl_abapgit_ortec_pack_dec=>gv_opt6_stream_decompress = abap_false.
+    zcl_abapgit_ortec_pack_dec=>gv_opt1_kernel_adler_scan = abap_false.
+
+    add_entry( EXPORTING iv_type = c_bits-blob iv_payload = '41414141' iv_size = 5
+               CHANGING  cv_body = lv_body ).
+    assert_decode_raises( iv_pack = finish_pack( iv_count = 1 iv_body = lv_body )
+                          iv_msg  = '789C size mismatch' ).
+
+    zcl_abapgit_ortec_pack_dec=>gv_opt1_kernel_adler_scan = abap_true.
+    CLEAR lv_body.
+    add_entry( EXPORTING iv_type = c_bits-blob iv_payload = '43434343' iv_zlib = '7801' iv_size = 5
+               CHANGING  cv_body = lv_body ).
+    assert_decode_raises( iv_pack = finish_pack( iv_count = 1 iv_body = lv_body )
+                          iv_msg  = '7801 size mismatch' ).
+  ENDMETHOD.
+
+  METHOD commits_only_needs_opt6.
+    zcl_abapgit_ortec_pack_dec=>gv_opt6_stream_decompress = abap_false.
+    TRY.
+        zcl_abapgit_ortec_pack_dec=>decode_commits_only( finish_pack( iv_count = 0 iv_body = VALUE #( ) ) ).
+        cl_abap_unit_assert=>fail( 'decode_commits_only without opt6 must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( ) exp = '*opt6*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD uuid_failure_cleans_up.
+    DATA lv_pack  TYPE xstring.
+    DATA lv_count TYPE i.
+
+    zcl_abapgit_ortec_pack_dec=>gv_test_fail_uuid = abap_true.
+    delta_pack( IMPORTING ev_pack = lv_pack ).
+    assert_decode_raises( iv_pack = lv_pack iv_msg = 'pack UUID failure' ).
+    SELECT COUNT(*) FROM zaog_fetch_sess INTO lv_count WHERE repo_key = mc_repo.
+    cl_abap_unit_assert=>assert_equals( act = lv_count exp = 0 msg = 'no session was created' ).
+    SELECT COUNT(*) FROM zaog_pack_meta INTO lv_count WHERE repo_key = mc_repo.
+    cl_abap_unit_assert=>assert_equals( act = lv_count exp = 0 ).
+  ENDMETHOD.
+
+  METHOD store_idx_failure_ignored.
+    DATA lv_pack  TYPE xstring.
+    DATA lt_res   TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lt_obj   TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lv_count TYPE i.
+
+    zcl_abapgit_ortec_pack_dec=>gv_test_fail_store_idx = abap_true.
+
+    " raw decode, index flushed (and failing) after every object
+    delta_pack( IMPORTING ev_pack = lv_pack ).
+    lt_res = zcl_abapgit_ortec_pack_dec=>decode_and_persist(
+      iv_data            = lv_pack
+      iv_repo_key        = mc_repo
+      iv_commit_interval = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_res ) exp = 4 ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '4141414121' ) ) ).
+
+    " pre-decoded objects: periodic and final index flush both fail
+    lt_obj = VALUE #( ( type = zif_abapgit_git_definitions=>c_type-blob data = '31' index = 1
+                        sha1 = zcl_abapgit_hash=>sha1_blob( '31' ) )
+                      ( type = zif_abapgit_git_definitions=>c_type-blob data = '32' index = 2
+                        sha1 = zcl_abapgit_hash=>sha1_blob( '32' ) ) ).
+    zcl_abapgit_ortec_pack_dec=>persist_objects(
+      iv_repo_key        = mc_repo
+      iv_pack_id         = mc_pack
+      iv_session_id      = mc_sess
+      iv_commit_interval = 1
+      it_objects         = lt_obj ).
+    zcl_abapgit_ortec_pack_dec=>persist_objects(
+      iv_repo_key   = mc_repo
+      iv_pack_id    = mc_pack
+      iv_session_id = mc_sess
+      it_objects    = lt_obj ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists(
+      iv_repo_key = mc_repo iv_sha1 = zcl_abapgit_hash=>sha1_blob( '32' ) ) ).
+    SELECT COUNT(*) FROM zaog_pack_idx INTO lv_count WHERE repo_key = mc_repo AND pack_id = mc_pack.
+    cl_abap_unit_assert=>assert_equals( act = lv_count exp = 0 msg = 'index writes were suppressed' ).
+  ENDMETHOD.
+
+  METHOD lock_wait_capped.
+    DATA lv_lock TYPE zcl_abapgit_ortec_pack_dec=>ty_session_id.
+
+    lv_lock = mc_repo.
+    CALL FUNCTION 'ENQUEUE_EZAOG_REPO_LOCK'
+      EXPORTING
+        mode_zaog_fetch_sess = 'X'
+        session_id           = lv_lock
+        _scope               = '2'
+      EXCEPTIONS
+        OTHERS               = 1.
+    cl_abap_unit_assert=>assert_subrc( msg = 'test lock not set' ).
+    TRY.
+        " 3000 ms base wait is capped to 2 s for the single attempt
+        zcl_abapgit_ortec_pack_dec=>acquire_repo_lock(
+          iv_repo_key     = mc_repo
+          iv_max_attempts = 1
+          iv_base_wait_ms = 3000 ).
+        cl_abap_unit_assert=>fail( 'a held lock must time out' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+    CALL FUNCTION 'DEQUEUE_EZAOG_REPO_LOCK'
+      EXPORTING
+        mode_zaog_fetch_sess = 'X'
+        session_id           = lv_lock
+        _scope               = '2'.
+  ENDMETHOD.
+
+  METHOD zlib_empty_input_raises.
+    DATA lv_data TYPE xstring.
+    DATA lv_out  TYPE xstring.
+
+    TRY.
+        zcl_abapgit_ortec_pack_dec=>zlib_decompress( CHANGING cv_data = lv_data cv_decompressed = lv_out ).
+        cl_abap_unit_assert=>fail( 'empty input must raise' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD zlib_end_too_short.
+    DATA lv_input TYPE xstring.
+    DATA lv_empty TYPE xstring.
+
+    lv_input = '0300'.
+    cl_abap_unit_assert=>assert_equals(
+      exp = -1
+      act = zcl_abapgit_ortec_pack_dec=>find_zlib_end( iv_data         = lv_input
+                                                       iv_decompressed = lv_empty ) ).
+  ENDMETHOD.
+
+  METHOD kernel_min_input_slice.
+    DATA lv_plain      TYPE xstring.
+    DATA lv_compressed TYPE xstring.
+    DATA lv_adler      TYPE zif_abapgit_git_definitions=>ty_adler32.
+    DATA lv_pad        TYPE xstring.
+    DATA lv_input      TYPE xstring.
+    DATA lv_out        TYPE xstring.
+    DATA lv_len        TYPE i.
+
+    lv_plain = zcl_abapgit_convert=>string_to_xstring_utf8( repeat( val = `A` occ = 2000 ) ).
+    cl_abap_gzip=>compress_binary( EXPORTING raw_in = lv_plain IMPORTING gzip_out = lv_compressed ).
+    lv_adler = zcl_abapgit_hash=>adler32( lv_plain ).
+    lv_pad = zcl_abapgit_convert=>string_to_xstring_utf8( repeat( val = `Z` occ = 300 ) ).
+    CONCATENATE lv_compressed lv_adler lv_pad INTO lv_input IN BYTE MODE.
+
+    " a negative expected length makes the computed slice smaller than 256 bytes
+    zcl_abapgit_ortec_pack_dec=>stream_decompress_kernel(
+      EXPORTING
+        iv_data           = lv_input
+        iv_expected_len   = -4000
+      IMPORTING
+        ev_decompressed   = lv_out
+        ev_compressed_len = lv_len ).
+    cl_abap_unit_assert=>assert_equals( act = lv_out exp = lv_plain ).
+    cl_abap_unit_assert=>assert_equals( act = lv_len exp = xstrlen( lv_compressed ) ).
   ENDMETHOD.
 
 ENDCLASS.

@@ -1,5 +1,6 @@
 CLASS ltcl_obj_index_cov DEFINITION DEFERRED.
-CLASS zcl_abapgit_ortec_obj_index DEFINITION LOCAL FRIENDS ltcl_obj_index ltcl_obj_index_cov.
+CLASS ltcl_obj_index_r2 DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_obj_index DEFINITION LOCAL FRIENDS ltcl_obj_index ltcl_obj_index_cov ltcl_obj_index_r2.
 
 CLASS ltcl_obj_index DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
@@ -2061,6 +2062,586 @@ CLASS ltcl_obj_index_cov IMPLEMENTATION.
       CATCH zcx_abapgit_exception.
         " expected
     ENDTRY.
+  ENDMETHOD.
+
+ENDCLASS.
+
+"! Round-2 branch coverage: edge-shaped trees (empty tree, directory entry
+"! pointing to a blob, unmappable package file, overlong path), commits
+"! without a tree or with a malformed header, in-loop write flushes via the
+"! chunk-size seams, RELAXED strictness, coverage write failures, empty
+"! filters and the DEVC path filter on the rebuild retry path.
+"! Uses its own repository key and removes all of its rows in setup/teardown.
+CLASS ltcl_obj_index_r2 DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_OIXR2'.
+    CONSTANTS mc_devclass TYPE devclass VALUE '$PACK'.
+    CONSTANTS mc_bogus TYPE zif_abapgit_git_definitions=>ty_sha1
+      VALUE '2222222222222222222222222222222222222222'.
+
+    DATA mo_dot TYPE REF TO zcl_abapgit_dot_abapgit.
+    DATA mv_context TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    METHODS setup RAISING cx_static_check.
+    METHODS teardown.
+    METHODS cleanup.
+    METHODS reset_seams.
+
+    METHODS put
+      IMPORTING iv_type        TYPE zif_abapgit_git_definitions=>ty_type
+                iv_data        TYPE xstring
+      RETURNING VALUE(rv_sha1) TYPE zif_abapgit_git_definitions=>ty_sha1
+      RAISING   cx_static_check.
+    METHODS put_tree
+      IMPORTING it_nodes       TYPE zcl_abapgit_git_pack=>ty_nodes_tt
+      RETURNING VALUE(rv_sha1) TYPE zif_abapgit_git_definitions=>ty_sha1
+      RAISING   cx_static_check.
+    METHODS put_commit
+      IMPORTING iv_tree        TYPE zif_abapgit_git_definitions=>ty_sha1
+      RETURNING VALUE(rv_sha1) TYPE zif_abapgit_git_definitions=>ty_sha1
+      RAISING   cx_static_check.
+    METHODS put_raw_commit
+      IMPORTING iv_text        TYPE string
+      RETURNING VALUE(rv_sha1) TYPE zif_abapgit_git_definitions=>ty_sha1
+      RAISING   cx_static_check.
+    METHODS simple_graph
+      RETURNING VALUE(rv_commit) TYPE zif_abapgit_git_definitions=>ty_sha1
+      RAISING   cx_static_check.
+    METHODS edge_graph
+      RETURNING VALUE(rv_commit) TYPE zif_abapgit_git_definitions=>ty_sha1
+      RAISING   cx_static_check.
+    METHODS add_cover
+      IMPORTING iv_commit TYPE zif_abapgit_git_definitions=>ty_sha1
+                iv_type   TYPE tadir-object
+                iv_name   TYPE csequence
+                iv_status TYPE zaog_obj_cover-resolution_status.
+    METHODS add_pidx
+      IMPORTING iv_commit TYPE zif_abapgit_git_definitions=>ty_sha1
+                iv_type   TYPE tadir-object
+                iv_name   TYPE csequence
+                iv_path   TYPE string
+                iv_file   TYPE string
+      RAISING   cx_static_check.
+    METHODS count_cover
+      IMPORTING iv_commit       TYPE zif_abapgit_git_definitions=>ty_sha1
+      RETURNING VALUE(rv_count) TYPE i.
+
+    "! RELAXED strictness trusts any ready row of the commit and context
+    METHODS relaxed_mode_trusts_any_row FOR TESTING RAISING cx_static_check.
+    "! rebuild over edge entries, flushing every row inside the walk loop
+    METHODS rebuild_edge_graph_flushes FOR TESTING RAISING cx_static_check.
+    "! filtered walk over edge entries, flushing every row inside the walk loop
+    METHODS walk_edge_graph_flushes FOR TESTING RAISING cx_static_check.
+    "! a commit without a tree line is rejected by both walks
+    METHODS commit_without_tree_raises FOR TESTING RAISING cx_static_check.
+    "! a malformed commit header raises a non-abapGit exception that both
+    "! walks convert into zcx_abapgit_exception
+    METHODS malformed_commit_converted FOR TESTING RAISING cx_static_check.
+    "! coverage write failures never fail a walk nor replace its exception
+    METHODS walk_cov_write_failures FOR TESTING RAISING cx_static_check.
+    METHODS walk_empty_filter FOR TESTING RAISING cx_static_check.
+    METHODS coverage_empty_filter FOR TESTING RAISING cx_static_check.
+    "! only RESOLVED_NO_FILES facts: no rows, no files, no store access
+    METHODS files_no_rows_after_coverage FOR TESTING RAISING cx_static_check.
+    "! stale rows force the rebuild retry; a subpackage DEVC row outside the
+    "! requested package path is dropped there as well
+    METHODS files_rebuild_drops_subpackage FOR TESTING RAISING cx_static_check.
+    "! stale rows force the rebuild retry; DEVC filter without any DEVC row
+    METHODS files_rebuild_no_devc_rows FOR TESTING RAISING cx_static_check.
+    "! stale rows force the rebuild retry; no DEVC filter at all
+    METHODS files_rebuild_without_devc FOR TESTING RAISING cx_static_check.
+    "! a ready COMPLETE index serves the files without consulting coverage
+    METHODS files_from_ready_index FOR TESTING RAISING cx_static_check.
+ENDCLASS.
+
+CLASS ltcl_obj_index_r2 IMPLEMENTATION.
+
+  METHOD setup.
+    reset_seams( ).
+    cleanup( ).
+    mo_dot = zcl_abapgit_dot_abapgit=>build_default( ).
+    mv_context = zcl_abapgit_ortec_obj_cover=>compute_context_hash(
+      iv_devclass = mc_devclass
+      io_dot      = mo_dot ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    reset_seams( ).
+    cleanup( ).
+  ENDMETHOD.
+
+  METHOD reset_seams.
+    zcl_abapgit_ortec_obj_index=>gv_strictness_mode = zcl_abapgit_ortec_git_switch=>cs_absent_strictness-mode.
+    zcl_abapgit_ortec_obj_index=>gv_index_write_chunk_size = zcl_abapgit_ortec_obj_index=>c_index_write_chunk_size.
+    zcl_abapgit_ortec_obj_index=>gv_filter_chunk_size = zcl_abapgit_ortec_obj_cover=>c_filter_chunk_size.
+    zcl_abapgit_ortec_obj_index=>gv_test_fail_cov_write = abap_false.
+  ENDMETHOD.
+
+  METHOD cleanup.
+    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+    DELETE FROM zaog_obj_index WHERE repo_key = mc_repo.
+    DELETE FROM zaog_obj_pidx WHERE repo_key = mc_repo.
+    DELETE FROM zaog_obj_cover WHERE repo_key = mc_repo.
+    DELETE FROM zaog_commit_hist WHERE repo_key = mc_repo.
+    COMMIT WORK.
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+  ENDMETHOD.
+
+  METHOD put.
+    rv_sha1 = zcl_abapgit_hash=>sha1( iv_type = iv_type
+                                      iv_data = iv_data ).
+    zcl_abapgit_ortec_obj_store=>store_object(
+      iv_repo_key = mc_repo
+      iv_sha1     = rv_sha1
+      iv_type     = iv_type
+      iv_data     = iv_data ).
+  ENDMETHOD.
+
+  METHOD put_tree.
+    rv_sha1 = put( iv_type = zif_abapgit_git_definitions=>c_type-tree
+                   iv_data = zcl_abapgit_git_pack=>encode_tree( it_nodes ) ).
+  ENDMETHOD.
+
+  METHOD put_commit.
+    DATA ls_commit TYPE zcl_abapgit_git_pack=>ty_commit.
+
+    ls_commit-tree      = iv_tree.
+    ls_commit-author    = 'Test <test@example.com> 0 +0000'.
+    ls_commit-committer = 'Test <test@example.com> 0 +0000'.
+    ls_commit-body      = 'round 2'.
+    rv_sha1 = put( iv_type = zif_abapgit_git_definitions=>c_type-commit
+                   iv_data = zcl_abapgit_git_pack=>encode_commit( ls_commit ) ).
+  ENDMETHOD.
+
+  METHOD put_raw_commit.
+    rv_sha1 = put( iv_type = zif_abapgit_git_definitions=>c_type-commit
+                   iv_data = zcl_abapgit_convert=>string_to_xstring_utf8( iv_text ) ).
+  ENDMETHOD.
+
+  METHOD simple_graph.
+    DATA lt_nodes TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+
+    DATA(lv_blob) = put( iv_type = zif_abapgit_git_definitions=>c_type-blob
+                         iv_data = '48656C6C6F' ).
+    lt_nodes = VALUE #( ( chmod = zif_abapgit_git_definitions=>c_chmod-file
+                          name  = 'zprog.prog.abap'
+                          sha1  = lv_blob ) ).
+    DATA(lv_src) = put_tree( lt_nodes ).
+    lt_nodes = VALUE #( ( chmod = zif_abapgit_git_definitions=>c_chmod-dir
+                          name  = 'src'
+                          sha1  = lv_src ) ).
+    rv_commit = put_commit( put_tree( lt_nodes ) ).
+  ENDMETHOD.
+
+  METHOD edge_graph.
+    " /src/ holds two mapped files, a package file with an unexpected name
+    " (file_to_object raises), an empty subtree and a subtree whose only
+    " entry is a directory pointing to a blob (no tree data at the next
+    " level). A sibling of /src/ with a 260 character name holds a mapped
+    " file whose path exceeds 255 characters.
+    DATA lt_nodes TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA lt_empty TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+
+    DATA(lv_blob_1) = put( iv_type = zif_abapgit_git_definitions=>c_type-blob
+                           iv_data = '48656C6C6F' ).
+    DATA(lv_blob_2) = put( iv_type = zif_abapgit_git_definitions=>c_type-blob
+                           iv_data = '576F726C64' ).
+
+    DATA(lv_empty) = put_tree( lt_empty ).
+
+    lt_nodes = VALUE #( ( chmod = zif_abapgit_git_definitions=>c_chmod-dir name = 'x' sha1 = lv_blob_1 ) ).
+    DATA(lv_deep) = put_tree( lt_nodes ).
+
+    lt_nodes = VALUE #( ( chmod = zif_abapgit_git_definitions=>c_chmod-file name = 'zlong.prog.abap' sha1 = lv_blob_1 ) ).
+    DATA(lv_long) = put_tree( lt_nodes ).
+
+    lt_nodes = VALUE #(
+      ( chmod = zif_abapgit_git_definitions=>c_chmod-file name = 'other.devc.xml'   sha1 = lv_blob_2 )
+      ( chmod = zif_abapgit_git_definitions=>c_chmod-dir  name = 'deep'             sha1 = lv_deep )
+      ( chmod = zif_abapgit_git_definitions=>c_chmod-dir  name = 'empty'            sha1 = lv_empty )
+      ( chmod = zif_abapgit_git_definitions=>c_chmod-file name = 'zprog.prog.abap'  sha1 = lv_blob_1 )
+      ( chmod = zif_abapgit_git_definitions=>c_chmod-file name = 'zprog2.prog.abap' sha1 = lv_blob_2 ) ).
+    DATA(lv_src) = put_tree( lt_nodes ).
+
+    lt_nodes = VALUE #(
+      ( chmod = zif_abapgit_git_definitions=>c_chmod-dir name = repeat( val = 'l' occ = 260 ) sha1 = lv_long )
+      ( chmod = zif_abapgit_git_definitions=>c_chmod-dir name = 'src' sha1 = lv_src ) ).
+    rv_commit = put_commit( put_tree( lt_nodes ) ).
+  ENDMETHOD.
+
+  METHOD add_cover.
+    DATA ls_cover TYPE zaog_obj_cover.
+
+    ls_cover-repo_key          = mc_repo.
+    ls_cover-commit_sha1       = iv_commit.
+    ls_cover-obj_type          = iv_type.
+    ls_cover-obj_name          = iv_name.
+    ls_cover-context_hash      = mv_context.
+    ls_cover-resolution_status = iv_status.
+    GET TIME STAMP FIELD ls_cover-resolved_at.
+    MODIFY zaog_obj_cover FROM ls_cover.
+  ENDMETHOD.
+
+  METHOD add_pidx.
+    DATA ls_pidx TYPE zaog_obj_pidx.
+
+    ls_pidx-repo_key     = mc_repo.
+    ls_pidx-commit_sha1  = iv_commit.
+    ls_pidx-obj_type     = iv_type.
+    ls_pidx-obj_name     = iv_name.
+    ls_pidx-context_hash = mv_context.
+    ls_pidx-path_hash    = zcl_abapgit_hash=>sha1_string( |{ iv_path }{ iv_file }| ).
+    ls_pidx-file_path    = iv_path.
+    ls_pidx-file_name    = iv_file.
+    ls_pidx-blob_sha1    = mc_bogus.
+    ls_pidx-idx_status   = 'R'.
+    MODIFY zaog_obj_pidx FROM ls_pidx.
+  ENDMETHOD.
+
+  METHOD count_cover.
+    SELECT COUNT(*) FROM zaog_obj_cover INTO @rv_count
+      WHERE repo_key = @mc_repo AND commit_sha1 = @iv_commit.
+  ENDMETHOD.
+
+  METHOD relaxed_mode_trusts_any_row.
+    DATA ls_row TYPE zaog_obj_index.
+
+    ls_row-repo_key     = mc_repo.
+    ls_row-commit_sha1  = mc_bogus.
+    ls_row-obj_type     = 'PROG'.
+    ls_row-obj_name     = 'ZPROG'.
+    ls_row-path_hash    = mc_bogus.
+    ls_row-idx_status   = 'R'.
+    ls_row-context_hash = mv_context.
+    MODIFY zaog_obj_index FROM ls_row.
+
+    cl_abap_unit_assert=>assert_false(
+      act = zcl_abapgit_ortec_obj_index=>is_index_ready(
+        iv_repo_key = mc_repo iv_commit = mc_bogus iv_context_hash = mv_context )
+      msg = 'STRICT: a data row without the marker is not ready' ).
+
+    zcl_abapgit_ortec_obj_index=>gv_strictness_mode = zcl_abapgit_ortec_git_switch=>cs_absent_strictness-mode_relaxed.
+    cl_abap_unit_assert=>assert_true(
+      act = zcl_abapgit_ortec_obj_index=>is_index_ready(
+        iv_repo_key = mc_repo iv_commit = mc_bogus iv_context_hash = mv_context )
+      msg = 'RELAXED: any ready row of the commit and context counts' ).
+    cl_abap_unit_assert=>assert_false(
+      act = zcl_abapgit_ortec_obj_index=>is_index_ready(
+        iv_repo_key = mc_repo iv_commit = mc_bogus iv_context_hash = '3333333333333333333333333333333333333333' )
+      msg = 'RELAXED still binds the context' ).
+  ENDMETHOD.
+
+  METHOD rebuild_edge_graph_flushes.
+    DATA(lv_commit) = edge_graph( ).
+    zcl_abapgit_ortec_obj_index=>gv_index_write_chunk_size = 1.
+
+    zcl_abapgit_ortec_obj_index=>rebuild_index(
+      iv_repo_key = mc_repo iv_commit = lv_commit io_dot = mo_dot
+      iv_devclass = mc_devclass iv_context_hash = mv_context ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_index=>is_index_ready(
+      iv_repo_key = mc_repo iv_commit = lv_commit iv_context_hash = mv_context ) ).
+
+    SELECT obj_name FROM zaog_obj_index INTO TABLE @DATA(lt_names)
+      WHERE repo_key = @mc_repo AND commit_sha1 = @lv_commit AND obj_type <> '$IDX'
+      ORDER BY obj_name.
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_names ) exp = 2
+      msg = 'Only the two mapped files with short paths are indexed, each flushed in the loop' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_names[ 1 ] exp = 'ZPROG' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_names[ 2 ] exp = 'ZPROG2' ).
+  ENDMETHOD.
+
+  METHOD walk_edge_graph_flushes.
+    DATA(lv_commit) = edge_graph( ).
+    zcl_abapgit_ortec_obj_index=>gv_filter_chunk_size = 1.
+
+    zcl_abapgit_ortec_obj_index=>walk_filtered(
+      iv_repo_key     = mc_repo
+      iv_commit       = lv_commit
+      io_dot          = mo_dot
+      iv_devclass     = mc_devclass
+      it_filter       = VALUE #( ( object = 'PROG' obj_name = 'ZPROG' )
+                                 ( object = 'PROG' obj_name = 'ZPROG2' )
+                                 ( object = 'PROG' obj_name = 'ZLONG' ) )
+      iv_context_hash = mv_context ).
+
+    SELECT obj_name FROM zaog_obj_pidx INTO TABLE @DATA(lt_names)
+      WHERE repo_key = @mc_repo AND commit_sha1 = @lv_commit
+      ORDER BY obj_name.
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_names ) exp = 2
+      msg = 'The overlong path is skipped; both short-path rows are flushed in the loop' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_names[ 1 ] exp = 'ZPROG' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_names[ 2 ] exp = 'ZPROG2' ).
+    cl_abap_unit_assert=>assert_equals( act = count_cover( lv_commit ) exp = 3
+      msg = 'Every requested object gets a coverage fact' ).
+  ENDMETHOD.
+
+  METHOD commit_without_tree_raises.
+    DATA(lv_commit) = put_raw_commit(
+      |author Test <test@example.com> 0 +0000{ cl_abap_char_utilities=>newline }| &&
+      |committer Test <test@example.com> 0 +0000{ cl_abap_char_utilities=>newline }| &&
+      |{ cl_abap_char_utilities=>newline }no tree| ).
+
+    TRY.
+        zcl_abapgit_ortec_obj_index=>rebuild_index(
+          iv_repo_key = mc_repo iv_commit = lv_commit io_dot = mo_dot
+          iv_devclass = mc_devclass iv_context_hash = mv_context ).
+        cl_abap_unit_assert=>fail( 'rebuild_index must reject a commit without tree' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+
+    TRY.
+        zcl_abapgit_ortec_obj_index=>walk_filtered(
+          iv_repo_key     = mc_repo
+          iv_commit       = lv_commit
+          io_dot          = mo_dot
+          iv_devclass     = mc_devclass
+          it_filter       = VALUE #( ( object = 'PROG' obj_name = 'ZPROG' ) )
+          iv_context_hash = mv_context ).
+        cl_abap_unit_assert=>fail( 'walk_filtered must reject a commit without tree' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = count_cover( lv_commit ) exp = 1
+      msg = 'The failed walk records one M row' ).
+  ENDMETHOD.
+
+  METHOD malformed_commit_converted.
+    " "tree" without a SHA1: decode_commit reads beyond the line end and
+    " raises CX_SY_RANGE_OUT_OF_BOUNDS, which the CATCH cx_root branches convert.
+    DATA(lv_commit) = put_raw_commit(
+      |tree{ cl_abap_char_utilities=>newline }| &&
+      |committer Test <test@example.com> 0 +0000{ cl_abap_char_utilities=>newline }| ).
+
+    TRY.
+        zcl_abapgit_ortec_obj_index=>rebuild_index(
+          iv_repo_key = mc_repo iv_commit = lv_commit io_dot = mo_dot
+          iv_devclass = mc_devclass iv_context_hash = mv_context ).
+        cl_abap_unit_assert=>fail( 'rebuild_index must convert the runtime error' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+
+    TRY.
+        zcl_abapgit_ortec_obj_index=>walk_filtered(
+          iv_repo_key     = mc_repo
+          iv_commit       = lv_commit
+          io_dot          = mo_dot
+          iv_devclass     = mc_devclass
+          it_filter       = VALUE #( ( object = 'PROG' obj_name = 'ZPROG' ) )
+          iv_context_hash = mv_context ).
+        cl_abap_unit_assert=>fail( 'walk_filtered must convert the runtime error' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = count_cover( lv_commit ) exp = 0
+      msg = 'An unexpected error is not recorded as missing local data' ).
+  ENDMETHOD.
+
+  METHOD walk_cov_write_failures.
+    DATA(lv_commit) = simple_graph( ).
+    zcl_abapgit_ortec_obj_index=>gv_test_fail_cov_write = abap_true.
+
+    zcl_abapgit_ortec_obj_index=>walk_filtered(
+      iv_repo_key     = mc_repo
+      iv_commit       = lv_commit
+      io_dot          = mo_dot
+      iv_devclass     = mc_devclass
+      it_filter       = VALUE #( ( object = 'PROG' obj_name = 'ZPROG' ) )
+      iv_context_hash = mv_context ).
+
+    SELECT COUNT(*) FROM zaog_obj_pidx INTO @DATA(lv_pidx)
+      WHERE repo_key = @mc_repo AND commit_sha1 = @lv_commit.
+    cl_abap_unit_assert=>assert_equals( act = lv_pidx exp = 1
+      msg = 'The walk result is kept although the coverage write failed' ).
+    cl_abap_unit_assert=>assert_equals( act = count_cover( lv_commit ) exp = 0 ).
+
+    TRY.
+        zcl_abapgit_ortec_obj_index=>walk_filtered(
+          iv_repo_key     = mc_repo
+          iv_commit       = mc_bogus
+          io_dot          = mo_dot
+          iv_devclass     = mc_devclass
+          it_filter       = VALUE #( ( object = 'PROG' obj_name = 'ZPROG' ) )
+          iv_context_hash = mv_context ).
+        cl_abap_unit_assert=>fail( 'The original walk error must still be raised' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( ) exp = '*' && mc_bogus && '*' ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = count_cover( mc_bogus ) exp = 0
+      msg = 'A failing M row write is swallowed' ).
+  ENDMETHOD.
+
+  METHOD walk_empty_filter.
+    DATA lt_empty TYPE zif_abapgit_definitions=>ty_tadir_tt.
+
+    DATA(lv_commit) = simple_graph( ).
+    zcl_abapgit_ortec_obj_index=>walk_filtered(
+      iv_repo_key     = mc_repo
+      iv_commit       = lv_commit
+      io_dot          = mo_dot
+      iv_devclass     = mc_devclass
+      it_filter       = lt_empty
+      iv_context_hash = mv_context ).
+    SELECT COUNT(*) FROM zaog_obj_pidx INTO @DATA(lv_pidx) WHERE repo_key = @mc_repo.
+    cl_abap_unit_assert=>assert_equals( act = lv_pidx exp = 0 ).
+    cl_abap_unit_assert=>assert_equals( act = count_cover( lv_commit ) exp = 0 ).
+
+    TRY.
+        zcl_abapgit_ortec_obj_index=>walk_filtered(
+          iv_repo_key     = mc_repo
+          iv_commit       = mc_bogus
+          io_dot          = mo_dot
+          iv_devclass     = mc_devclass
+          it_filter       = lt_empty
+          iv_context_hash = mv_context ).
+        cl_abap_unit_assert=>fail( 'A missing commit must raise even without filter' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = count_cover( mc_bogus ) exp = 0 ).
+  ENDMETHOD.
+
+  METHOD coverage_empty_filter.
+    DATA lt_empty TYPE zif_abapgit_definitions=>ty_tadir_tt.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_obj_index=>ensure_filtered_coverage(
+      iv_repo_key     = mc_repo
+      iv_commit       = mc_bogus
+      io_dot          = mo_dot
+      iv_devclass     = mc_devclass
+      it_filter       = lt_empty
+      iv_context_hash = mv_context ) ).
+  ENDMETHOD.
+
+  METHOD files_no_rows_after_coverage.
+    add_cover( iv_commit = mc_bogus iv_type = 'PROG' iv_name = 'ZNONE'
+               iv_status = zcl_abapgit_ortec_obj_cover=>cs_resolution-resolved_no_files ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_obj_index=>get_files_for_filter(
+      iv_repo_key   = mc_repo
+      iv_commit     = mc_bogus
+      ii_obj_filter = NEW zcl_abapgit_object_filter_obj( it_filter = VALUE #( ( object = 'PROG' obj_name = 'ZNONE' ) ) )
+      io_dot        = mo_dot
+      iv_devclass   = mc_devclass ) ).
+  ENDMETHOD.
+
+  METHOD files_rebuild_drops_subpackage.
+    DATA lt_nodes TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA lv_sub_pkg TYPE devclass.
+
+    lv_sub_pkg = |{ mc_devclass }_A|.
+
+    DATA(lv_blob_1) = put( iv_type = zif_abapgit_git_definitions=>c_type-blob
+                           iv_data = '48656C6C6F' ).
+    DATA(lv_blob_2) = put( iv_type = zif_abapgit_git_definitions=>c_type-blob
+                           iv_data = '576F726C64' ).
+    lt_nodes = VALUE #( ( chmod = zif_abapgit_git_definitions=>c_chmod-file name = 'package.devc.xml' sha1 = lv_blob_2 ) ).
+    DATA(lv_sub) = put_tree( lt_nodes ).
+    lt_nodes = VALUE #(
+      ( chmod = zif_abapgit_git_definitions=>c_chmod-dir  name = 'a'                sha1 = lv_sub )
+      ( chmod = zif_abapgit_git_definitions=>c_chmod-file name = 'package.devc.xml' sha1 = lv_blob_2 )
+      ( chmod = zif_abapgit_git_definitions=>c_chmod-file name = 'zprog.prog.abap'  sha1 = lv_blob_1 ) ).
+    DATA(lv_src) = put_tree( lt_nodes ).
+    lt_nodes = VALUE #( ( chmod = zif_abapgit_git_definitions=>c_chmod-dir name = 'src' sha1 = lv_src ) ).
+    DATA(lv_commit) = put_commit( put_tree( lt_nodes ) ).
+
+    " Warm coverage whose partial rows point to a blob that is not stored.
+    add_cover( iv_commit = lv_commit iv_type = 'PROG' iv_name = 'ZPROG'
+               iv_status = zcl_abapgit_ortec_obj_cover=>cs_resolution-found ).
+    add_cover( iv_commit = lv_commit iv_type = 'DEVC' iv_name = mc_devclass
+               iv_status = zcl_abapgit_ortec_obj_cover=>cs_resolution-found ).
+    add_cover( iv_commit = lv_commit iv_type = 'DEVC' iv_name = lv_sub_pkg
+               iv_status = zcl_abapgit_ortec_obj_cover=>cs_resolution-found ).
+    add_pidx( iv_commit = lv_commit iv_type = 'PROG' iv_name = 'ZPROG'
+              iv_path = '/src/' iv_file = 'zprog.prog.abap' ).
+    add_pidx( iv_commit = lv_commit iv_type = 'DEVC' iv_name = mc_devclass
+              iv_path = '/src/' iv_file = 'package.devc.xml' ).
+
+    DATA(lt_files) = zcl_abapgit_ortec_obj_index=>get_files_for_filter(
+      iv_repo_key   = mc_repo
+      iv_commit     = lv_commit
+      ii_obj_filter = NEW zcl_abapgit_object_filter_obj( it_filter = VALUE #(
+                        ( object = 'PROG' obj_name = 'ZPROG' )
+                        ( object = 'DEVC' obj_name = mc_devclass )
+                        ( object = 'DEVC' obj_name = lv_sub_pkg ) ) )
+      io_dot        = mo_dot
+      iv_devclass   = mc_devclass ).
+
+    cl_abap_unit_assert=>assert_true(
+      act = zcl_abapgit_ortec_obj_index=>is_index_ready(
+        iv_repo_key = mc_repo iv_commit = lv_commit iv_context_hash = mv_context )
+      msg = 'The stale rows must have forced a COMPLETE rebuild' ).
+    cl_abap_unit_assert=>assert_table_contains(
+      line  = VALUE zif_abapgit_git_definitions=>ty_file(
+        path = '/src/' filename = 'zprog.prog.abap' sha1 = lv_blob_1 data = '48656C6C6F' )
+      table = lt_files ).
+    cl_abap_unit_assert=>assert_table_not_contains(
+      line  = VALUE zif_abapgit_git_definitions=>ty_file(
+        path = '/src/a/' filename = 'package.devc.xml' sha1 = lv_blob_2 data = '576F726C64' )
+      table = lt_files
+      msg   = 'A subpackage DEVC row outside the requested package path must be dropped' ).
+  ENDMETHOD.
+
+  METHOD files_rebuild_no_devc_rows.
+    DATA(lv_commit) = simple_graph( ).
+
+    add_cover( iv_commit = lv_commit iv_type = 'PROG' iv_name = 'ZPROG'
+               iv_status = zcl_abapgit_ortec_obj_cover=>cs_resolution-found ).
+    add_cover( iv_commit = lv_commit iv_type = 'DEVC' iv_name = mc_devclass
+               iv_status = zcl_abapgit_ortec_obj_cover=>cs_resolution-resolved_no_files ).
+    add_pidx( iv_commit = lv_commit iv_type = 'PROG' iv_name = 'ZPROG'
+              iv_path = '/src/' iv_file = 'zprog.prog.abap' ).
+
+    DATA(lt_files) = zcl_abapgit_ortec_obj_index=>get_files_for_filter(
+      iv_repo_key   = mc_repo
+      iv_commit     = lv_commit
+      ii_obj_filter = NEW zcl_abapgit_object_filter_obj( it_filter = VALUE #(
+                        ( object = 'PROG' obj_name = 'ZPROG' )
+                        ( object = 'DEVC' obj_name = mc_devclass ) ) )
+      io_dot        = mo_dot
+      iv_devclass   = mc_devclass ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_files ) exp = 1
+      msg = 'The graph has no package file; only the program is served after the rebuild' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_files[ 1 ]-filename exp = 'zprog.prog.abap' ).
+  ENDMETHOD.
+
+  METHOD files_rebuild_without_devc.
+    DATA(lv_commit) = simple_graph( ).
+
+    add_cover( iv_commit = lv_commit iv_type = 'PROG' iv_name = 'ZPROG'
+               iv_status = zcl_abapgit_ortec_obj_cover=>cs_resolution-found ).
+    add_pidx( iv_commit = lv_commit iv_type = 'PROG' iv_name = 'ZPROG'
+              iv_path = '/src/' iv_file = 'zprog.prog.abap' ).
+
+    DATA(lt_files) = zcl_abapgit_ortec_obj_index=>get_files_for_filter(
+      iv_repo_key   = mc_repo
+      iv_commit     = lv_commit
+      ii_obj_filter = NEW zcl_abapgit_object_filter_obj( it_filter = VALUE #( ( object = 'PROG' obj_name = 'ZPROG' ) ) )
+      io_dot        = mo_dot
+      iv_devclass   = mc_devclass ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_files ) exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = lt_files[ 1 ]-data exp = CONV xstring( '48656C6C6F' ) ).
+    cl_abap_unit_assert=>assert_true(
+      act = zcl_abapgit_ortec_obj_index=>is_index_ready(
+        iv_repo_key = mc_repo iv_commit = lv_commit iv_context_hash = mv_context ) ).
+  ENDMETHOD.
+
+  METHOD files_from_ready_index.
+    DATA(lv_commit) = simple_graph( ).
+    zcl_abapgit_ortec_obj_index=>rebuild_index(
+      iv_repo_key = mc_repo iv_commit = lv_commit io_dot = mo_dot
+      iv_devclass = mc_devclass iv_context_hash = mv_context ).
+
+    DATA(lt_files) = zcl_abapgit_ortec_obj_index=>get_files_for_filter(
+      iv_repo_key   = mc_repo
+      iv_commit     = lv_commit
+      ii_obj_filter = NEW zcl_abapgit_object_filter_obj( it_filter = VALUE #( ( object = 'PROG' obj_name = 'ZPROG' ) ) )
+      io_dot        = mo_dot
+      iv_devclass   = mc_devclass ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_files ) exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = lt_files[ 1 ]-filename exp = 'zprog.prog.abap' ).
+    cl_abap_unit_assert=>assert_equals( act = count_cover( lv_commit ) exp = 0
+      msg = 'The warm COMPLETE path neither walks nor writes coverage' ).
   ENDMETHOD.
 
 ENDCLASS.

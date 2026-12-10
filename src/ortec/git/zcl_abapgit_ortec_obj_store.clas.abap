@@ -335,6 +335,9 @@ CLASS zcl_abapgit_ortec_obj_store DEFINITION
     "! re-summing the table.
     CLASS-DATA gv_cache_bytes TYPE int8.
 
+    "! Test seam: report a failed MODIFY in store_object (set by local tests only)
+    CLASS-DATA gv_test_fail_store TYPE abap_bool.
+
     CONSTANTS c_select_package_size TYPE i VALUE 1000.
     "! Hard upper bound on MT_CACHE payload bytes. When a CACHE_PUT would
     "! exceed it the cache is evicted first - bounds peak memory on a large
@@ -391,7 +394,7 @@ CLASS zcl_abapgit_ortec_obj_store IMPLEMENTATION.
     ls_row-created_at = get_timestamp( ).
     ls_row-status     = iv_status.
     MODIFY zaog_obj_store FROM ls_row.
-    IF sy-subrc <> 0.
+    IF sy-subrc <> 0 OR gv_test_fail_store = abap_true.
       zcx_abapgit_ortec_git=>raise( |Failed to store object { iv_sha1 }| ).
     ENDIF.
     " Stores only ADD content-addressed objects, so warm read-cache entries
@@ -791,10 +794,8 @@ CLASS zcl_abapgit_ortec_obj_store IMPLEMENTATION.
 
     APPEND ls_commit_object TO rt_objects.
     INSERT ls_commit_object-sha1 INTO TABLE lt_seen_objects.
-
-    IF ls_commit-tree IS INITIAL.
-      zcx_abapgit_ortec_git=>raise( |Commit { iv_commit } has no tree| ).
-    ENDIF.
+    " ls_commit-tree is never initial here: decode_commit raises for a
+    " commit without tree, which is mapped to 'could not be decoded' above.
 
     APPEND ls_commit-tree TO lt_current_trees.
     INSERT ls_commit-tree INTO TABLE lt_seen_trees.
@@ -906,10 +907,8 @@ CLASS zcl_abapgit_ortec_obj_store IMPLEMENTATION.
     ENDTRY.
 
     APPEND ls_commit_object-sha1 TO rt_sha1s.
-
-    IF ls_commit-tree IS INITIAL.
-      zcx_abapgit_ortec_git=>raise( |Commit { iv_commit } has no tree| ).
-    ENDIF.
+    " ls_commit-tree is never initial here: decode_commit raises for a
+    " commit without tree, which is mapped to 'could not be decoded' above.
 
     APPEND ls_commit-tree TO lt_current_trees.
     INSERT ls_commit-tree INTO TABLE lt_seen_trees.
@@ -1007,10 +1006,8 @@ CLASS zcl_abapgit_ortec_obj_store IMPLEMENTATION.
       CATCH zcx_abapgit_exception.
         zcx_abapgit_ortec_git=>raise( |Commit { iv_commit } could not be decoded| ).
     ENDTRY.
-
-    IF ls_commit-tree IS INITIAL.
-      zcx_abapgit_ortec_git=>raise( |Commit { iv_commit } has no tree| ).
-    ENDIF.
+    " ls_commit-tree is never initial here: decode_commit raises for a
+    " commit without tree, which is mapped to 'could not be decoded' above.
 
     APPEND ls_commit-tree TO lt_current_trees.
     INSERT ls_commit-tree INTO TABLE lt_seen_trees.
@@ -1091,10 +1088,8 @@ CLASS zcl_abapgit_ortec_obj_store IMPLEMENTATION.
       CATCH zcx_abapgit_exception.
         zcx_abapgit_ortec_git=>raise( |Commit { iv_commit } could not be decoded| ).
     ENDTRY.
-
-    IF ls_commit-tree IS INITIAL.
-      zcx_abapgit_ortec_git=>raise( |Commit { iv_commit } has no tree| ).
-    ENDIF.
+    " ls_commit-tree is never initial here: decode_commit raises for a
+    " commit without tree, which is mapped to 'could not be decoded' above.
 
     APPEND ls_commit-tree TO lt_current_trees.
     INSERT ls_commit-tree INTO TABLE lt_seen_trees.
@@ -1214,7 +1209,7 @@ CLASS zcl_abapgit_ortec_obj_store IMPLEMENTATION.
     " Decode raw bytes to string (UTF-8 / ASCII commit header)
     TRY.
         lv_text = cl_abap_codepage=>convert_from( source   = lv_data
-                                                  codepage = '4110' ). " UTF-8
+                                                  codepage = `UTF-8` ).
       CATCH cx_parameter_invalid_range cx_sy_conversion_codepage.
         RETURN. " Commit data not valid UTF-8 — cannot parse parents
     ENDTRY.
@@ -1223,7 +1218,7 @@ CLASS zcl_abapgit_ortec_obj_store IMPLEMENTATION.
       IF lv_line IS INITIAL.
         EXIT. " End of commit header
       ENDIF.
-      IF strlen( lv_line ) >= 47 AND lv_line(7) = 'parent '.
+      IF strlen( lv_line ) >= 47 AND lv_line(7) = `parent `.
         lv_sha1 = lv_line+7(40).
         APPEND lv_sha1 TO rt_parents.
       ENDIF.

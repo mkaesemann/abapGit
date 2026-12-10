@@ -201,6 +201,22 @@ CLASS zcl_abapgit_ortec_pack_dec DEFINITION
   PRIVATE SECTION.
     CLASS-DATA gv_resume_branch TYPE string.
     CLASS-DATA gv_resume_deepen TYPE i.
+    "! Test seams, initialised from the constants above and only ever changed by the
+    "! local test classes: decode path switches, redispatch interval and fault
+    "! injection for the CATCH blocks of the pack UUID and the pack index writes.
+    CLASS-DATA gv_opt6_stream_decompress TYPE abap_bool VALUE c_opt6_stream_decompress.
+    CLASS-DATA gv_opt1_kernel_adler_scan TYPE abap_bool VALUE c_opt1_kernel_adler_scan.
+    CLASS-DATA gv_redispatch_interval_s  TYPE i VALUE c_redispatch_interval.
+    CLASS-DATA gv_test_fail_uuid         TYPE abap_bool.
+    CLASS-DATA gv_test_fail_store_idx    TYPE abap_bool.
+
+    "! Test seam: raises when gv_test_fail_uuid is set (unit tests only)
+    CLASS-METHODS raise_if_test_fail_uuid
+      RAISING cx_uuid_error.
+
+    "! Test seam: raises when gv_test_fail_store_idx is set (unit tests only)
+    CLASS-METHODS raise_if_test_fail_store_idx
+      RAISING zcx_abapgit_ortec_git.
 
     "! Optimization #6 proper: kernel streaming inflate (CL_ABAP_UNGZIP_BINARY_STREAM).
     "! Raises when the kernel rejects the data; STREAM_DECOMPRESS then takes the slow fallback.
@@ -345,7 +361,7 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
     DATA lv_compressed_len TYPE i.
     DATA ls_object         TYPE zif_abapgit_definitions=>ty_object.
 
-    IF c_opt6_stream_decompress = abap_false.
+    IF gv_opt6_stream_decompress = abap_false.
       zcx_abapgit_exception=>raise( 'decode_commits_only requires kernel streaming support (opt6)' ).
     ENDIF.
 
@@ -455,6 +471,7 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
 
         " Generate a unique pack ID for this packfile
         TRY.
+            raise_if_test_fail_uuid( ).
             lv_pack_id = cl_system_uuid=>create_uuid_c32_static( ).
           CATCH cx_uuid_error.
             zcx_abapgit_exception=>raise( 'Failed to generate pack UUID' ).
@@ -769,6 +786,7 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
         MODIFY zaog_obj_store FROM TABLE lt_rows.
         CLEAR lt_rows.
         TRY.
+            raise_if_test_fail_store_idx( ).
             zcl_abapgit_ortec_pack_index=>store_entries(
                 iv_repo_key = iv_repo_key
                 iv_pack_id  = iv_pack_id
@@ -790,6 +808,7 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
     ENDIF.
     IF lt_idx IS NOT INITIAL.
       TRY.
+          raise_if_test_fail_store_idx( ).
           zcl_abapgit_ortec_pack_index=>store_entries(
               iv_repo_key = iv_repo_key
               iv_pack_id  = iv_pack_id
@@ -1081,7 +1100,7 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
       ENDIF.
       lv_data = lv_data+2.
 
-      IF c_opt6_stream_decompress = abap_true.
+      IF gv_opt6_stream_decompress = abap_true.
         " Optimization #6: kernel streaming decompress — works for all zlib headers.
         " Feeds raw DEFLATE bytes (after 2-byte zlib header) to the kernel stream
         " inflater which returns decompressed data + consumed byte count.
@@ -1123,7 +1142,7 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
 
             IF    xstrlen( lv_data )               <= lv_compressed_len
                OR lv_compressed(lv_compressed_len) <> lv_data(lv_compressed_len).
-              IF c_opt1_kernel_adler_scan = abap_true.
+              IF gv_opt1_kernel_adler_scan = abap_true.
                 " Opt #1 fallback: scan for Adler32 instead of pure-ABAP inflate
                 lv_adler_scan = zcl_abapgit_hash=>adler32( lv_decompressed ).
                 lv_scan_start = nmax( val1 = 1 val2 = lv_decompress_len / 1032 ).
@@ -1155,7 +1174,7 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
             ENDIF.
 
           WHEN c_zlib_hmm.
-            IF c_opt1_kernel_adler_scan = abap_true.
+            IF gv_opt1_kernel_adler_scan = abap_true.
               " Optimization #1: kernel decompress + Adler32 boundary scan.
               " cl_abap_gzip works for raw DEFLATE regardless of zlib header byte.
               " The only missing piece is consumed-length — recovered by scanning
@@ -1271,6 +1290,7 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
           CLEAR lt_obj_batch.
         ENDIF.
         TRY.
+            raise_if_test_fail_store_idx( ).
             zcl_abapgit_ortec_pack_index=>store_entries(
                 iv_repo_key = iv_repo_key
                 iv_pack_id  = iv_pack_id
@@ -1293,7 +1313,7 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
       lv_elapsed = cl_abap_tstmp=>subtract(
                        tstmp1 = lv_redispatch_now
                        tstmp2 = lv_last_redispatch ).
-      IF lv_elapsed >= c_redispatch_interval.
+      IF lv_elapsed >= gv_redispatch_interval_s.
         zcl_abapgit_ortec_git_switch=>avoid_timeout( ).
         lv_last_redispatch = lv_redispatch_now.
       ENDIF.
@@ -1770,6 +1790,18 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
     ENDTRY.
 
     ev_decompressed = lcl_ungzip_handler=>get_data( ).
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_uuid.
+    IF gv_test_fail_uuid = abap_true.
+      RAISE EXCEPTION TYPE cx_uuid_error.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_store_idx.
+    IF gv_test_fail_store_idx = abap_true.
+      zcx_abapgit_ortec_git=>raise( 'Simulated pack index write failure' ).
+    ENDIF.
   ENDMETHOD.
 ENDCLASS.
 

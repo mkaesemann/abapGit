@@ -1424,6 +1424,28 @@ CLASS ltcl_obj_store_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHO
     METHODS reads_require_repo_key FOR TESTING RAISING cx_static_check.
     "! the session cache is evicted when it would exceed its byte bound
     METHODS cache_put_evicts_at_limit FOR TESTING RAISING cx_static_check.
+    "! a commit that is not valid UTF-8 makes decode_commit raise in every walker
+    METHODS walkers_commit_not_utf8 FOR TESTING RAISING cx_static_check.
+    "! a commit whose root tree is empty: no nodes, no blobs
+    METHODS walkers_empty_root_tree FOR TESTING RAISING cx_static_check.
+    "! get_object with a blank SHA1 finds nothing (get_objects ignores blank keys)
+    METHODS get_object_blank_sha1 FOR TESTING RAISING cx_static_check.
+    "! a full package of objects without any delta base, then one with a base
+    METHODS dangling_chunk_without_bases FOR TESTING RAISING cx_static_check.
+    "! a full package of delta bases, none of them stored
+    METHODS dangling_chunk_bases_missing FOR TESTING RAISING cx_static_check.
+    "! a single object without pack index row has no delta base
+    METHODS dangling_single_without_base FOR TESTING RAISING cx_static_check.
+    "! full packages of SHA1s that are not stored at all
+    METHODS unknown_full_packages FOR TESTING RAISING cx_static_check.
+    "! get_all_objects on a repository without rows
+    METHODS all_objects_empty_repo FOR TESTING RAISING cx_static_check.
+    "! a failed MODIFY in store_object is reported as ORTEC git exception
+    METHODS store_object_failure FOR TESTING RAISING cx_static_check.
+    "! empty or blank-only input to get_available_objects reads nothing
+    METHODS available_empty_input FOR TESTING RAISING cx_static_check.
+    "! a stored commit without any data has no header and no parents
+    METHODS commit_parents_empty_data FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 
 CLASS ltcl_obj_store_cov IMPLEMENTATION.
@@ -1443,6 +1465,7 @@ CLASS ltcl_obj_store_cov IMPLEMENTATION.
     COMMIT WORK.
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
     zcl_abapgit_ortec_obj_store=>gv_read_object_rows_calls = 0.
+    zcl_abapgit_ortec_obj_store=>gv_test_fail_store = abap_false.
   ENDMETHOD.
 
   METHOD store.
@@ -1628,12 +1651,11 @@ CLASS ltcl_obj_store_cov IMPLEMENTATION.
       iv_parent  = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
       iv_parent2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' ).
 
-    " KNOWN DEFECT (reported, not fixed here): get_commit_parents passes the SAP
-    " code page number '4110' to cl_abap_codepage=>convert_from, which expects an
-    " IANA name ('UTF-8'); the conversion raises and the method returns no parents
-    " for every commit. The method has no callers. Expected once fixed: the two
-    " parents aaaa... and bbbb... in this order.
+    " merge commit: both parents in header order
     lt_parents = zcl_abapgit_ortec_obj_store=>get_commit_parents( iv_repo_key = mc_repo iv_sha1 = lv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_parents ) exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = lt_parents[ 1 ] exp = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_parents[ 2 ] exp = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' ).
 
     " root commit
     lv_commit = store_commit( lv_tree ).
@@ -2066,6 +2088,188 @@ CLASS ltcl_obj_store_cov IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_obj_store=>mt_cache ) exp = 1 ).
     cl_abap_unit_assert=>assert_false( act = zcl_abapgit_ortec_obj_store=>is_cache_valid( mc_repo )
                                        msg = 'evicted cache is no longer the full repo' ).
+  ENDMETHOD.
+
+  METHOD walkers_commit_not_utf8.
+    DATA lv_sha1 TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    lv_sha1 = store( iv_type = zif_abapgit_git_definitions=>c_type-commit iv_data = 'C328FF80' ).
+    assert_walkers_raise( iv_commit = lv_sha1 iv_msg = 'commit is not valid UTF-8' ).
+  ENDMETHOD.
+
+  METHOD walkers_empty_root_tree.
+    DATA lt_empty TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA lv_tree TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lv_commit TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    lv_tree = store_tree( lt_empty ).
+    lv_commit = store_commit( lv_tree ).
+
+    lt_objects = zcl_abapgit_ortec_obj_store=>get_reachable_objects( iv_repo_key = mc_repo iv_commit = lv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_objects ) exp = 2 msg = 'commit and empty tree' ).
+
+    lt_sha1s = zcl_abapgit_ortec_obj_store=>get_reachable_sha1s( iv_repo_key = mc_repo iv_commit = lv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_sha1s ) exp = 2 ).
+
+    lt_sha1s = zcl_abapgit_ortec_obj_store=>get_tip_blob_sha1s( iv_repo_key = mc_repo iv_commit = lv_commit ).
+    cl_abap_unit_assert=>assert_initial( lt_sha1s ).
+
+    zcl_abapgit_ortec_obj_store=>verify_tree_closure( iv_repo_key = mc_repo iv_commit = lv_commit ).
+  ENDMETHOD.
+
+  METHOD get_object_blank_sha1.
+    TRY.
+        zcl_abapgit_ortec_obj_store=>get_object( iv_repo_key = mc_repo iv_sha1 = space ).
+        cl_abap_unit_assert=>fail( 'a blank SHA1 is never found' ).
+      CATCH zcx_abapgit_ortec_git ##NO_HANDLER.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD dangling_chunk_without_bases.
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA ls_idx TYPE zaog_pack_idx.
+
+    " first package: 1000 READY objects without pack index rows (no bases)
+    lt_sha1s = insert_bulk( iv_status = 'R' iv_prefix = 'b' ).
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
+
+    " remainder: one delta object whose base is not stored
+    ls_idx-repo_key   = mc_repo.
+    ls_idx-pack_id    = 'PACKCOV'.
+    ls_idx-obj_index  = 1.
+    ls_idx-obj_sha1   = 'c000000000000000000000000000000000000009'.
+    ls_idx-delta_base = 'ffffffffffffffffffffffffffffffffffffffff'.
+    ls_idx-dec_status = 'D'.
+    INSERT zaog_pack_idx FROM ls_idx.
+    APPEND ls_idx-obj_sha1 TO lt_sha1s.
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
+  ENDMETHOD.
+
+  METHOD dangling_chunk_bases_missing.
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lt_idx TYPE STANDARD TABLE OF zaog_pack_idx WITH DEFAULT KEY.
+    DATA ls_idx TYPE zaog_pack_idx.
+    DATA lv_sha1 LIKE LINE OF lt_sha1s.
+    DATA lv_i TYPE i.
+
+    " 1000 objects, each a delta on its own base that is not stored: the
+    " full second-step package reads no rows at all
+    lt_sha1s = insert_bulk( iv_status = 'R' iv_prefix = 'b' ).
+    LOOP AT lt_sha1s INTO lv_sha1.
+      lv_i = sy-tabix.
+      CLEAR ls_idx.
+      ls_idx-repo_key   = mc_repo.
+      ls_idx-pack_id    = 'PACKCOV'.
+      ls_idx-obj_index  = lv_i.
+      ls_idx-obj_sha1   = lv_sha1.
+      ls_idx-delta_base = |e{ lv_i WIDTH = 39 ALIGN = RIGHT PAD = '0' }|.
+      ls_idx-dec_status = 'D'.
+      APPEND ls_idx TO lt_idx.
+    ENDLOOP.
+    INSERT zaog_pack_idx FROM TABLE lt_idx.
+
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
+  ENDMETHOD.
+
+  METHOD dangling_single_without_base.
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    APPEND store( iv_type = zif_abapgit_git_definitions=>c_type-blob iv_data = '12' ) TO lt_sha1s.
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_obj_store=>has_dangling_delta_base( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
+  ENDMETHOD.
+
+  METHOD unknown_full_packages.
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lv_i TYPE i.
+
+    DO mc_bulk TIMES.
+      lv_i = sy-index.
+      APPEND |f{ lv_i WIDTH = 39 ALIGN = RIGHT PAD = '0' }| TO lt_sha1s.
+    ENDDO.
+
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_obj_store=>get_available_objects( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lines( zcl_abapgit_ortec_obj_store=>get_missing_sha1s( iv_repo_key = mc_repo it_sha1s = lt_sha1s ) )
+      exp = mc_bulk ).
+    TRY.
+        zcl_abapgit_ortec_obj_store=>verify_ready_blobs( iv_repo_key = mc_repo it_sha1s = lt_sha1s ).
+        cl_abap_unit_assert=>fail( 'unknown blobs must raise' ).
+      CATCH zcx_abapgit_ortec_git ##NO_HANDLER.
+    ENDTRY.
+    TRY.
+        zcl_abapgit_ortec_obj_store=>get_staged_delta_objects( iv_repo_key = mc_repo it_sha1s = lt_sha1s ).
+        cl_abap_unit_assert=>fail( 'unknown staged objects must raise' ).
+      CATCH zcx_abapgit_ortec_git ##NO_HANDLER.
+    ENDTRY.
+    TRY.
+        zcl_abapgit_ortec_obj_store=>get_objects( iv_repo_key = mc_repo it_sha1s = lt_sha1s ).
+        cl_abap_unit_assert=>fail( 'unknown objects must raise' ).
+      CATCH zcx_abapgit_ortec_git ##NO_HANDLER.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD all_objects_empty_repo.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_obj_store=>get_all_objects( mc_repo ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>is_cache_valid( mc_repo ) ).
+  ENDMETHOD.
+
+  METHOD store_object_failure.
+    zcl_abapgit_ortec_obj_store=>gv_test_fail_store = abap_true.
+    TRY.
+        store( iv_type = zif_abapgit_git_definitions=>c_type-blob iv_data = '13' ).
+        zcl_abapgit_ortec_obj_store=>gv_test_fail_store = abap_false.
+        cl_abap_unit_assert=>fail( 'a failed MODIFY must raise' ).
+      CATCH zcx_abapgit_ortec_git ##NO_HANDLER.
+    ENDTRY.
+    zcl_abapgit_ortec_obj_store=>gv_test_fail_store = abap_false.
+  ENDMETHOD.
+
+  METHOD available_empty_input.
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA ls_entry TYPE zcl_abapgit_ortec_obj_store=>ty_cache_entry.
+
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_obj_store=>get_available_objects( iv_repo_key = mc_repo
+                                                          it_sha1s    = lt_sha1s ) ).
+    APPEND INITIAL LINE TO lt_sha1s.
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_obj_store=>get_available_objects( iv_repo_key = mc_repo
+                                                          it_sha1s    = lt_sha1s ) ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_obj_store=>gv_read_object_rows_calls
+                                        exp = 0 ).
+
+    " a cached staged ('D') entry is not ready: it must go to the DB read
+    ls_entry-repo_key = mc_repo.
+    ls_entry-obj_sha1 = 'd000000000000000000000000000000000000004'.
+    ls_entry-status   = 'D'.
+    INSERT ls_entry INTO TABLE zcl_abapgit_ortec_obj_store=>mt_cache.
+    CLEAR lt_sha1s.
+    APPEND ls_entry-obj_sha1 TO lt_sha1s.
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_obj_store=>get_available_objects( iv_repo_key = mc_repo
+                                                          it_sha1s    = lt_sha1s ) ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_obj_store=>gv_read_object_rows_calls
+                                        exp = 1 ).
+  ENDMETHOD.
+
+  METHOD commit_parents_empty_data.
+    DATA ls_row TYPE zaog_obj_store.
+
+    ls_row-repo_key = mc_repo.
+    ls_row-obj_sha1 = 'c000000000000000000000000000000000000003'.
+    ls_row-obj_type = zif_abapgit_git_definitions=>c_type-commit.
+    ls_row-status   = 'R'.
+    INSERT zaog_obj_store FROM ls_row.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_obj_store=>get_commit_parents(
+      iv_repo_key = mc_repo
+      iv_sha1     = ls_row-obj_sha1 ) ).
   ENDMETHOD.
 
 ENDCLASS.

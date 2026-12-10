@@ -47,6 +47,17 @@ CLASS zcl_abapgit_ortec_pack_store DEFINITION
 
   PROTECTED SECTION.
   PRIVATE SECTION.
+    "! Test seam: simulate a UUID generator failure in register_pack
+    CLASS-DATA gv_test_fail_uuid TYPE abap_bool.
+    "! Test seam: fixed pack id instead of a fresh UUID (provokes a duplicate key)
+    CLASS-DATA gv_test_pack_id TYPE ty_pack_id.
+    "! Test seam: simulate a raw pack DB write failure
+    CLASS-DATA gv_test_fail_db TYPE abap_bool.
+
+    CLASS-METHODS raise_if_test_fail_uuid
+      RAISING cx_uuid_error.
+    CLASS-METHODS raise_if_test_fail_db
+      RAISING zcx_abapgit_exception.
 ENDCLASS.
 
 
@@ -58,10 +69,14 @@ CLASS zcl_abapgit_ortec_pack_store IMPLEMENTATION.
     GET TIME STAMP FIELD lv_ts.
 
     TRY.
+        raise_if_test_fail_uuid( ).
         rv_pack_id = cl_system_uuid=>create_uuid_c32_static( ).
       CATCH cx_uuid_error.
         zcx_abapgit_ortec_git=>raise( |UUID generation failed| ).
     ENDTRY.
+    IF gv_test_pack_id IS NOT INITIAL.
+      rv_pack_id = gv_test_pack_id.
+    ENDIF.
 
     ls_meta-repo_key    = iv_repo_key.
     ls_meta-pack_id     = rv_pack_id.
@@ -94,6 +109,7 @@ CLASS zcl_abapgit_ortec_pack_store IMPLEMENTATION.
 
   METHOD store_raw_pack.
     TRY.
+        raise_if_test_fail_db( ).
         zcl_abapgit_ortec_pack_raw=>store(
           iv_repo_key = iv_repo_key
           iv_pack_id  = iv_pack_id
@@ -116,6 +132,18 @@ CLASS zcl_abapgit_ortec_pack_store IMPLEMENTATION.
   METHOD cleanup_repo.
     DELETE FROM zaog_pack_meta WHERE repo_key = iv_repo_key.
     zcl_abapgit_ortec_pack_raw=>delete_repo( iv_repo_key ).
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_uuid.
+    IF gv_test_fail_uuid = abap_true.
+      RAISE EXCEPTION TYPE cx_uuid_error.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_db.
+    IF gv_test_fail_db = abap_true.
+      zcx_abapgit_exception=>raise( |Simulated DB error| ).
+    ENDIF.
   ENDMETHOD.
 
 ENDCLASS.

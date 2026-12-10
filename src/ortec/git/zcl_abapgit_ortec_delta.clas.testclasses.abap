@@ -592,6 +592,14 @@ CLASS ltcl_delta_units DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT
     "! A REF_DELTA without a declared base SHA1 skips the bulk load (blank
     "! SHA1s are ignored) and fails in the final pass instead.
     METHODS blank_base_sha1_raises FOR TESTING RAISING cx_static_check.
+    "! The defensive identity check fires when the side index points the
+    "! found base at a row with a different SHA1.
+    METHODS ref_identity_mismatch_raises FOR TESTING RAISING cx_static_check.
+    "! An OFS base whose side-index tabix is outside ct_objects raises.
+    METHODS ofs_base_tabix_out_of_range FOR TESTING RAISING cx_static_check.
+    "! In an in-pack-only sweep, an OFS delta whose base is a not yet
+    "! resolvable REF_DELTA stays unresolved (no raise).
+    METHODS ofs_on_open_ref_waits FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 
 CLASS ltcl_delta_units IMPLEMENTATION.
@@ -1006,6 +1014,106 @@ CLASS ltcl_delta_units IMPLEMENTATION.
                            iv_pattern    = 'Delta base not found*' ).
     cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_delta=>gv_bulk_load_calls exp = 0 ).
     cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_delta=>gv_thin_fetch_calls exp = 1 ).
+  ENDMETHOD.
+
+  METHOD ref_identity_mismatch_raises.
+    DATA lt_objects  TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lt_by_index TYPE zcl_abapgit_ortec_delta=>ty_tabix_by_index_tt.
+    DATA lv_base_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    lv_base_sha = zcl_abapgit_hash=>sha1_blob( mc_hello ).
+    APPEND VALUE #( type  = zif_abapgit_git_definitions=>c_type-ref_d
+                    sha1  = lv_base_sha
+                    data  = '050690050121'
+                    index = 1 ) TO lt_objects.
+    APPEND VALUE #( type  = zif_abapgit_git_definitions=>c_type-blob
+                    sha1  = lv_base_sha
+                    data  = mc_hello
+                    index = 2 ) TO lt_objects.
+    APPEND VALUE #( type  = zif_abapgit_git_definitions=>c_type-blob
+                    sha1  = 'dddddddddddddddddddddddddddddddddddddddd'
+                    data  = mc_hello
+                    index = 3 ) TO lt_objects.
+    " Object 2 is found by SHA1, but its side-index entry points at row 3.
+    INSERT VALUE #( obj_index = 1 tabix = 1 ) INTO TABLE lt_by_index.
+    INSERT VALUE #( obj_index = 2 tabix = 3 ) INTO TABLE lt_by_index.
+
+    TRY.
+        zcl_abapgit_ortec_delta=>resolve_one(
+          EXPORTING
+            iv_tabix      = 1
+            iv_depth      = 1
+            it_offset_map = VALUE #( )
+            it_ofs_meta   = VALUE #( )
+            iv_repo_key   = mc_repo
+          CHANGING
+            ct_objects        = lt_objects
+            ct_tabix_by_index = lt_by_index ).
+        cl_abap_unit_assert=>fail( 'A base with a different identity must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp(
+          act = lx_error->get_text( )
+          exp = 'Delta base identity mismatch*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD ofs_base_tabix_out_of_range.
+    DATA lt_by_index TYPE zcl_abapgit_ortec_delta=>ty_tabix_by_index_tt.
+
+    blob_and_ofs( EXPORTING iv_delta      = '050690050121'
+                  IMPORTING et_objects    = DATA(lt_objects)
+                            et_offset_map = DATA(lt_offset_map) ).
+    INSERT VALUE #( obj_index = 1 tabix = 9 ) INTO TABLE lt_by_index.
+    INSERT VALUE #( obj_index = 2 tabix = 2 ) INTO TABLE lt_by_index.
+
+    TRY.
+        zcl_abapgit_ortec_delta=>resolve_one(
+          EXPORTING
+            iv_tabix      = 2
+            iv_depth      = 1
+            it_offset_map = lt_offset_map
+            it_ofs_meta   = VALUE #( ( obj_index = 2 base_offset = 0 ) )
+            iv_repo_key   = mc_repo
+          CHANGING
+            ct_objects        = lt_objects
+            ct_tabix_by_index = lt_by_index ).
+        cl_abap_unit_assert=>fail( 'A base row outside ct_objects must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp(
+          act = lx_error->get_text( )
+          exp = '*object index 1 not found*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD ofs_on_open_ref_waits.
+    DATA lt_objects  TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lt_by_index TYPE zcl_abapgit_ortec_delta=>ty_tabix_by_index_tt.
+
+    APPEND VALUE #( type  = zif_abapgit_git_definitions=>c_type-ref_d
+                    sha1  = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+                    data  = '050690050121'
+                    index = 1 ) TO lt_objects.
+    APPEND VALUE #( type  = zcl_abapgit_ortec_delta=>c_type_ofs_d
+                    data  = '050690050121'
+                    index = 2 ) TO lt_objects.
+    INSERT VALUE #( obj_index = 1 tabix = 1 ) INTO TABLE lt_by_index.
+    INSERT VALUE #( obj_index = 2 tabix = 2 ) INTO TABLE lt_by_index.
+
+    zcl_abapgit_ortec_delta=>resolve_one(
+      EXPORTING
+        iv_tabix            = 2
+        iv_depth            = 1
+        it_offset_map       = VALUE #( ( pack_offset = 0 obj_index = 1 ) ( pack_offset = 10 obj_index = 2 ) )
+        it_ofs_meta         = VALUE #( ( obj_index = 2 base_offset = 0 ) )
+        iv_repo_key         = mc_repo
+        iv_allow_thin_fetch = abap_false
+      CHANGING
+        ct_objects        = lt_objects
+        ct_tabix_by_index = lt_by_index ).
+
+    cl_abap_unit_assert=>assert_equals( act = lt_objects[ 2 ]-type exp = zcl_abapgit_ortec_delta=>c_type_ofs_d
+      msg = 'OFS entry must stay unresolved for a later sweep' ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_delta=>gv_thin_fetch_calls exp = 0 ).
   ENDMETHOD.
 
 ENDCLASS.

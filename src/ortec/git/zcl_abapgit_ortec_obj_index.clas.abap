@@ -131,6 +131,15 @@ CLASS zcl_abapgit_ortec_obj_index DEFINITION
     " review of measured DB round-trip/array-DML setup cost at 1000 rows.
     CONSTANTS c_index_write_chunk_size TYPE i VALUE 30000.
 
+    " Test seams: initialised with the productive constants; only the
+    " local test classes change them (and reset them in setup/teardown).
+    CLASS-DATA gv_strictness_mode TYPE string
+      VALUE zcl_abapgit_ortec_git_switch=>cs_absent_strictness-mode.
+    CLASS-DATA gv_index_write_chunk_size TYPE i VALUE c_index_write_chunk_size.
+    CLASS-DATA gv_filter_chunk_size TYPE i VALUE zcl_abapgit_ortec_obj_cover=>c_filter_chunk_size.
+    "! Test seam: simulate a coverage write failure in walk_filtered
+    CLASS-DATA gv_test_fail_cov_write TYPE abap_bool.
+
     TYPES:
       BEGIN OF ty_tree_work,
         tree_sha1 TYPE zif_abapgit_git_definitions=>ty_sha1,
@@ -247,6 +256,10 @@ CLASS zcl_abapgit_ortec_obj_index DEFINITION
         iv_current_remote TYPE zif_abapgit_git_definitions=>ty_sha1 OPTIONAL
       RAISING
         zcx_abapgit_exception.
+
+    CLASS-METHODS raise_if_test_fail_cov_write
+      RAISING
+        zcx_abapgit_ortec_git.
 ENDCLASS.
 
 
@@ -366,7 +379,7 @@ CLASS zcl_abapgit_ortec_obj_index IMPLEMENTATION.
   METHOD is_index_ready.
     DATA lv_dummy TYPE zaog_obj_index-path_hash.
 
-    IF zcl_abapgit_ortec_git_switch=>cs_absent_strictness-mode
+    IF gv_strictness_mode
         = zcl_abapgit_ortec_git_switch=>cs_absent_strictness-mode_relaxed.
       " RELAXED (benchmark-only, see cs_absent_strictness doc): trust the
       " first indexed row found for this commit. Does not distinguish a
@@ -750,7 +763,7 @@ CLASS zcl_abapgit_ortec_obj_index IMPLEMENTATION.
                   ls_row-context_hash = iv_context_hash.
                   APPEND ls_row TO lt_rows.
 
-                  IF lines( lt_rows ) >= c_index_write_chunk_size.
+                  IF lines( lt_rows ) >= gv_index_write_chunk_size.
                     MODIFY zaog_obj_index FROM TABLE lt_rows.
                     CLEAR lt_rows.
                   ENDIF.
@@ -999,7 +1012,7 @@ CLASS zcl_abapgit_ortec_obj_index IMPLEMENTATION.
                   INSERT VALUE ty_match_key( obj_type = ls_item-obj_type obj_name = ls_item-obj_name )
                     INTO TABLE lt_matched.
 
-                  IF lines( lt_pidx_rows ) >= zcl_abapgit_ortec_obj_cover=>c_filter_chunk_size.
+                  IF lines( lt_pidx_rows ) >= gv_filter_chunk_size.
                     MODIFY zaog_obj_pidx FROM TABLE lt_pidx_rows.
                     CLEAR lt_pidx_rows.
                   ENDIF.
@@ -1054,6 +1067,7 @@ CLASS zcl_abapgit_ortec_obj_index IMPLEMENTATION.
         ENDLOOP.
 
         TRY.
+            raise_if_test_fail_cov_write( ).
             zcl_abapgit_ortec_obj_cover=>write_coverage(
               iv_repo_key        = iv_repo_key
               iv_commit          = iv_commit
@@ -1076,6 +1090,7 @@ CLASS zcl_abapgit_ortec_obj_index IMPLEMENTATION.
         " best-effort write must never suppress or replace the original
         " exception.
         TRY.
+            raise_if_test_fail_cov_write( ).
             CLEAR lt_missing_results.
             LOOP AT it_filter ASSIGNING <ls_filter>.
               APPEND VALUE #(
@@ -1309,6 +1324,12 @@ CLASS zcl_abapgit_ortec_obj_index IMPLEMENTATION.
       ls_file-data     = ls_blob_data-data.
       APPEND ls_file TO rt_files.
     ENDLOOP.
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_cov_write.
+    IF gv_test_fail_cov_write = abap_true.
+      zcx_abapgit_ortec_git=>raise( |Simulated coverage write failure| ).
+    ENDIF.
   ENDMETHOD.
 
 ENDCLASS.
