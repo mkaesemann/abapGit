@@ -47,15 +47,95 @@ CLASS ltcl_porcelain DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT F
     " of raising, exactly like WALK_TREE already does.
     METHODS full_tree_sparse_seed       FOR TESTING RAISING cx_static_check.
     METHODS full_tree_uses_it_objects   FOR TESTING RAISING cx_static_check.
+
+    " Session cache of the last pull result per repository (upstream 1.134
+    " unchanged-commit check): hit only for the same repository and commit.
+    METHODS pull_cache_same_commit      FOR TESTING RAISING cx_static_check.
+    METHODS pull_cache_other_commit     FOR TESTING RAISING cx_static_check.
+    METHODS pull_cache_ignores_empty    FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 
 CLASS ltcl_porcelain IMPLEMENTATION.
   METHOD setup.
     cleanup_repo( c_repo2 ).
+    DELETE TABLE zcl_abapgit_ortec_porcelain=>gt_pull_cache WITH TABLE KEY repo_key = c_repo2.
   ENDMETHOD.
 
   METHOD teardown.
     cleanup_repo( c_repo2 ).
+    DELETE TABLE zcl_abapgit_ortec_porcelain=>gt_pull_cache WITH TABLE KEY repo_key = c_repo2.
+  ENDMETHOD.
+
+  METHOD pull_cache_same_commit.
+    DATA ls_result TYPE zcl_abapgit_ortec_porcelain=>ty_pull_result.
+    DATA ls_file   LIKE LINE OF ls_result-files.
+    DATA ls_cached TYPE zcl_abapgit_ortec_porcelain=>ty_pull_result.
+
+    ls_file-path     = '/src/'.
+    ls_file-filename = 'zcl_test.clas.abap'.
+    ls_file-data     = '41'.
+    ls_file-sha1     = '1111111111111111111111111111111111111111'.
+    APPEND ls_file TO ls_result-files.
+    ls_result-commit = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'.
+
+    zcl_abapgit_ortec_porcelain=>set_cached_pull( iv_repo_key = c_repo2
+                                                  is_result   = ls_result ).
+    ls_cached = zcl_abapgit_ortec_porcelain=>get_cached_pull( iv_repo_key = c_repo2
+                                                              iv_commit   = ls_result-commit ).
+    cl_abap_unit_assert=>assert_equals( exp = ls_result
+                                        act = ls_cached ).
+
+    " A newer pull of the same repository replaces the entry
+    ls_result-commit = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'.
+    zcl_abapgit_ortec_porcelain=>set_cached_pull( iv_repo_key = c_repo2
+                                                  is_result   = ls_result ).
+    ls_cached = zcl_abapgit_ortec_porcelain=>get_cached_pull( iv_repo_key = c_repo2
+                                                              iv_commit   = ls_result-commit ).
+    cl_abap_unit_assert=>assert_equals( exp = ls_result
+                                        act = ls_cached ).
+  ENDMETHOD.
+
+  METHOD pull_cache_other_commit.
+    DATA ls_result TYPE zcl_abapgit_ortec_porcelain=>ty_pull_result.
+    DATA ls_file   LIKE LINE OF ls_result-files.
+    DATA ls_cached TYPE zcl_abapgit_ortec_porcelain=>ty_pull_result.
+
+    ls_file-path     = '/src/'.
+    ls_file-filename = 'zcl_test.clas.abap'.
+    ls_file-data     = '41'.
+    APPEND ls_file TO ls_result-files.
+    ls_result-commit = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'.
+    zcl_abapgit_ortec_porcelain=>set_cached_pull( iv_repo_key = c_repo2
+                                                  is_result   = ls_result ).
+
+    ls_cached = zcl_abapgit_ortec_porcelain=>get_cached_pull(
+      iv_repo_key = c_repo2
+      iv_commit   = 'cccccccccccccccccccccccccccccccccccccccc' ).
+    cl_abap_unit_assert=>assert_initial( act = ls_cached
+                                         msg = 'Other commit must not hit the cache' ).
+
+    ls_cached = zcl_abapgit_ortec_porcelain=>get_cached_pull( iv_repo_key = 'ZAOG_PORC_XX'
+                                                              iv_commit   = ls_result-commit ).
+    cl_abap_unit_assert=>assert_initial( act = ls_cached
+                                         msg = 'Other repository must not hit the cache' ).
+
+    ls_cached = zcl_abapgit_ortec_porcelain=>get_cached_pull( iv_repo_key = c_repo2
+                                                              iv_commit   = '' ).
+    cl_abap_unit_assert=>assert_initial( act = ls_cached
+                                         msg = 'Unknown commit must not hit the cache' ).
+  ENDMETHOD.
+
+  METHOD pull_cache_ignores_empty.
+    DATA ls_result TYPE zcl_abapgit_ortec_porcelain=>ty_pull_result.
+    DATA ls_cached TYPE zcl_abapgit_ortec_porcelain=>ty_pull_result.
+
+    " No files: nothing to reuse, a later pull must rebuild
+    ls_result-commit = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'.
+    zcl_abapgit_ortec_porcelain=>set_cached_pull( iv_repo_key = c_repo2
+                                                  is_result   = ls_result ).
+    ls_cached = zcl_abapgit_ortec_porcelain=>get_cached_pull( iv_repo_key = c_repo2
+                                                              iv_commit   = ls_result-commit ).
+    cl_abap_unit_assert=>assert_initial( ls_cached ).
   ENDMETHOD.
 
   METHOD cleanup_repo.

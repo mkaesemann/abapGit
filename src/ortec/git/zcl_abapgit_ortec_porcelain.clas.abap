@@ -82,6 +82,31 @@ CLASS zcl_abapgit_ortec_porcelain DEFINITION
         sha1  TYPE zif_abapgit_git_definitions=>ty_sha1,
       END OF ty_folder.
     TYPES ty_folders_tt TYPE STANDARD TABLE OF ty_folder WITH DEFAULT KEY.
+    TYPES:
+      BEGIN OF ty_pull_cache,
+        repo_key TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key,
+        result   TYPE ty_pull_result,
+      END OF ty_pull_cache.
+    TYPES ty_pull_cache_tt TYPE HASHED TABLE OF ty_pull_cache WITH UNIQUE KEY repo_key.
+
+    "! Last pull result per repository in this session. Counterpart of the upstream
+    "! 1.134 "skip download if the commit did not change" check in
+    "! ZCL_ABAPGIT_REPO_ONLINE->FETCH_REMOTE, which ORTEC repositories bypass. Git
+    "! content is immutable per commit, so a WARM_UNCHANGED pull of the same commit
+    "! returns this result instead of rebuilding every file from ZAOG_OBJ_STORE.
+    "! The tables share memory with the repository's copy (copy-on-write).
+    CLASS-DATA gt_pull_cache TYPE ty_pull_cache_tt.
+
+    "! Cached pull result of IV_REPO_KEY, initial if none was built for IV_COMMIT
+    CLASS-METHODS get_cached_pull
+      IMPORTING iv_repo_key      TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
+                iv_commit        TYPE zif_abapgit_git_definitions=>ty_sha1
+      RETURNING VALUE(rs_result) TYPE ty_pull_result.
+
+    "! Remembers IS_RESULT as the latest pull result of IV_REPO_KEY
+    CLASS-METHODS set_cached_pull
+      IMPORTING iv_repo_key TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
+                is_result   TYPE ty_pull_result.
 
     CLASS-METHODS find_folders
       IMPORTING it_expanded       TYPE zif_abapgit_git_definitions=>ty_expanded_tt
@@ -292,6 +317,16 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
                              iv_base     = '/'
                              iv_repo_key = lv_repo_key
                              ii_progress = ii_progress ).
+  ENDMETHOD.
+
+
+  METHOD get_cached_pull.
+    FIELD-SYMBOLS <ls_cache> LIKE LINE OF gt_pull_cache.
+
+    READ TABLE gt_pull_cache ASSIGNING <ls_cache> WITH TABLE KEY repo_key = iv_repo_key.
+    IF sy-subrc = 0 AND iv_commit IS NOT INITIAL AND <ls_cache>-result-commit = iv_commit.
+      rs_result = <ls_cache>-result.
+    ENDIF.
   ENDMETHOD.
 
 
@@ -674,6 +709,17 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
         " one bounded commit-object read; WALK_TREE/WALK's own bulk
         " PREWARM/FETCH_BLOBS_BULK calls (inside PULL) avoid any
         " repository-wide or per-object read for the reachable set.
+        " Same commit as the last pull in this session: reuse its files as is
+        " (ORTEC counterpart of the upstream 1.134 unchanged-commit check).
+        rs_result = get_cached_pull( iv_repo_key = lv_ortec_repo_key
+                                     iv_commit   = lv_target_commit ).
+        IF rs_result IS NOT INITIAL.
+          report_progress( ii_progress = li_progress
+            iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_complete
+            iv_text = |Git: commit unchanged ({ lines( rs_result-files ) } files, session cache)| ).
+          RETURN.
+        ENDIF.
+
         report_progress( ii_progress = li_progress
           iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_cache
           iv_text = 'Git: reusing cached objects (no fetch needed)' ).
@@ -700,6 +746,8 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
         report_progress( ii_progress = li_progress
           iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_complete
           iv_text = |Git: completed ({ lines( rs_result-files ) } files, cache reuse)| ).
+        set_cached_pull( iv_repo_key = lv_ortec_repo_key
+                         is_result   = rs_result ).
         RETURN.
 
       WHEN zcl_abapgit_ortec_have_policy=>cs_op_class-cold_branch.
@@ -754,6 +802,8 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
         report_progress( ii_progress = li_progress
           iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_complete
           iv_text = |Git: completed ({ lines( rs_result-files ) } files, cold start)| ).
+        set_cached_pull( iv_repo_key = lv_ortec_repo_key
+                         is_result   = rs_result ).
         RETURN.
     ENDCASE.
 
@@ -901,6 +951,12 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
     IF lv_porc_lock_held = abap_true.
       zcl_abapgit_ortec_pack_dec=>release_repo_lock( lv_porc_lock_id ).
       CLEAR lv_porc_lock_held.
+    ENDIF.
+
+    " Only ORTEC-active repositories: the cache is reused on WARM_UNCHANGED only
+    IF lv_ortec_active = abap_true.
+      set_cached_pull( iv_repo_key = lv_ortec_repo_key
+                       is_result   = rs_result ).
     ENDIF.
   ENDMETHOD.
 
@@ -1169,6 +1225,22 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
       CATCH zcx_abapgit_exception.
         " Progress reporting is never allowed to fail the pull itself.
     ENDTRY.
+  ENDMETHOD.
+
+
+  METHOD set_cached_pull.
+    DATA ls_cache LIKE LINE OF gt_pull_cache.
+
+    IF iv_repo_key IS INITIAL OR is_result-commit IS INITIAL OR is_result-files IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    ls_cache-repo_key = iv_repo_key.
+    ls_cache-result   = is_result.
+    INSERT ls_cache INTO TABLE gt_pull_cache.
+    IF sy-subrc <> 0.
+      MODIFY TABLE gt_pull_cache FROM ls_cache.
+    ENDIF.
   ENDMETHOD.
 
 
