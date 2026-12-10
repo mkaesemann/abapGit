@@ -1,10 +1,12 @@
 CLASS ltcl_ssfo_cache DEFINITION DEFERRED.
-CLASS zcl_abapgit_ortec_ssfo_cache DEFINITION LOCAL FRIENDS ltcl_ssfo_cache.
+CLASS ltcl_ssfo_signature DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_ssfo_cache DEFINITION LOCAL FRIENDS ltcl_ssfo_cache ltcl_ssfo_signature.
 
-"! Tests write only rows for form names starting with C_TEST_PREFIX
-"! (fake forms) and for the SAP demo form C_REAL_FORM (not part of any
-"! abapGit repository); all of them are removed in SETUP/TEARDOWN. Real
-"! cache rows are never touched (PURGE_TO_LIMITS test checks that).
+"! ZAOG_SSFO_CACHE is replaced by an ABAP SQL test double, so no test reads
+"! or writes live cache rows. The end-to-end tests still serialize the SAP
+"! demo form C_REAL_FORM through the standard serializer (Smart Forms API,
+"! read-only); the STXF* source tables are not doubled here because that
+"! API reads them too.
 CLASS ltcl_ssfo_cache DEFINITION FINAL FOR TESTING
   DURATION SHORT
   RISK LEVEL HARMLESS.
@@ -16,12 +18,15 @@ CLASS ltcl_ssfo_cache DEFINITION FINAL FOR TESTING
     CONSTANTS c_ctx TYPE char40 VALUE 'CTX1'.
     CONSTANTS c_sig TYPE char40 VALUE 'SIG1'.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
     DATA mv_active TYPE abap_bool.
     DATA mv_real_exists TYPE abap_bool.
 
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
-    METHODS cleanup.
     METHODS i18n
       RETURNING VALUE(rs_params) TYPE zif_abapgit_definitions=>ty_i18n_params.
     METHODS test_item
@@ -50,8 +55,6 @@ CLASS ltcl_ssfo_cache DEFINITION FINAL FOR TESTING
     METHODS language_of_real_form FOR TESTING RAISING cx_ssf_fb.
     METHODS context_hash_guards FOR TESTING.
     METHODS context_hash_is_stable FOR TESTING.
-    METHODS signature_unknown_form FOR TESTING.
-    METHODS signature_of_real_form FOR TESTING.
     METHODS read_missing_row FOR TESTING.
     "! A payload that cannot be IMPORTed is reported as a miss.
     METHODS read_corrupt_payload FOR TESTING.
@@ -68,13 +71,9 @@ CLASS ltcl_ssfo_cache DEFINITION FINAL FOR TESTING
     "! Content within the content cap whose exported payload still exceeds
     "! the payload cap (large file metadata) is not stored.
     METHODS store_skips_oversized_payload FOR TESTING.
-    "! Above C_MAX_CACHE_ROWS the oldest C_EVICTION_BATCH_ROWS rows (here:
-    "! only test rows, which are made the oldest) are evicted.
+    "! Above C_MAX_CACHE_ROWS the oldest C_EVICTION_BATCH_ROWS rows are
+    "! evicted, the newer ones are kept.
     METHODS purge_evicts_oldest FOR TESTING.
-    "! Each of the five row-cap checks stops the signature as soon as the
-    "! cumulative row count exceeds the cap.
-    METHODS signature_row_caps FOR TESTING.
-    METHODS signature_byte_cap FOR TESTING.
     "! No signature (row cap): the form is serialized normally, never cached.
     METHODS no_signature_not_cached FOR TESTING RAISING zcx_abapgit_exception.
     "! Unknown form: either the enqueue raises or the language falls back
@@ -83,7 +82,6 @@ CLASS ltcl_ssfo_cache DEFINITION FINAL FOR TESTING
     "! Simulated runtime errors (GV_TEST_FAIL_COUNTDOWN) are swallowed by
     "! each helper and turn into "no hash", "no signature", "miss", "no row".
     METHODS fail_context_hash FOR TESTING.
-    METHODS fail_signature FOR TESTING.
     METHODS fail_try_read_is_miss FOR TESTING.
     METHODS fail_store_writes_nothing FOR TESTING.
     METHODS fail_purge_is_silent FOR TESTING.
@@ -99,29 +97,28 @@ ENDCLASS.
 
 CLASS ltcl_ssfo_cache IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZAOG_SSFO_CACHE' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
     DATA lv_form TYPE tdsfname.
 
+    gi_environment->clear_doubles( ).
     mv_active = zcl_abapgit_ortec_git_switch=>is_ssfo_cache_active( ).
     SELECT SINGLE formname FROM stxfadm INTO @lv_form WHERE formname = @c_real_form.
     mv_real_exists = xsdbool( sy-subrc = 0 ).
-    cleanup( ).
   ENDMETHOD.
 
   METHOD teardown.
     zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_rows = zcl_abapgit_ortec_ssfo_cache=>c_max_signature_rows.
     zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_bytes = zcl_abapgit_ortec_ssfo_cache=>c_max_signature_bytes.
     zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 0.
-    cleanup( ).
     zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( mv_active ).
-  ENDMETHOD.
-
-  METHOD cleanup.
-    DATA lv_like TYPE string.
-
-    lv_like = |{ c_test_prefix }%|.
-    DELETE FROM zaog_ssfo_cache WHERE formname LIKE @lv_like.
-    DELETE FROM zaog_ssfo_cache WHERE formname = @c_real_form.
   ENDMETHOD.
 
   METHOD i18n.
@@ -314,38 +311,6 @@ CLASS ltcl_ssfo_cache IMPLEMENTATION.
     cl_abap_unit_assert=>assert_differs( act = lv_hash_d exp = lv_hash_e ).
   ENDMETHOD.
 
-  METHOD signature_unknown_form.
-    DATA lv_rows TYPE i.
-
-    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ssfo_cache=>compute_active_signature(
-      EXPORTING iv_formname  = c_test_form
-                iv_language  = 'E'
-      IMPORTING ev_row_count = lv_rows ) ).
-    cl_abap_unit_assert=>assert_equals( act = lv_rows exp = 0 ).
-  ENDMETHOD.
-
-  METHOD signature_of_real_form.
-    DATA lv_rows TYPE i.
-    DATA lv_bytes TYPE int8.
-
-    skip_without_real_form( ).
-
-    DATA(lv_sig) = zcl_abapgit_ortec_ssfo_cache=>compute_active_signature(
-      EXPORTING iv_formname    = c_real_form
-                iv_language    = 'D'
-      IMPORTING ev_row_count   = lv_rows
-                ev_input_bytes = lv_bytes ).
-
-    cl_abap_unit_assert=>assert_equals( act = strlen( lv_sig ) exp = 40 ).
-    cl_abap_unit_assert=>assert_true( xsdbool( lv_rows > 0 ) ).
-    cl_abap_unit_assert=>assert_true( xsdbool( lv_bytes > 0 ) ).
-    cl_abap_unit_assert=>assert_equals(
-      act = zcl_abapgit_ortec_ssfo_cache=>compute_active_signature(
-              iv_formname = c_real_form
-              iv_language = 'D' )
-      exp = lv_sig ).
-  ENDMETHOD.
-
   METHOD read_missing_row.
     cl_abap_unit_assert=>assert_false( read_test_row( ) ).
   ENDMETHOD.
@@ -485,96 +450,38 @@ CLASS ltcl_ssfo_cache IMPLEMENTATION.
   METHOD purge_evicts_oldest.
     DATA lt_rows TYPE STANDARD TABLE OF zaog_ssfo_cache WITH EMPTY KEY.
     DATA lv_total TYPE i.
-    DATA lv_real_before TYPE i.
-    DATA lv_real_after TYPE i.
-    DATA lv_test_after TYPE i.
+    DATA lv_old_after TYPE i.
+    DATA lv_new_after TYPE i.
     DATA lv_insert TYPE i.
-    DATA lv_old TYPE i.
-    DATA lv_like TYPE string.
+    DATA lv_batch TYPE i.
 
-    lv_like = |{ c_test_prefix }%|.
-    SELECT COUNT( * ) FROM zaog_ssfo_cache INTO @lv_real_before.
-    " Real rows must neither be among the oldest nor be needed to exceed the limit
-    SELECT COUNT( * ) FROM zaog_ssfo_cache INTO @lv_old WHERE last_used_at <= 1.
-    IF lv_real_before > zcl_abapgit_ortec_ssfo_cache=>c_max_cache_rows
-                        - zcl_abapgit_ortec_ssfo_cache=>c_eviction_batch_rows
-       OR lv_old > 0.
-      cl_abap_unit_assert=>skip( 'Cache table too full for a safe eviction test' ).
-    ENDIF.
-
-    lv_insert = zcl_abapgit_ortec_ssfo_cache=>c_max_cache_rows + 1 - lv_real_before.
+    " One row above the row limit; the C_EVICTION_BATCH_ROWS oldest rows
+    " (last used at 1) must go, every newer row (last used at 2) must stay.
+    lv_insert = zcl_abapgit_ortec_ssfo_cache=>c_max_cache_rows + 1.
+    lv_batch = zcl_abapgit_ortec_ssfo_cache=>c_eviction_batch_rows.
     DO lv_insert TIMES.
-      APPEND VALUE #( formname     = |{ c_test_prefix }_{ sy-index WIDTH = 6 ALIGN = RIGHT PAD = '0' }|
-                      payload_size = 1
-                      created_at   = 1
-                      last_used_at = 1 ) TO lt_rows.
+      IF sy-index <= lv_batch.
+        APPEND VALUE #( formname     = |{ c_test_prefix }_O{ sy-index WIDTH = 6 ALIGN = RIGHT PAD = '0' }|
+                        payload_size = 1
+                        created_at   = 1
+                        last_used_at = 1 ) TO lt_rows.
+      ELSE.
+        APPEND VALUE #( formname     = |{ c_test_prefix }_N{ sy-index WIDTH = 6 ALIGN = RIGHT PAD = '0' }|
+                        payload_size = 1
+                        created_at   = 2
+                        last_used_at = 2 ) TO lt_rows.
+      ENDIF.
     ENDDO.
-    INSERT zaog_ssfo_cache FROM TABLE @lt_rows.
+    gi_environment->insert_test_data( lt_rows ).
     SELECT COUNT( * ) FROM zaog_ssfo_cache INTO @lv_total.
-    cl_abap_unit_assert=>assert_equals( act = lv_total exp = zcl_abapgit_ortec_ssfo_cache=>c_max_cache_rows + 1 ).
+    cl_abap_unit_assert=>assert_equals( act = lv_total exp = lv_insert ).
 
     zcl_abapgit_ortec_ssfo_cache=>purge_to_limits( ).
 
-    SELECT COUNT( * ) FROM zaog_ssfo_cache INTO @lv_test_after WHERE formname LIKE @lv_like.
-    SELECT COUNT( * ) FROM zaog_ssfo_cache INTO @lv_real_after WHERE formname NOT LIKE @lv_like.
-    cl_abap_unit_assert=>assert_equals( act = lv_real_after exp = lv_real_before ).
-    cl_abap_unit_assert=>assert_equals(
-      act = lv_test_after
-      exp = lv_insert - zcl_abapgit_ortec_ssfo_cache=>c_eviction_batch_rows ).
-  ENDMETHOD.
-
-  METHOD signature_row_caps.
-    DATA lt_counts TYPE STANDARD TABLE OF i WITH EMPTY KEY.
-    DATA lv_count TYPE i.
-    DATA lv_cumulated TYPE i.
-    DATA lv_rows TYPE i.
-
-    skip_without_real_form( ).
-
-    SELECT COUNT( * ) FROM stxfcont INTO @lv_count WHERE relid = 'XX' AND formname = @c_real_form.
-    APPEND lv_count TO lt_counts.
-    SELECT COUNT( * ) FROM stxfobjt INTO @lv_count WHERE formname = @c_real_form.
-    APPEND lv_count TO lt_counts.
-    SELECT COUNT( * ) FROM stxftxt INTO @lv_count WHERE formname = @c_real_form.
-    APPEND lv_count TO lt_counts.
-    SELECT COUNT( * ) FROM stxfadmt INTO @lv_count WHERE langu = 'D' AND formname = @c_real_form.
-    APPEND lv_count TO lt_counts.
-    SELECT COUNT( * ) FROM stxfvart INTO @lv_count WHERE langu = 'D' AND formname = @c_real_form.
-    APPEND lv_count TO lt_counts.
-
-    LOOP AT lt_counts INTO lv_count.
-      DATA(lv_stage) = sy-tabix.
-      lv_cumulated = lv_cumulated + lv_count.
-      IF lv_count = 0.
-        CONTINUE.
-      ENDIF.
-      zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_rows = lv_cumulated - 1.
-      cl_abap_unit_assert=>assert_initial(
-        act = zcl_abapgit_ortec_ssfo_cache=>compute_active_signature(
-                EXPORTING iv_formname  = c_real_form
-                          iv_language  = 'D'
-                IMPORTING ev_row_count = lv_rows )
-        msg = |Stage { lv_stage }| ).
-      cl_abap_unit_assert=>assert_equals( act = lv_rows exp = lv_cumulated msg = |Stage { lv_stage }| ).
-    ENDLOOP.
-
-    zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_rows = lv_cumulated.
-    cl_abap_unit_assert=>assert_not_initial( zcl_abapgit_ortec_ssfo_cache=>compute_active_signature(
-      iv_formname = c_real_form
-      iv_language = 'D' ) ).
-  ENDMETHOD.
-
-  METHOD signature_byte_cap.
-    DATA lv_bytes TYPE int8.
-
-    skip_without_real_form( ).
-    zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_bytes = 1.
-
-    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ssfo_cache=>compute_active_signature(
-      EXPORTING iv_formname    = c_real_form
-                iv_language    = 'D'
-      IMPORTING ev_input_bytes = lv_bytes ) ).
-    cl_abap_unit_assert=>assert_true( xsdbool( lv_bytes > 1 ) ).
+    SELECT COUNT( * ) FROM zaog_ssfo_cache INTO @lv_old_after WHERE last_used_at = 1.
+    SELECT COUNT( * ) FROM zaog_ssfo_cache INTO @lv_new_after WHERE last_used_at = 2.
+    cl_abap_unit_assert=>assert_equals( act = lv_old_after exp = 0 ).
+    cl_abap_unit_assert=>assert_equals( act = lv_new_after exp = lv_insert - lv_batch ).
   ENDMETHOD.
 
   METHOD no_signature_not_cached.
@@ -614,15 +521,6 @@ CLASS ltcl_ssfo_cache IMPLEMENTATION.
       is_i18n_params = i18n( )
       iv_language    = 'E' ) ).
     cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown exp = 0 ).
-  ENDMETHOD.
-
-  METHOD fail_signature.
-    skip_without_real_form( ).
-    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 1.
-
-    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ssfo_cache=>compute_active_signature(
-      iv_formname = c_real_form
-      iv_language = 'D' ) ).
   ENDMETHOD.
 
   METHOD fail_try_read_is_miss.
@@ -697,6 +595,193 @@ CLASS ltcl_ssfo_cache IMPLEMENTATION.
 
     cl_abap_unit_assert=>assert_not_initial( ls_result-files ).
     cl_abap_unit_assert=>assert_equals( act = row_count( c_real_form ) exp = 0 ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown exp = 0 ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+
+"! Active-source signature against test doubles of the Smart Forms source
+"! tables (STXF*): the fixture form is fully controlled, no live form rows.
+CLASS ltcl_ssfo_signature DEFINITION FINAL FOR TESTING
+  DURATION SHORT
+  RISK LEVEL HARMLESS.
+
+  PRIVATE SECTION.
+    CONSTANTS c_form TYPE tdsfname VALUE 'ZAOG_TEST_SSFO'.
+
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+    METHODS setup.
+    METHODS teardown.
+
+    "! Active fixture form: 2 content, 1 object text, 1 text, 1 admin text
+    "! and 1 variant text row in language D (plus an admin text in E).
+    METHODS insert_form.
+    METHODS signature
+      EXPORTING ev_row_count        TYPE i
+                ev_input_bytes      TYPE int8
+      RETURNING VALUE(rv_signature) TYPE char40.
+
+    METHODS signature_unknown_form FOR TESTING.
+    "! 40 characters, rows and bytes reported, stable on repeated calls.
+    METHODS signature_of_form FOR TESTING.
+    "! Changed source rows yield a different signature.
+    METHODS signature_tracks_changes FOR TESTING.
+    "! A saved but not activated form (STXFCONTS) has no signature.
+    METHODS signature_saved_form FOR TESTING.
+    "! Each of the five row-cap checks stops the signature as soon as the
+    "! cumulative row count exceeds the cap.
+    METHODS signature_row_caps FOR TESTING.
+    METHODS signature_byte_cap FOR TESTING.
+    "! A simulated runtime error turns into "no signature".
+    METHODS fail_signature FOR TESTING.
+ENDCLASS.
+
+
+CLASS ltcl_ssfo_signature IMPLEMENTATION.
+
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'STXFADM' ) ( 'STXFCONTS' ) ( 'STXFCONT' ) ( 'STXFOBJT' )
+      ( 'STXFTXT' ) ( 'STXFADMT' ) ( 'STXFVART' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_rows = zcl_abapgit_ortec_ssfo_cache=>c_max_signature_rows.
+    zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_bytes = zcl_abapgit_ortec_ssfo_cache=>c_max_signature_bytes.
+    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 0.
+  ENDMETHOD.
+
+  METHOD insert_form.
+    DATA lt_adm TYPE STANDARD TABLE OF stxfadm WITH DEFAULT KEY.
+    DATA lt_cont TYPE STANDARD TABLE OF stxfcont WITH DEFAULT KEY.
+    DATA lt_objt TYPE STANDARD TABLE OF stxfobjt WITH DEFAULT KEY.
+    DATA lt_txt TYPE STANDARD TABLE OF stxftxt WITH DEFAULT KEY.
+    DATA lt_admt TYPE STANDARD TABLE OF stxfadmt WITH DEFAULT KEY.
+    DATA lt_vart TYPE STANDARD TABLE OF stxfvart WITH DEFAULT KEY.
+
+    lt_adm = VALUE #( ( formname = c_form ) ).
+    lt_cont = VALUE #( ( relid = 'XX' formname = c_form srtf2 = 0 )
+                       ( relid = 'XX' formname = c_form srtf2 = 1 ) ).
+    lt_objt = VALUE #( ( langu = 'D' formname = c_form objtype = 'WI' iname = 'MAIN' ) ).
+    lt_txt = VALUE #( ( spras = 'D' txtype = 'F' formname = c_form iname = 'TEXT1' linenr = '000001' ) ).
+    lt_admt = VALUE #( ( langu = 'D' formname = c_form )
+                       ( langu = 'E' formname = c_form ) ).
+    lt_vart = VALUE #( ( langu = 'D' formname = c_form vari = 'VAR1' ) ).
+
+    gi_environment->insert_test_data( lt_adm ).
+    gi_environment->insert_test_data( lt_cont ).
+    gi_environment->insert_test_data( lt_objt ).
+    gi_environment->insert_test_data( lt_txt ).
+    gi_environment->insert_test_data( lt_admt ).
+    gi_environment->insert_test_data( lt_vart ).
+  ENDMETHOD.
+
+  METHOD signature.
+    rv_signature = zcl_abapgit_ortec_ssfo_cache=>compute_active_signature(
+      EXPORTING iv_formname    = c_form
+                iv_language    = 'D'
+      IMPORTING ev_row_count   = ev_row_count
+                ev_input_bytes = ev_input_bytes ).
+  ENDMETHOD.
+
+  METHOD signature_unknown_form.
+    DATA lv_rows TYPE i.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ssfo_cache=>compute_active_signature(
+      EXPORTING iv_formname  = c_form
+                iv_language  = 'E'
+      IMPORTING ev_row_count = lv_rows ) ).
+    cl_abap_unit_assert=>assert_equals( act = lv_rows exp = 0 ).
+  ENDMETHOD.
+
+  METHOD signature_of_form.
+    DATA lv_rows TYPE i.
+    DATA lv_bytes TYPE int8.
+
+    insert_form( ).
+
+    DATA(lv_sig) = signature( IMPORTING ev_row_count   = lv_rows
+                                        ev_input_bytes = lv_bytes ).
+
+    cl_abap_unit_assert=>assert_equals( act = strlen( lv_sig ) exp = 40 ).
+    cl_abap_unit_assert=>assert_equals( act = lv_rows exp = 6 ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lv_bytes > 0 ) ).
+    cl_abap_unit_assert=>assert_equals( act = signature( ) exp = lv_sig ).
+  ENDMETHOD.
+
+  METHOD signature_tracks_changes.
+    DATA lt_txt TYPE STANDARD TABLE OF stxftxt WITH DEFAULT KEY.
+
+    insert_form( ).
+    DATA(lv_before) = signature( ).
+
+    lt_txt = VALUE #( ( spras = 'D' txtype = 'F' formname = c_form iname = 'TEXT1' linenr = '000002' ) ).
+    gi_environment->insert_test_data( lt_txt ).
+
+    cl_abap_unit_assert=>assert_not_initial( lv_before ).
+    cl_abap_unit_assert=>assert_differs( act = signature( ) exp = lv_before ).
+  ENDMETHOD.
+
+  METHOD signature_saved_form.
+    DATA lt_conts TYPE STANDARD TABLE OF stxfconts WITH DEFAULT KEY.
+    DATA lv_rows TYPE i.
+
+    insert_form( ).
+    lt_conts = VALUE #( ( relid = 'XX' formname = c_form srtf2 = 0 ) ).
+    gi_environment->insert_test_data( lt_conts ).
+
+    cl_abap_unit_assert=>assert_initial( signature( IMPORTING ev_row_count = lv_rows ) ).
+    cl_abap_unit_assert=>assert_equals( act = lv_rows exp = 0 ).
+  ENDMETHOD.
+
+  METHOD signature_row_caps.
+    " Fixture rows per stage: STXFCONT 2, STXFOBJT 1, STXFTXT 1, STXFADMT 1, STXFVART 1
+    DATA lt_cumulated TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    DATA lv_rows TYPE i.
+
+    insert_form( ).
+    lt_cumulated = VALUE #( ( 2 ) ( 3 ) ( 4 ) ( 5 ) ( 6 ) ).
+
+    LOOP AT lt_cumulated INTO DATA(lv_cumulated).
+      DATA(lv_stage) = sy-tabix.
+      zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_rows = lv_cumulated - 1.
+      cl_abap_unit_assert=>assert_initial(
+        act = signature( IMPORTING ev_row_count = lv_rows )
+        msg = |Stage { lv_stage }| ).
+      cl_abap_unit_assert=>assert_equals( act = lv_rows exp = lv_cumulated msg = |Stage { lv_stage }| ).
+    ENDLOOP.
+
+    zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_rows = 6.
+    cl_abap_unit_assert=>assert_not_initial( signature( ) ).
+  ENDMETHOD.
+
+  METHOD signature_byte_cap.
+    DATA lv_bytes TYPE int8.
+
+    insert_form( ).
+    zcl_abapgit_ortec_ssfo_cache=>gv_max_signature_bytes = 1.
+
+    cl_abap_unit_assert=>assert_initial( signature( IMPORTING ev_input_bytes = lv_bytes ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lv_bytes > 1 ) ).
+  ENDMETHOD.
+
+  METHOD fail_signature.
+    insert_form( ).
+    zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown = 1.
+
+    cl_abap_unit_assert=>assert_initial( signature( ) ).
     cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_ssfo_cache=>gv_test_fail_countdown exp = 0 ).
   ENDMETHOD.
 
