@@ -5,8 +5,12 @@ CLASS zcl_abapgit_ortec_pack_stream DEFINITION LOCAL FRIENDS ltcl_pack_stream_un
 CLASS ltcl_pack_stream DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_STREAM'.
+    "! ABAP SQL test double of ZAOG_OBJ_STORE: the SUT's own COMMIT WORK and
+    "! every test-code statement only reach the double, never the live table
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
     METHODS delta_free_pack_decodes FOR TESTING RAISING cx_static_check.
     METHODS ref_delta_stays_unresolved FOR TESTING RAISING cx_static_check.
     METHODS corrupt_trailer_no_rows FOR TESTING RAISING cx_static_check.
@@ -29,29 +33,20 @@ CLASS ltcl_pack_stream DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT
     METHODS crash_before_resolve_ok FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_pack_stream IMPLEMENTATION.
-  METHOD setup.
-    " Unlike most SUT methods in this test file, decode_and_persist_streaming
-    " issues its own real COMMIT WORK (by design - the promote/cleanup step
-    " must be durable). A bare DELETE here would still be sitting uncommitted
-    " when that COMMIT WORK fires, but that's fine since it commits together;
-    " the real risk is teardown's ROLLBACK (see below) undoing a delete that
-    " was never itself committed - so this delete commits explicitly too, to
-    " never depend on ordering relative to the SUT's own commit.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
-    zcl_abapgit_ortec_pack_stream=>gv_thin_fetch_calls = 0.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZAOG_OBJ_STORE' ) ) ).
   ENDMETHOD.
-  METHOD teardown.
-    " ROLLBACK WORK FIRST to discard anything this test left uncommitted,
-    " THEN delete+commit any rows the SUT's own COMMIT WORK already made
-    " durable. The previous DELETE-then-ROLLBACK ordering silently undid its
-    " own delete whenever the SUT had already committed (exactly what
-    " decode_and_persist_streaming does), leaking real 'R'-status rows into
-    " later tests - confirmed live via a stray promoted row surviving an
-    " entire test run.
-    ROLLBACK WORK.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    " decode_and_persist_streaming issues its own COMMIT WORK; with the double
+    " that commit is harmless and clear_doubles( ) resets every row per test.
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+    zcl_abapgit_ortec_pack_stream=>gv_thin_fetch_calls = 0.
   ENDMETHOD.
 
   METHOD delta_free_pack_decodes.
@@ -836,8 +831,10 @@ ENDCLASS.
 CLASS ltcl_pack_stream_progress DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_PROGR'.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
     "! Test list items 1 & 3: object progress is monotonic, never exceeds
     "! the truthful total, and the update count is bounded for a large
     "! synthetic object count (not one call per object).
@@ -861,16 +858,17 @@ CLASS ltcl_pack_stream_progress DEFINITION FOR TESTING RISK LEVEL HARMLESS DURAT
 ENDCLASS.
 
 CLASS ltcl_pack_stream_progress IMPLEMENTATION.
-  METHOD setup.
-    ROLLBACK WORK. "#EC CI_ROLLBACK
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZAOG_OBJ_STORE' ) ) ).
   ENDMETHOD.
 
-  METHOD teardown.
-    ROLLBACK WORK. "#EC CI_ROLLBACK
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD decoding_progress_bounded.
@@ -1197,6 +1195,10 @@ CLASS ltcl_pack_stream_units DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION
     DATA mt_write   TYPE zif_abapgit_definitions=>ty_objects_tt.
     DATA mt_delete  TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+
     METHODS setup.
     METHODS teardown.
 
@@ -1268,18 +1270,22 @@ CLASS ltcl_pack_stream_units DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION
 ENDCLASS.
 
 CLASS ltcl_pack_stream_units IMPLEMENTATION.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZAOG_OBJ_STORE' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
+    gi_environment->clear_doubles( ).
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
     zcl_abapgit_ortec_base_cache=>get_instance( )->clear( ).
     zcl_abapgit_ortec_pack_stream=>gv_thin_fetch_calls = 0.
   ENDMETHOD.
 
   METHOD teardown.
-    ROLLBACK WORK.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
     zcl_abapgit_ortec_base_cache=>get_instance( )->clear( ).
     zcl_abapgit_ortec_pack_stream=>gv_thin_fetch_calls = 0.
