@@ -282,6 +282,12 @@ CLASS ltcl_cts_integration IMPLEMENTATION.
                     task_text = 'Own open' ) INTO TABLE lt_lock_info.
     cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>propose_default_comment( lt_lock_info )
                                         exp = 'Own open' ).
+
+    " Several own open tasks: the newest one wins
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZD' task = 'ZZZK900004' status = 'D' current_user = abap_true
+                    task_text = 'Own newer open' ) INTO TABLE lt_lock_info.
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>propose_default_comment( lt_lock_info )
+                                        exp = 'Own newer open' ).
   ENDMETHOD.
 
 
@@ -433,6 +439,14 @@ CLASS ltcl_cts_integration IMPLEMENTATION.
                                                        CHANGING  cs_commit = ls_commit ).
     cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
                                         exp = |Fix ({ ls_class-transport } // { ls_class-task } )| ).
+
+    " Several transports and tasks: every one is listed once, comma separated
+    DATA(lt_links_info) = VALUE zcl_abapgit_cts_integration=>tty_lock_info(
+      ( obj_type = 'PROG' obj_name = 'ZA' transport = 'ZZZK900001' task = 'ZZZK900002' )
+      ( obj_type = 'PROG' obj_name = 'ZB' transport = 'ZZZK900003' task = 'ZZZK900004' )
+      ( obj_type = 'PROG' obj_name = 'ZC' transport = 'ZZZK900001' task = 'ZZZK900002' ) ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>build_lock_links( lt_links_info )
+                                        exp = ` (ZZZK900001, ZZZK900003 // ZZZK900002, ZZZK900004 )` ).
   ENDMETHOD.
 
 

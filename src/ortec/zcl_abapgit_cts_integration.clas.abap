@@ -111,6 +111,12 @@ CLASS zcl_abapgit_cts_integration DEFINITION
       IMPORTING it_lock_info     TYPE tty_lock_info
       RETURNING VALUE(r_comment) TYPE string.
 
+    "! Comment suffix " (transports // tasks )" for the given lock info:
+    "! distinct transports and distinct tasks, each comma separated
+    CLASS-METHODS build_lock_links
+      IMPORTING it_lock_info    TYPE tty_lock_info
+      RETURNING VALUE(rv_links) TYPE string.
+
   PRIVATE SECTION.
     CLASS-DATA m_current_repo_key TYPE string.
 
@@ -711,8 +717,9 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
             status       ASCENDING     " Open before released
             task         DESCENDING.   " Newest before oldest
 
+    " No BINARY SEARCH: LT_DOCU is sorted descending, a linear read returns
+    " the first match in this priority order
     READ TABLE lt_docu INTO DATA(ls_docu)
-         BINARY SEARCH
          WITH KEY current_user = abap_true
                   status       = 'D'.
     IF sy-subrc = 0.
@@ -723,7 +730,6 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
     ENDIF.
 
     READ TABLE lt_docu INTO ls_docu
-         BINARY SEARCH
          WITH KEY current_user = abap_true.
     IF sy-subrc = 0.
       " We found the latest released task of this user: Propose
@@ -858,9 +864,6 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
 
   METHOD supplement_task_info.
 
-    DATA lt_transports TYPE SORTED TABLE OF trkorr WITH UNIQUE KEY table_line.
-    DATA lt_tasks      TYPE STANDARD TABLE OF ty_lock_info WITH EMPTY KEY.
-
     " Supplement Transport Request/Task Lock Links in Comment
 
     DATA(lt_lock_info) = get_lock_info(
@@ -870,45 +873,9 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    " Collect Distinct Transports
-    LOOP AT lt_lock_info INTO DATA(ls_lock_info).
-      INSERT ls_lock_info-transport INTO TABLE lt_transports.
-    ENDLOOP.
-
-    " Collect Distinct Tasks
-    lt_tasks = lt_lock_info.
-    SORT lt_tasks
-         BY task.
-    DELETE ADJACENT DUPLICATES FROM lt_tasks
-           COMPARING task.
-
-    IF lt_transports IS INITIAL AND lt_tasks IS INITIAL.
-      RETURN.
-    ENDIF.
-
-    " Add Transport Locks
-    DATA(tr_links) = VALUE string( ).
-    LOOP AT lt_transports INTO DATA(trkorr).
-      tr_links = SWITCH #( sy-tabix
-                           WHEN 1
-                           THEN trkorr
-                           ELSE |, { trkorr }| ).
-    ENDLOOP.
-    SHIFT tr_links LEFT DELETING LEADING ', '.
-
-    " Add Task Locks
-    DATA(ta_links) = VALUE string( ).
-    LOOP AT lt_tasks INTO DATA(ls_task).
-      ta_links = SWITCH #( sy-tabix
-                           WHEN 1
-                           THEN ls_task-task
-                           ELSE |, { ls_task-task }| ).
-    ENDLOOP.
-    SHIFT ta_links LEFT DELETING LEADING ', '.
-
     " Supplement Information to Comment
     cs_commit-comment = cs_commit-comment &&
-                        | ({ tr_links } // { ta_links } )|.
+                        build_lock_links( lt_lock_info ).
 
   ENDMETHOD.
 
@@ -1124,6 +1091,47 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
           CLEAR m_current_repo_key.
       ENDTRY.
     ENDIF.
+
+  ENDMETHOD.
+
+  METHOD build_lock_links.
+
+    DATA lt_transports TYPE SORTED TABLE OF trkorr WITH UNIQUE KEY table_line.
+    DATA lt_tasks      TYPE STANDARD TABLE OF ty_lock_info WITH EMPTY KEY.
+    DATA lv_tr_links   TYPE string.
+    DATA lv_ta_links   TYPE string.
+
+    " Collect Distinct Transports
+    LOOP AT it_lock_info INTO DATA(ls_lock_info).
+      INSERT ls_lock_info-transport INTO TABLE lt_transports.
+    ENDLOOP.
+
+    " Collect Distinct Tasks
+    lt_tasks = it_lock_info.
+    SORT lt_tasks
+         BY task.
+    DELETE ADJACENT DUPLICATES FROM lt_tasks
+           COMPARING task.
+
+    " Transport Locks: append every transport, comma separated
+    LOOP AT lt_transports INTO DATA(lv_trkorr).
+      lv_tr_links = lv_tr_links && SWITCH string( sy-tabix
+                                                  WHEN 1
+                                                  THEN lv_trkorr
+                                                  ELSE |, { lv_trkorr }| ).
+    ENDLOOP.
+    SHIFT lv_tr_links LEFT DELETING LEADING ', '.
+
+    " Task Locks: append every task, comma separated
+    LOOP AT lt_tasks INTO DATA(ls_task).
+      lv_ta_links = lv_ta_links && SWITCH string( sy-tabix
+                                                  WHEN 1
+                                                  THEN ls_task-task
+                                                  ELSE |, { ls_task-task }| ).
+    ENDLOOP.
+    SHIFT lv_ta_links LEFT DELETING LEADING ', '.
+
+    rv_links = | ({ lv_tr_links } // { lv_ta_links } )|.
 
   ENDMETHOD.
 ENDCLASS.
