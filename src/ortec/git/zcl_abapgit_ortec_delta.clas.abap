@@ -285,8 +285,9 @@ CLASS zcl_abapgit_ortec_delta IMPLEMENTATION.
           lv_int    = lv_low.
           rv_offset = ( rv_offset + 1 ) * 128 + lv_int.  " ((off+1) << 7) | payload
         ENDWHILE.
-      CATCH cx_sy_range_out_of_bounds INTO DATA(lx_range_offset).
-        zcx_abapgit_exception=>raise( |OFS varint decode error: { lx_range_offset->get_text( ) }| ).
+      CATCH cx_sy_range_out_of_bounds cx_sy_arithmetic_overflow INTO DATA(lx_offset_error).
+        " An over-long varint overflows the integer offset: treat it as corrupt
+        zcx_abapgit_exception=>raise( |OFS varint decode error: { lx_offset_error->get_text( ) }| ).
     ENDTRY.
 
   ENDMETHOD.
@@ -412,8 +413,10 @@ CLASS zcl_abapgit_ortec_delta IMPLEMENTATION.
             lv_data = lv_data+lv_insert_len.
           ENDIF.
         ENDWHILE.
-      CATCH cx_sy_range_out_of_bounds INTO DATA(lx_range_apply).
-        zcx_abapgit_exception=>raise( |Delta apply decode error: { lx_range_apply->get_text( ) }| ).
+      CATCH cx_sy_range_out_of_bounds cx_sy_arithmetic_overflow INTO DATA(lx_apply_error).
+        " A copy offset byte >= 0x80 in the highest position overflows the
+        " integer offset: treat it as a corrupt delta stream
+        zcx_abapgit_exception=>raise( |Delta apply decode error: { lx_apply_error->get_text( ) }| ).
     ENDTRY.
 
   ENDMETHOD.

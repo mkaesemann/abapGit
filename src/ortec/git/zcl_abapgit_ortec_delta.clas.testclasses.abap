@@ -699,6 +699,15 @@ CLASS ltcl_delta_units IMPLEMENTATION.
         cl_abap_unit_assert=>fail( 'A continuation byte without follow-up must raise' ).
       CATCH zcx_abapgit_exception ##NO_HANDLER.
     ENDTRY.
+
+    " Too many continuation bytes overflow the integer offset
+    lv_data = 'FFFFFFFFFF7F'.
+    TRY.
+        zcl_abapgit_ortec_delta=>get_offset( CHANGING cv_data = lv_data ).
+        cl_abap_unit_assert=>fail( 'An overflowing varint must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( ) exp = '*decode error*' ).
+    ENDTRY.
   ENDMETHOD.
 
   METHOD apply_copy_all_flags.
@@ -730,6 +739,9 @@ CLASS ltcl_delta_units IMPLEMENTATION.
     " offset 4 + length 5 > 5
     assert_apply_raises( iv_delta = '0505910405'
                          iv_msg   = 'copy beyond base' ).
+    " Highest offset byte FF: FF * 16777216 overflows the integer offset
+    assert_apply_raises( iv_delta = '050588FF'
+                         iv_msg   = 'copy offset overflow' ).
   ENDMETHOD.
 
   METHOD apply_truncated_copy_args.
