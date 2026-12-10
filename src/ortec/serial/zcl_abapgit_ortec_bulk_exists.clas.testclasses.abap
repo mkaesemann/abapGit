@@ -16,6 +16,7 @@ CLASS ltcl_bulk_exists DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT
 
   PRIVATE SECTION.
     CONSTANTS c_sadl_refclsname TYPE vseoextend-refclsname VALUE 'CL_SADL_GTK_EXPOSURE_MPC'.
+    CONSTANTS c_proxy_intf TYPE tadir-obj_name VALUE 'II_CMG_CRMCASE_MANAGEMENT_IN'.
 
     CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
 
@@ -52,8 +53,12 @@ CLASS ltcl_bulk_exists DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT
     " same real object is normally included when that join row is absent.
     METHODS t3_clas_sadl_generated_excl FOR TESTING RAISING cx_static_check.
     METHODS t3_clas_sadl_control_incl FOR TESTING RAISING cx_static_check.
+    " Proxy exclusion as in upstream 1.134 INTF~EXISTS: SPROXHDR is only read for
+    " interfaces flagged as proxy (SEOCLASSDF-CLSPROXY). II_CMG_CRMCASE_MANAGEMENT_IN
+    " is a standard SAP proxy interface (ES4 and ES6).
     METHODS t3_intf_proxy_generated_excl FOR TESTING RAISING cx_static_check.
     METHODS t3_intf_proxy_control_incl FOR TESTING RAISING cx_static_check.
+    METHODS t3_intf_no_proxy_flag_incl FOR TESTING RAISING cx_static_check.
 
 ENDCLASS.
 
@@ -210,15 +215,15 @@ CLASS ltcl_bulk_exists IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD t3_intf_proxy_generated_excl.
-    " ZIF_ABAPGIT_TADIR genuinely exists (real, undoubled SEOCLASSDF); only
-    " the SPROXHDR join row is fabricated to trigger the proxy exclusion -
+    " Real proxy interface (undoubled SEOCLASSDF, CLSPROXY = X); only the
+    " SPROXHDR join row is fabricated to trigger the proxy exclusion -
     " must be excluded despite "existing" (mirrors standard INTF~EXISTS).
     DATA lt_sproxhdr TYPE STANDARD TABLE OF sproxhdr WITH DEFAULT KEY.
-    APPEND VALUE #( object = 'INTF' obj_name = 'ZIF_ABAPGIT_TADIR' ) TO lt_sproxhdr.
+    APPEND VALUE #( object = 'INTF' obj_name = c_proxy_intf ) TO lt_sproxhdr.
     gi_environment->insert_test_data( lt_sproxhdr ).
 
     DATA(lt_tadir) = VALUE zif_abapgit_definitions=>ty_tadir_tt(
-      ( build_tadir( iv_object = 'INTF' iv_obj_name = 'ZIF_ABAPGIT_TADIR' ) ) ).
+      ( build_tadir( iv_object = 'INTF' iv_obj_name = c_proxy_intf ) ) ).
 
     DATA(lt_result) = zcl_abapgit_ortec_bulk_exists=>filter_existing( lt_tadir ).
 
@@ -226,8 +231,24 @@ CLASS ltcl_bulk_exists IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD t3_intf_proxy_control_incl.
-    " Same real interface, no SPROXHDR join row (setup cleared all
+    " Same real proxy interface, no SPROXHDR join row (setup cleared all
     " doubles) - proves the exclusion above is genuinely conditional.
+    DATA(lt_tadir) = VALUE zif_abapgit_definitions=>ty_tadir_tt(
+      ( build_tadir( iv_object = 'INTF' iv_obj_name = c_proxy_intf ) ) ).
+
+    DATA(lt_result) = zcl_abapgit_ortec_bulk_exists=>filter_existing( lt_tadir ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_result ) exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = lt_result[ 1 ]-obj_name exp = c_proxy_intf ).
+  ENDMETHOD.
+
+  METHOD t3_intf_no_proxy_flag_incl.
+    " ZIF_ABAPGIT_TADIR is no proxy (CLSPROXY initial): a SPROXHDR row alone
+    " does not exclude it, as in upstream INTF~EXISTS.
+    DATA lt_sproxhdr TYPE STANDARD TABLE OF sproxhdr WITH DEFAULT KEY.
+    APPEND VALUE #( object = 'INTF' obj_name = 'ZIF_ABAPGIT_TADIR' ) TO lt_sproxhdr.
+    gi_environment->insert_test_data( lt_sproxhdr ).
+
     DATA(lt_tadir) = VALUE zif_abapgit_definitions=>ty_tadir_tt(
       ( build_tadir( iv_object = 'INTF' iv_obj_name = 'ZIF_ABAPGIT_TADIR' ) ) ).
 
