@@ -3,6 +3,10 @@ CLASS zcl_abapgit_ortec_obj_store DEFINITION LOCAL FRIENDS ltcl_obj_store ltcl_o
 CLASS ltcl_obj_store DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOG_TEST_01'.
+    "! ABAP SQL test doubles for the git cache tables: no test reads or writes live rows
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup. METHODS teardown.
     METHODS store_and_get FOR TESTING RAISING cx_static_check.
     METHODS bulk_fetch_dedups_input FOR TESTING RAISING cx_static_check.
@@ -30,13 +34,21 @@ CLASS ltcl_obj_store DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
     METHODS active_repo_key_fallback FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_obj_store IMPLEMENTATION.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' ) ( 'ZAOG_OBJ_INDEX' ) ( 'ZAOG_OBJ_COVER' ) ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_PACK_META' ) ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' ) ( 'ZAOG_FETCH_SESS' ) ) ).
+  ENDMETHOD.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
   METHOD setup.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
     zcl_abapgit_ortec_obj_store=>gv_read_object_rows_calls = 0.
   ENDMETHOD.
   METHOD teardown.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    ROLLBACK WORK.  "#EC CI_ROLLBACK
     " mv_cache_repo_key is CLASS-DATA (session-global) - reset it so a
     " set_active_repo_key( mc_repo ) call in one test cannot leak into an
     " unrelated test that relies on a blank/uninitialized active repo.
@@ -861,6 +873,10 @@ ENDCLASS.
 CLASS ltcl_completeness_gate DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_CMPLT1'.
+    "! ABAP SQL test doubles for the git cache tables: no test reads or writes live rows
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup. METHODS teardown.
     "! Slice 2C: is_commit_complete now delegates entirely to
     "! zcl_abapgit_ortec_mat_state=>is_graph_have_eligible (Slice 1's O(1)
@@ -890,18 +906,21 @@ CLASS ltcl_completeness_gate DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION
     METHODS complete_true_full_complete FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_completeness_gate IMPLEMENTATION.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' ) ( 'ZAOG_OBJ_INDEX' ) ( 'ZAOG_OBJ_COVER' ) ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_PACK_META' ) ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' ) ( 'ZAOG_FETCH_SESS' ) ) ).
+  ENDMETHOD.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
   METHOD setup.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_index WHERE repo_key = mc_repo.
-    DELETE FROM zaog_pack_idx WHERE repo_key = mc_repo.
-    DELETE FROM zaog_commit_hist WHERE repo_key = mc_repo.
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
   METHOD teardown.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_index WHERE repo_key = mc_repo.
-    DELETE FROM zaog_pack_idx WHERE repo_key = mc_repo.
-    DELETE FROM zaog_commit_hist WHERE repo_key = mc_repo.
-    ROLLBACK WORK.
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD complete_false_missing_object.
@@ -1262,6 +1281,10 @@ CLASS ltcl_obj_store_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHO
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key VALUE 'ZAOGT_OSCOV'.
     CONSTANTS mc_bulk TYPE i VALUE 1000.
+    "! ABAP SQL test doubles for the git cache tables: no test reads or writes live rows
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
     METHODS cleanup.
@@ -1334,19 +1357,27 @@ ENDCLASS.
 
 CLASS ltcl_obj_store_cov IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' ) ( 'ZAOG_OBJ_INDEX' ) ( 'ZAOG_OBJ_COVER' ) ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_PACK_META' ) ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' ) ( 'ZAOG_FETCH_SESS' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
+    gi_environment->clear_doubles( ).
     cleanup( ).
   ENDMETHOD.
 
   METHOD teardown.
-    ROLLBACK WORK. "#EC CI_ROLLBACK
     cleanup( ).
   ENDMETHOD.
 
   METHOD cleanup.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    DELETE FROM zaog_pack_idx WHERE repo_key = mc_repo.
-    COMMIT WORK.
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
     zcl_abapgit_ortec_obj_store=>gv_read_object_rows_calls = 0.
     zcl_abapgit_ortec_obj_store=>gv_test_fail_store = abap_false.
