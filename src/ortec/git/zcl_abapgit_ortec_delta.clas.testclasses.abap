@@ -6,8 +6,12 @@ CLASS ltcl_delta DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_D1DLT'.
 
+    "! ABAP SQL test double of ZAOG_OBJ_STORE: the live object store is never read or written
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
 
     "! Package D1: two REF_DELTA rows declaring the SAME external base must
     "! trigger exactly one bulk-loaded object, not two.
@@ -61,15 +65,19 @@ ENDCLASS.
 
 CLASS ltcl_delta IMPLEMENTATION.
 
-  METHOD setup.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    zcl_abapgit_ortec_delta=>gv_bulk_load_calls = 0.
-    zcl_abapgit_ortec_delta=>gv_thin_fetch_calls = 0.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZAOG_OBJ_STORE' ) ) ).
   ENDMETHOD.
 
-  METHOD teardown.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    ROLLBACK WORK.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+    zcl_abapgit_ortec_delta=>gv_bulk_load_calls = 0.
+    zcl_abapgit_ortec_delta=>gv_thin_fetch_calls = 0.
   ENDMETHOD.
 
   METHOD bulk_base_dedups_sha1s.
@@ -531,16 +539,19 @@ ENDCLASS.
 
 
 "! Byte-level units (get_offset, apply, skip_size_header) and the error
-"! paths of resolve_all/resolve_one. Object-store rows only under the
-"! dedicated test repo key, removed in setup/teardown.
+"! paths of resolve_all/resolve_one. Object-store rows only in an ABAP SQL
+"! test double of ZAOG_OBJ_STORE, cleared before every test.
 CLASS ltcl_delta_units DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_D1DLU'.
     "! "Hello"
     CONSTANTS mc_hello TYPE xstring VALUE '48656C6C6F'.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
 
     METHODS assert_apply_raises
       IMPORTING iv_delta TYPE xstring
@@ -604,15 +615,19 @@ ENDCLASS.
 
 CLASS ltcl_delta_units IMPLEMENTATION.
 
-  METHOD setup.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    zcl_abapgit_ortec_delta=>gv_bulk_load_calls = 0.
-    zcl_abapgit_ortec_delta=>gv_thin_fetch_calls = 0.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZAOG_OBJ_STORE' ) ) ).
   ENDMETHOD.
 
-  METHOD teardown.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    ROLLBACK WORK.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+    zcl_abapgit_ortec_delta=>gv_bulk_load_calls = 0.
+    zcl_abapgit_ortec_delta=>gv_thin_fetch_calls = 0.
   ENDMETHOD.
 
   METHOD assert_apply_raises.
