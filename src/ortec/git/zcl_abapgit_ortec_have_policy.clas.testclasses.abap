@@ -21,6 +21,7 @@ CLASS ltcl_have_policy DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT
     METHODS build_complete_commit
       IMPORTING iv_repo          TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
                 iv_store_blob    TYPE abap_bool DEFAULT abap_true
+                iv_store_tree    TYPE abap_bool DEFAULT abap_true
       RETURNING VALUE(rv_commit) TYPE zif_abapgit_git_definitions=>ty_sha1
       RAISING   cx_static_check.
 
@@ -42,6 +43,9 @@ CLASS ltcl_have_policy DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT
     METHODS backfill_completes_locally FOR TESTING RAISING cx_static_check.
     METHODS backfill_incomplete_no_publish FOR TESTING RAISING cx_static_check.
     METHODS backfill_repeat_idempotent FOR TESTING RAISING cx_static_check.
+    METHODS backfill_tree_missing FOR TESTING RAISING cx_static_check.
+    METHODS backfill_without_branch FOR TESTING RAISING cx_static_check.
+    METHODS initial_inputs_short_circuit FOR TESTING RAISING cx_static_check.
 
 ENDCLASS.
 
@@ -68,6 +72,10 @@ CLASS ltcl_have_policy IMPLEMENTATION.
     DELETE FROM zaog_obj_store WHERE repo_key = iv_repo.
     DELETE FROM zaog_repo_state WHERE repo_key = iv_repo.
     COMMIT WORK.
+    " The direct DELETE bypasses the object store's static session read
+    " cache - drop it so objects read by an earlier test method cannot
+    " survive into the next one (build_complete_commit is deterministic).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD certify_commit.
@@ -127,11 +135,13 @@ CLASS ltcl_have_policy IMPLEMENTATION.
       iv_sha1     = rv_commit
       iv_type     = zif_abapgit_git_definitions=>c_type-commit
       iv_data     = lv_commit_data ).
-    zcl_abapgit_ortec_obj_store=>store_object(
-      iv_repo_key = iv_repo
-      iv_sha1     = lv_tree_sha
-      iv_type     = zif_abapgit_git_definitions=>c_type-tree
-      iv_data     = lv_tree_data ).
+    IF iv_store_tree = abap_true.
+      zcl_abapgit_ortec_obj_store=>store_object(
+        iv_repo_key = iv_repo
+        iv_sha1     = lv_tree_sha
+        iv_type     = zif_abapgit_git_definitions=>c_type-tree
+        iv_data     = lv_tree_data ).
+    ENDIF.
 
     IF iv_store_blob = abap_true.
       zcl_abapgit_ortec_obj_store=>store_object(
@@ -377,6 +387,70 @@ CLASS ltcl_have_policy IMPLEMENTATION.
       act = ls_state-hist_level exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-full_complete ).
     cl_abap_unit_assert=>assert_equals(
       act = ls_state-snap_state exp = zcl_abapgit_ortec_mat_state=>cs_snap_state-complete ).
+  ENDMETHOD.
+
+  METHOD backfill_tree_missing.
+    " Commit stored but its root tree is not: verify_tree_closure raises,
+    " which try_backfill_target reports as "not certified" without
+    " publishing any certificate level.
+    DATA(lv_commit) = build_complete_commit(
+      iv_repo       = c_repo1
+      iv_store_tree = abap_false
+      iv_store_blob = abap_false ).
+
+    DATA(lv_certified) = zcl_abapgit_ortec_have_policy=>try_backfill_target(
+      iv_repo_key      = c_repo1
+      iv_target_commit = lv_commit
+      iv_branch_name   = c_branch ).
+
+    cl_abap_unit_assert=>assert_equals( act = lv_certified exp = abap_false ).
+
+    DATA(ls_state) = zcl_abapgit_ortec_mat_state=>get_state( iv_repo_key = c_repo1 iv_commit = lv_commit ).
+    cl_abap_unit_assert=>assert_differs(
+      act = ls_state-hist_level exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-graph_complete ).
+    cl_abap_unit_assert=>assert_differs(
+      act = ls_state-hist_level exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-full_complete ).
+  ENDMETHOD.
+
+  METHOD backfill_without_branch.
+    " Branch-less caller: full certification happens, but no branch
+    " snapshot is published.
+    DATA(lv_commit) = build_complete_commit( iv_repo = c_repo1 ).
+
+    DATA(lv_certified) = zcl_abapgit_ortec_have_policy=>try_backfill_target(
+      iv_repo_key      = c_repo1
+      iv_target_commit = lv_commit ).
+
+    cl_abap_unit_assert=>assert_equals( act = lv_certified exp = abap_true ).
+
+    DATA(ls_state) = zcl_abapgit_ortec_mat_state=>get_state( iv_repo_key = c_repo1 iv_commit = lv_commit ).
+    cl_abap_unit_assert=>assert_equals(
+      act = ls_state-hist_level exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-full_complete ).
+    cl_abap_unit_assert=>assert_differs(
+      act = ls_state-snap_state exp = zcl_abapgit_ortec_mat_state=>cs_snap_state-complete ).
+  ENDMETHOD.
+
+  METHOD initial_inputs_short_circuit.
+    DATA lv_commit TYPE zif_abapgit_git_definitions=>ty_sha1 VALUE 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'.
+
+    certify_commit( iv_repo = c_repo1 iv_commit = lv_commit ).
+
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_have_policy=>classify_operation( iv_repo_key = '' iv_target_commit = lv_commit )
+      exp = zcl_abapgit_ortec_have_policy=>cs_op_class-cold_branch ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_have_policy=>classify_operation( iv_repo_key = c_repo1 iv_target_commit = '' )
+      exp = zcl_abapgit_ortec_have_policy=>cs_op_class-cold_branch ).
+
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_have_policy=>get_certified_haves( iv_repo_key = '' ) ).
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_have_policy=>get_certified_haves( iv_repo_key = c_repo1 iv_max_haves = 0 ) ).
+
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_have_policy=>try_backfill_target( iv_repo_key = '' iv_target_commit = lv_commit ) ).
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_have_policy=>try_backfill_target( iv_repo_key = c_repo1 iv_target_commit = '' ) ).
   ENDMETHOD.
 
 ENDCLASS.

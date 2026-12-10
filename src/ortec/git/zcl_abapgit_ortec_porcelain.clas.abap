@@ -184,6 +184,70 @@ CLASS zcl_abapgit_ortec_porcelain DEFINITION
                 ii_progress      TYPE REF TO zif_abapgit_progress OPTIONAL
       RETURNING VALUE(rt_files)  TYPE zif_abapgit_git_definitions=>ty_files_tt
       RAISING   zcx_abapgit_exception.
+
+    " Test seam (ABAP Unit only, set by the local test classes): the remote
+    " calls below answer from GT_TEST_ANSWERS instead of the network when
+    " GV_TEST_REMOTE is set; GR_TEST_ACTIVE replaces the ORTEC switch lookup.
+    TYPES:
+      BEGIN OF ty_test_answer,
+        objects     TYPE zif_abapgit_definitions=>ty_objects_tt,
+        commit      TYPE zif_abapgit_git_definitions=>ty_sha1,
+        error       TYPE REF TO zcx_abapgit_exception,
+        ortec_error TYPE REF TO zcx_abapgit_ortec_git,
+      END OF ty_test_answer.
+    TYPES ty_test_answers_tt TYPE STANDARD TABLE OF ty_test_answer WITH EMPTY KEY.
+
+    CLASS-DATA gv_test_remote TYPE abap_bool.
+    CLASS-DATA gt_test_answers TYPE ty_test_answers_tt.
+    CLASS-DATA gt_test_calls TYPE string_table.
+    CLASS-DATA gr_test_active TYPE REF TO abap_bool.
+
+    "! ZCL_ABAPGIT_ORTEC_GIT_SWITCH=>IS_ACTIVE_FOR_REPO (test seam)
+    CLASS-METHODS is_active
+      IMPORTING iv_url           TYPE string
+      RETURNING VALUE(rv_active) TYPE abap_bool.
+
+    "! ZCL_ABAPGIT_GIT_TRANSPORT=>UPLOAD_PACK_BY_BRANCH (test seam)
+    CLASS-METHODS fetch_by_branch
+      IMPORTING iv_url          TYPE string
+                iv_branch_name  TYPE string
+                iv_deepen_level TYPE i
+      EXPORTING et_objects      TYPE zif_abapgit_definitions=>ty_objects_tt
+                ev_branch       TYPE zif_abapgit_git_definitions=>ty_sha1
+                ev_deepen_used  TYPE i
+      RAISING   zcx_abapgit_exception.
+
+    "! ZCL_ABAPGIT_GIT_TRANSPORT=>UPLOAD_PACK_BY_COMMIT (test seam)
+    CLASS-METHODS fetch_by_commit
+      IMPORTING iv_url          TYPE string
+                iv_hash         TYPE zif_abapgit_git_definitions=>ty_sha1
+                iv_deepen_level TYPE i
+      EXPORTING et_objects      TYPE zif_abapgit_definitions=>ty_objects_tt
+                ev_commit       TYPE zif_abapgit_git_definitions=>ty_sha1
+      RAISING   zcx_abapgit_exception.
+
+    "! Cold start: blobless graph + tip snapshot via ZCL_ABAPGIT_ORTEC_COLD_INIT (test seam)
+    CLASS-METHODS cold_start
+      IMPORTING iv_url         TYPE string
+                iv_repo_key    TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
+                iv_branch_name TYPE string
+                iv_tip_commit  TYPE zif_abapgit_git_definitions=>ty_sha1
+                ii_progress    TYPE REF TO zif_abapgit_progress OPTIONAL
+      RAISING   zcx_abapgit_ortec_git.
+
+    "! ZCL_ABAPGIT_GIT_TRANSPORT=>RECEIVE_PACK (test seam)
+    CLASS-METHODS send_pack
+      IMPORTING iv_url         TYPE string
+                iv_old         TYPE zif_abapgit_git_definitions=>ty_sha1
+                iv_new         TYPE zif_abapgit_git_definitions=>ty_sha1
+                iv_branch_name TYPE string
+                iv_pack        TYPE xstring
+      RAISING   zcx_abapgit_exception.
+
+    "! Next queued test answer (test seam only)
+    CLASS-METHODS next_test_answer
+      IMPORTING iv_call          TYPE string
+      RETURNING VALUE(rs_answer) TYPE ty_test_answer.
 ENDCLASS.
 
 
@@ -635,7 +699,6 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
     DATA lv_backfilled     TYPE abap_bool.
     DATA ls_seed_object    TYPE zif_abapgit_definitions=>ty_object.
     DATA lt_seed_objects   TYPE zif_abapgit_definitions=>ty_objects_tt.
-    DATA lt_tip_blob_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
     DATA lv_porc_lock_id   TYPE zcl_abapgit_ortec_pack_dec=>ty_session_id.
     DATA lv_porc_lock_held TYPE abap_bool.
     DATA lv_porc_attempt_id TYPE zcl_abapgit_ortec_mat_state=>ty_attempt_id.
@@ -655,7 +718,7 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
       iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_cache
       iv_text = 'Git: checking local cache' ).
 
-    lv_ortec_active = zcl_abapgit_ortec_git_switch=>is_active_for_repo( iv_url ).
+    lv_ortec_active = is_active( iv_url ).
 
     IF lv_ortec_active = abap_true.
       lv_ortec_repo_key = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( iv_url ).
@@ -762,25 +825,11 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
           iv_text = 'Git: initializing repository from remote (cold start)' ).
 
         TRY.
-            CLEAR lt_tip_blob_sha1s.
-            zcl_abapgit_ortec_cold_init=>acquire_blobless_graph(
-              EXPORTING
-                iv_url        = iv_url
-                iv_repo_key   = lv_ortec_repo_key
-                iv_tip_commit = lv_target_commit
-              IMPORTING
-                et_tip_blob_sha1s = lt_tip_blob_sha1s ).
-
-            report_progress( ii_progress = li_progress
-              iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_resolve
-              iv_text = |Git: materializing tip snapshot ({ lines( lt_tip_blob_sha1s ) } blobs)| ).
-
-            zcl_abapgit_ortec_cold_init=>materialize_tip_snapshot(
-              iv_url            = iv_url
-              iv_repo_key       = lv_ortec_repo_key
-              iv_branch_name    = iv_branch_name
-              iv_tip_commit     = lv_target_commit
-              it_tip_blob_sha1s = lt_tip_blob_sha1s ).
+            cold_start( iv_url         = iv_url
+                        iv_repo_key    = lv_ortec_repo_key
+                        iv_branch_name = iv_branch_name
+                        iv_tip_commit  = lv_target_commit
+                        ii_progress    = li_progress ).
             ls_seed_object = zcl_abapgit_ortec_obj_store=>get_object(
               iv_repo_key = lv_ortec_repo_key
               iv_sha1     = lv_target_commit ).
@@ -816,7 +865,7 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
       iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_request
       iv_text = 'Git: requesting objects from remote' ).
 
-    zcl_abapgit_git_transport=>upload_pack_by_branch(
+    fetch_by_branch(
       EXPORTING
         iv_url          = iv_url
         iv_branch_name  = iv_branch_name
@@ -839,7 +888,7 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
                               ii_progress = li_progress ).
       CATCH zcx_abapgit_exception INTO lx_pull.
         lv_pull_error = lx_pull->get_text( ).
-        IF     zcl_abapgit_ortec_git_switch=>is_active_for_repo( iv_url )  = abap_true
+        IF     is_active( iv_url )  = abap_true
            AND lv_ortec_repo_key IS NOT INITIAL
            AND lv_pull_error CS zcl_abapgit_ortec_git_switch=>c_walk_error_prefix.
           " The walk failed because the persistent store has some objects
@@ -866,7 +915,7 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
                 iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_request
                 iv_text = 'Git: retrying with full history (recovery)' ).
 
-              zcl_abapgit_git_transport=>upload_pack_by_branch(
+              fetch_by_branch(
                 EXPORTING
                   iv_url          = iv_url
                   iv_branch_name  = iv_branch_name
@@ -973,7 +1022,7 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
       iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_request
       iv_text = 'Git: requesting commit from remote' ).
 
-    zcl_abapgit_git_transport=>upload_pack_by_commit(
+    fetch_by_commit(
       EXPORTING
         iv_url          = iv_url
         iv_hash         = iv_commit_hash
@@ -982,7 +1031,7 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
         et_objects      = rs_result-objects
         ev_commit       = rs_result-commit ).
 
-    IF zcl_abapgit_ortec_git_switch=>is_active_for_repo( iv_url ) = abap_true.
+    IF is_active( iv_url ) = abap_true.
       lv_ortec_repo_key = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( iv_url ).
     ELSE.
       lv_ortec_repo_key = zcl_abapgit_ortec_repo_state=>get_repo_key_for_url( iv_url ).
@@ -1205,7 +1254,7 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
 
     ev_new_commit = zcl_abapgit_hash=>sha1_commit( lv_commit ).
 
-    zcl_abapgit_git_transport=>receive_pack(
+    send_pack(
       iv_url         = iv_url
       iv_old         = iv_parent
       iv_new         = ev_new_commit
@@ -1240,6 +1289,130 @@ CLASS ZCL_ABAPGIT_ORTEC_PORCELAIN IMPLEMENTATION.
     INSERT ls_cache INTO TABLE gt_pull_cache.
     IF sy-subrc <> 0.
       MODIFY TABLE gt_pull_cache FROM ls_cache.
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD is_active.
+    IF gr_test_active IS BOUND.
+      rv_active = gr_test_active->*.
+      RETURN.
+    ENDIF.
+    rv_active = zcl_abapgit_ortec_git_switch=>is_active_for_repo( iv_url ).
+  ENDMETHOD.
+
+
+  METHOD fetch_by_branch.
+    DATA ls_answer TYPE ty_test_answer.
+
+    IF gv_test_remote = abap_true.
+      ls_answer = next_test_answer( 'upload_pack_by_branch' ).
+      IF ls_answer-error IS BOUND.
+        RAISE EXCEPTION ls_answer-error.
+      ENDIF.
+      et_objects     = ls_answer-objects.
+      ev_branch      = ls_answer-commit.
+      ev_deepen_used = iv_deepen_level.
+      RETURN.
+    ENDIF.
+
+    zcl_abapgit_git_transport=>upload_pack_by_branch(
+      EXPORTING
+        iv_url          = iv_url
+        iv_branch_name  = iv_branch_name
+        iv_deepen_level = iv_deepen_level
+      IMPORTING
+        et_objects      = et_objects
+        ev_branch       = ev_branch
+        ev_deepen_used  = ev_deepen_used ).
+  ENDMETHOD.
+
+
+  METHOD fetch_by_commit.
+    DATA ls_answer TYPE ty_test_answer.
+
+    IF gv_test_remote = abap_true.
+      ls_answer = next_test_answer( 'upload_pack_by_commit' ).
+      IF ls_answer-error IS BOUND.
+        RAISE EXCEPTION ls_answer-error.
+      ENDIF.
+      et_objects = ls_answer-objects.
+      ev_commit  = ls_answer-commit.
+      RETURN.
+    ENDIF.
+
+    zcl_abapgit_git_transport=>upload_pack_by_commit(
+      EXPORTING
+        iv_url          = iv_url
+        iv_hash         = iv_hash
+        iv_deepen_level = iv_deepen_level
+      IMPORTING
+        et_objects      = et_objects
+        ev_commit       = ev_commit ).
+  ENDMETHOD.
+
+
+  METHOD cold_start.
+    DATA ls_answer         TYPE ty_test_answer.
+    DATA lt_tip_blob_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    IF gv_test_remote = abap_true.
+      ls_answer = next_test_answer( 'cold_start' ).
+      report_progress( ii_progress = ii_progress
+        iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_resolve
+        iv_text = |Git: materializing tip snapshot ({ lines( ls_answer-objects ) } blobs)| ).
+      IF ls_answer-ortec_error IS BOUND.
+        RAISE EXCEPTION ls_answer-ortec_error.
+      ENDIF.
+      RETURN.
+    ENDIF.
+
+    zcl_abapgit_ortec_cold_init=>acquire_blobless_graph(
+      EXPORTING
+        iv_url        = iv_url
+        iv_repo_key   = iv_repo_key
+        iv_tip_commit = iv_tip_commit
+      IMPORTING
+        et_tip_blob_sha1s = lt_tip_blob_sha1s ).
+
+    report_progress( ii_progress = ii_progress
+      iv_current = zcl_abapgit_ortec_pack_stream=>c_progress_phase_resolve
+      iv_text = |Git: materializing tip snapshot ({ lines( lt_tip_blob_sha1s ) } blobs)| ).
+
+    zcl_abapgit_ortec_cold_init=>materialize_tip_snapshot(
+      iv_url            = iv_url
+      iv_repo_key       = iv_repo_key
+      iv_branch_name    = iv_branch_name
+      iv_tip_commit     = iv_tip_commit
+      it_tip_blob_sha1s = lt_tip_blob_sha1s ).
+  ENDMETHOD.
+
+
+  METHOD send_pack.
+    DATA ls_answer TYPE ty_test_answer.
+
+    IF gv_test_remote = abap_true.
+      ls_answer = next_test_answer( |receive_pack { iv_branch_name } { iv_old } { iv_new }| ).
+      IF ls_answer-error IS BOUND.
+        RAISE EXCEPTION ls_answer-error.
+      ENDIF.
+      RETURN.
+    ENDIF.
+
+    zcl_abapgit_git_transport=>receive_pack(
+      iv_url         = iv_url
+      iv_old         = iv_old
+      iv_new         = iv_new
+      iv_branch_name = iv_branch_name
+      iv_pack        = iv_pack ).
+  ENDMETHOD.
+
+
+  METHOD next_test_answer.
+    APPEND iv_call TO gt_test_calls.
+    READ TABLE gt_test_answers INTO rs_answer INDEX 1.
+    IF sy-subrc = 0.
+      DELETE gt_test_answers INDEX 1.
     ENDIF.
   ENDMETHOD.
 

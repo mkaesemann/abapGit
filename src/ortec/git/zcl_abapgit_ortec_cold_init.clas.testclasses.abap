@@ -1,5 +1,7 @@
+CLASS ltcl_cold_http DEFINITION DEFERRED.
 CLASS zcl_abapgit_ortec_cold_init DEFINITION LOCAL FRIENDS ltcl_cold_init.
 CLASS zcl_abapgit_ortec_cold_init DEFINITION LOCAL FRIENDS ltcl_cold_finalize.
+CLASS zcl_abapgit_ortec_cold_init DEFINITION LOCAL FRIENDS ltcl_cold_http.
 
 CLASS ltcl_cold_init DEFINITION FINAL
   FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
@@ -850,4 +852,616 @@ CLASS ltcl_cold_finalize IMPLEMENTATION.
 
   ENDMETHOD.
 
+ENDCLASS.
+
+"! HTTP client double: no network. Returns a fixed ref advertisement from
+"! GET_CDATA and queued responses from SEND_RECEIVE_CLOSE/_DATA (raises
+"! when the queue is empty), and records every request body.
+CLASS ltd_http_client DEFINITION INHERITING FROM zcl_abapgit_http_client FINAL FOR TESTING.
+  PUBLIC SECTION.
+    DATA mv_cdata       TYPE string.
+    DATA mt_responses   TYPE STANDARD TABLE OF xstring WITH EMPTY KEY.
+    DATA mt_requests    TYPE STANDARD TABLE OF xstring WITH EMPTY KEY.
+    DATA mv_close_count TYPE i.
+    DATA mv_raise_auth  TYPE abap_bool.
+    METHODS constructor.
+    METHODS close REDEFINITION.
+    METHODS get_cdata REDEFINITION.
+    METHODS set_headers REDEFINITION.
+    METHODS send_receive_close REDEFINITION.
+    METHODS send_receive_data REDEFINITION.
+  PRIVATE SECTION.
+    METHODS next_response
+      IMPORTING iv_data        TYPE xstring
+      RETURNING VALUE(rv_data) TYPE xstring
+      RAISING   zcx_abapgit_exception.
+ENDCLASS.
+
+CLASS ltd_http_client IMPLEMENTATION.
+  METHOD constructor.
+    DATA li_client TYPE REF TO if_http_client.
+    super->constructor( li_client ).
+  ENDMETHOD.
+  METHOD close.
+    mv_close_count = mv_close_count + 1.
+  ENDMETHOD.
+  METHOD get_cdata.
+    rv_value = mv_cdata.
+  ENDMETHOD.
+  METHOD set_headers.
+    RETURN.
+  ENDMETHOD.
+  METHOD send_receive_close.
+    rv_data = next_response( iv_data ).
+  ENDMETHOD.
+  METHOD send_receive_data.
+    rv_data = next_response( iv_data ).
+  ENDMETHOD.
+  METHOD next_response.
+    APPEND iv_data TO mt_requests.
+    IF mv_raise_auth = abap_true.
+      RAISE EXCEPTION TYPE zcx_abapgit_auth_required.
+    ENDIF.
+    IF mt_responses IS INITIAL.
+      zcx_abapgit_exception=>raise( 'Test double: no response queued' ).
+    ENDIF.
+    rv_data = mt_responses[ 1 ].
+    DELETE mt_responses INDEX 1.
+  ENDMETHOD.
+ENDCLASS.
+
+"! HTTP-level tests via the CREATE_CLIENT seam (GO_TEST_CLIENT): exercise
+"! ACQUIRE_BLOBLESS_GRAPH, MATERIALIZE_MISSING_BATCHES/MATERIALIZE_BATCH
+"! (incl. oversize split) and MATERIALIZE_TIP_SNAPSHOT end to end with real
+"! packs built by ZCL_ABAPGIT_GIT_PACK=>ENCODE, without any network call.
+CLASS ltcl_cold_http DEFINITION FINAL
+  FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+
+  PRIVATE SECTION.
+    CONSTANTS mc_repo   TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key VALUE 'ZAOG_CIH_TST'.
+    CONSTANTS mc_url    TYPE string VALUE 'https://example.invalid/ortec-cold-http.git'.
+    CONSTANTS mc_branch TYPE string VALUE 'refs/heads/main'.
+
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    DATA mo_client TYPE REF TO ltd_http_client.
+    DATA mt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA mv_commit TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA mv_tree   TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA mv_blob1  TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA mv_blob2  TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+    METHODS setup RAISING cx_static_check.
+    METHODS teardown.
+    METHODS cleanup_store.
+
+    "! Builds commit -> tree -> two blobs into MT_OBJECTS (nothing stored).
+    METHODS build_objects RAISING cx_static_check.
+    METHODS objects_of_type
+      IMPORTING iv_type           TYPE zif_abapgit_git_definitions=>ty_type
+                iv_sha1           TYPE zif_abapgit_git_definitions=>ty_sha1 OPTIONAL
+      RETURNING VALUE(rt_objects) TYPE zif_abapgit_definitions=>ty_objects_tt.
+    "! Wraps a pack into one side-band channel-1 pkt-line plus flush.
+    METHODS sideband
+      IMPORTING iv_pack        TYPE xstring
+      RETURNING VALUE(rv_data) TYPE xstring
+      RAISING   cx_static_check.
+    METHODS pack_of
+      IMPORTING it_objects     TYPE zif_abapgit_definitions=>ty_objects_tt
+      RETURNING VALUE(rv_data) TYPE xstring
+      RAISING   cx_static_check.
+    METHODS flush_only
+      RETURNING VALUE(rv_data) TYPE xstring.
+    METHODS request_text
+      IMPORTING iv_index       TYPE i
+      RETURNING VALUE(rv_text) TYPE string
+      RAISING   cx_static_check.
+
+    METHODS graph_persists_and_certifies FOR TESTING RAISING cx_static_check.
+    METHODS graph_without_pack_raises FOR TESTING RAISING cx_static_check.
+    METHODS graph_http_error_wrapped FOR TESTING RAISING cx_static_check.
+    METHODS graph_auth_passes_through FOR TESTING RAISING cx_static_check.
+    METHODS batches_fetch_missing_blobs FOR TESTING RAISING cx_static_check.
+    METHODS batches_oversize_split FOR TESTING RAISING cx_static_check.
+    METHODS batches_single_oversize_raises FOR TESTING RAISING cx_static_check.
+    METHODS batches_connect_error_raises FOR TESTING RAISING cx_static_check.
+    METHODS batches_connect_auth FOR TESTING RAISING cx_static_check.
+    METHODS graph_connect_error_wrapped FOR TESTING RAISING cx_static_check.
+    METHODS pure_helper_edges FOR TESTING RAISING cx_static_check.
+    "! Authentication requests must reach the caller. Accepts the
+    "! exception itself or as PREVIOUS of a wrapper: the productive
+    "! RAISE EXCEPTION of ZCX_ABAPGIT_AUTH_REQUIRED is not declared in the
+    "! RAISING clauses, so the runtime currently delivers CX_SY_NO_HANDLER.
+    METHODS assert_auth_reached
+      IMPORTING ix_error TYPE REF TO cx_root.
+    METHODS connect_error
+      RETURNING VALUE(rx_error) TYPE REF TO zcx_abapgit_exception.
+    METHODS batch_guards FOR TESTING RAISING cx_static_check.
+    METHODS batch_without_pack_raises FOR TESTING RAISING cx_static_check.
+    METHODS batch_auth_passes_through FOR TESTING RAISING cx_static_check.
+    METHODS split_single_entry FOR TESTING RAISING cx_static_check.
+    METHODS snapshot_fetches_and_publishes FOR TESTING RAISING cx_static_check.
+    METHODS snapshot_guards FOR TESTING RAISING cx_static_check.
+ENDCLASS.
+
+CLASS ltcl_cold_http IMPLEMENTATION.
+  METHOD class_setup.
+    DATA lt_tables TYPE if_osql_test_environment=>ty_t_sobjnames.
+    APPEND 'ZAOG_COMMIT_HIST' TO lt_tables.
+    APPEND 'ZAOG_REPO_STATE' TO lt_tables.
+    gi_environment = cl_osql_test_environment=>create( lt_tables ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
+    cleanup_store( ).
+    CREATE OBJECT mo_client.
+    mo_client->mv_cdata = |0000tip{ zcl_abapgit_git_utils=>get_null( ) }multi_ack side-band-64k filter | &&
+                          |allow-reachable-sha1-in-want{ cl_abap_char_utilities=>newline }|.
+    zcl_abapgit_ortec_cold_init=>go_test_client = mo_client.
+    build_objects( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    CLEAR zcl_abapgit_ortec_cold_init=>go_test_client.
+    CLEAR zcl_abapgit_ortec_cold_init=>gx_test_client_error.
+    cleanup_store( ).
+  ENDMETHOD.
+
+  METHOD assert_auth_reached.
+    DATA(lv_reached) = xsdbool( ix_error IS INSTANCE OF zcx_abapgit_auth_required
+      OR ( ix_error->previous IS BOUND AND ix_error->previous IS INSTANCE OF zcx_abapgit_auth_required ) ).
+    cl_abap_unit_assert=>assert_true( act = lv_reached msg = 'Authentication request must reach the caller' ).
+  ENDMETHOD.
+
+  METHOD connect_error.
+    TRY.
+        zcx_abapgit_exception=>raise( 'Test double: connection refused' ).
+      CATCH zcx_abapgit_exception INTO rx_error.
+        RETURN.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD batches_connect_error_raises.
+    zcl_abapgit_ortec_cold_init=>gx_test_client_error = connect_error( ).
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_missing_batches(
+          iv_url      = mc_url
+          iv_repo_key = mc_repo
+          it_sha1s    = VALUE #( ( mv_blob1 ) ) ).
+        cl_abap_unit_assert=>fail( 'A connection failure must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'client initialization failed' ) ).
+        cl_abap_unit_assert=>assert_bound( lx_error->previous ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_initial( mo_client->mt_requests ).
+    cl_abap_unit_assert=>assert_equals( act = mo_client->mv_close_count exp = 0 ).
+  ENDMETHOD.
+
+  METHOD batches_connect_auth.
+    zcl_abapgit_ortec_cold_init=>gx_test_client_error = NEW zcx_abapgit_auth_required( ).
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_missing_batches(
+          iv_url      = mc_url
+          iv_repo_key = mc_repo
+          it_sha1s    = VALUE #( ( mv_blob1 ) ) ).
+        cl_abap_unit_assert=>fail( 'Authentication request must not be swallowed' ).
+      CATCH cx_root INTO DATA(lx_error).
+        assert_auth_reached( lx_error ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD graph_connect_error_wrapped.
+    zcl_abapgit_ortec_cold_init=>gx_test_client_error = connect_error( ).
+    TRY.
+        zcl_abapgit_ortec_cold_init=>acquire_blobless_graph(
+          iv_url        = mc_url
+          iv_repo_key   = mc_repo
+          iv_tip_commit = mv_commit ).
+        cl_abap_unit_assert=>fail( 'A connection failure must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'connection refused' ) ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD pure_helper_edges.
+    " take_next_batch: start index below 1 is clamped, initial rows skipped.
+    zcl_abapgit_ortec_cold_init=>take_next_batch(
+      EXPORTING it_sha1s       = VALUE #( ( mv_blob1 ) ( '' ) ( mv_blob2 ) )
+                iv_start_index = 0
+                iv_max_rows    = 5
+      IMPORTING et_batch       = DATA(lt_batch)
+                ev_next_index  = DATA(lv_next) ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lt_batch
+      exp = VALUE zif_abapgit_git_definitions=>ty_sha1_tt( ( mv_blob1 ) ( mv_blob2 ) ) ).
+    cl_abap_unit_assert=>assert_equals( act = lv_next exp = 4 ).
+
+    " split_batch_in_half of an empty batch yields two empty halves.
+    zcl_abapgit_ortec_cold_init=>split_batch_in_half(
+      EXPORTING it_batch       = VALUE #( )
+      IMPORTING et_first_half  = DATA(lt_first)
+                et_second_half = DATA(lt_second) ).
+    cl_abap_unit_assert=>assert_initial( lt_first ).
+    cl_abap_unit_assert=>assert_initial( lt_second ).
+
+    " verify_batch_objects of an empty batch is a no-op.
+    zcl_abapgit_ortec_cold_init=>verify_batch_objects( iv_repo_key = mc_repo it_batch = VALUE #( ) ).
+
+    " calculate_next_batch_size: non-positive current size restarts at the initial size.
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_cold_init=>calculate_next_batch_size(
+              iv_current_rows = 0 iv_response_bytes = 10 iv_split_used = abap_false )
+      exp = zcl_abapgit_ortec_cold_init=>c_batch_rows_initial ).
+  ENDMETHOD.
+
+  METHOD cleanup_store.
+    " The SUT commits (COMMIT WORK in decode/persist and finalize), so
+    " delete and commit explicitly; drop the store's session read cache.
+    ROLLBACK WORK. "#EC CI_ROLLBACK
+    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+    COMMIT WORK.
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+  ENDMETHOD.
+
+  METHOD build_objects.
+    DATA lt_nodes  TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA ls_node   LIKE LINE OF lt_nodes.
+    DATA ls_commit TYPE zcl_abapgit_git_pack=>ty_commit.
+    DATA ls_object LIKE LINE OF mt_objects.
+
+    CLEAR mt_objects.
+
+    ls_object-type  = zif_abapgit_git_definitions=>c_type-blob.
+    ls_object-data  = zcl_abapgit_convert=>string_to_xstring_utf8( 'cold http blob one' ).
+    ls_object-sha1  = zcl_abapgit_hash=>sha1_blob( ls_object-data ).
+    ls_object-index = 1.
+    mv_blob1 = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+
+    ls_object-data  = zcl_abapgit_convert=>string_to_xstring_utf8( 'cold http blob two' ).
+    ls_object-sha1  = zcl_abapgit_hash=>sha1_blob( ls_object-data ).
+    ls_object-index = 2.
+    mv_blob2 = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+
+    ls_node-chmod = zif_abapgit_git_definitions=>c_chmod-file.
+    ls_node-name  = 'one.txt'.
+    ls_node-sha1  = mv_blob1.
+    APPEND ls_node TO lt_nodes.
+    ls_node-name  = 'two.txt'.
+    ls_node-sha1  = mv_blob2.
+    APPEND ls_node TO lt_nodes.
+
+    ls_object-type  = zif_abapgit_git_definitions=>c_type-tree.
+    ls_object-data  = zcl_abapgit_git_pack=>encode_tree( lt_nodes ).
+    ls_object-sha1  = zcl_abapgit_hash=>sha1_tree( ls_object-data ).
+    ls_object-index = 3.
+    mv_tree = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+
+    ls_commit-tree      = mv_tree.
+    ls_commit-author    = 'Test <test@example.com> 0 +0000'.
+    ls_commit-committer = 'Test <test@example.com> 0 +0000'.
+    ls_commit-body      = 'cold init http double'.
+    ls_object-type  = zif_abapgit_git_definitions=>c_type-commit.
+    ls_object-data  = zcl_abapgit_git_pack=>encode_commit( ls_commit ).
+    ls_object-sha1  = zcl_abapgit_hash=>sha1_commit( ls_object-data ).
+    ls_object-index = 4.
+    mv_commit = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+  ENDMETHOD.
+
+  METHOD objects_of_type.
+    LOOP AT mt_objects INTO DATA(ls_object) WHERE type = iv_type.
+      IF iv_sha1 IS INITIAL OR iv_sha1 = ls_object-sha1.
+        APPEND ls_object TO rt_objects.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD sideband.
+    CONSTANTS lc_band1 TYPE x LENGTH 1 VALUE '01'.
+    DATA lv_len_x TYPE x LENGTH 2.
+    DATA lv_len_c TYPE c LENGTH 4.
+
+    lv_len_x = xstrlen( iv_pack ) + 5.
+    lv_len_c = lv_len_x.
+    DATA(lv_header) = zcl_abapgit_convert=>string_to_xstring_utf8( CONV string( lv_len_c ) ).
+    DATA(lv_flush) = flush_only( ).
+    CONCATENATE lv_header lc_band1 iv_pack lv_flush INTO rv_data IN BYTE MODE.
+  ENDMETHOD.
+
+  METHOD pack_of.
+    rv_data = sideband( zcl_abapgit_git_pack=>encode( it_objects ) ).
+  ENDMETHOD.
+
+  METHOD flush_only.
+    rv_data = '30303030'.
+  ENDMETHOD.
+
+  METHOD request_text.
+    rv_text = zcl_abapgit_convert=>xstring_to_string_utf8( mo_client->mt_requests[ iv_index ] ).
+  ENDMETHOD.
+
+  METHOD graph_persists_and_certifies.
+    DATA lt_graph TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    APPEND LINES OF objects_of_type( zif_abapgit_git_definitions=>c_type-tree ) TO lt_graph.
+    APPEND LINES OF objects_of_type( zif_abapgit_git_definitions=>c_type-commit ) TO lt_graph.
+    APPEND pack_of( lt_graph ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_cold_init=>acquire_blobless_graph(
+      EXPORTING
+        iv_url            = mc_url
+        iv_repo_key       = mc_repo
+        iv_tip_commit     = mv_commit
+      IMPORTING
+        et_tip_blob_sha1s = DATA(lt_blobs) ).
+
+    SORT lt_blobs.
+    DATA(lt_expected) = VALUE zif_abapgit_git_definitions=>ty_sha1_tt( ( mv_blob1 ) ( mv_blob2 ) ).
+    SORT lt_expected.
+    cl_abap_unit_assert=>assert_equals( act = lt_blobs exp = lt_expected ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_tree ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_blob1 ) ).
+
+    DATA(ls_state) = zcl_abapgit_ortec_mat_state=>get_state( iv_repo_key = mc_repo iv_commit = mv_commit ).
+    cl_abap_unit_assert=>assert_equals(
+      act = ls_state-hist_level
+      exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-graph_complete ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
+    cl_abap_unit_assert=>assert_true( xsdbool( request_text( 1 ) CS 'filter blob:none' ) ).
+  ENDMETHOD.
+
+  METHOD graph_without_pack_raises.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+
+    TRY.
+        zcl_abapgit_ortec_cold_init=>acquire_blobless_graph(
+          iv_url        = mc_url
+          iv_repo_key   = mc_repo
+          iv_tip_commit = mv_commit ).
+        cl_abap_unit_assert=>fail( 'An empty response must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'returned no pack data' ) ).
+    ENDTRY.
+
+    DATA(ls_state) = zcl_abapgit_ortec_mat_state=>get_state( iv_repo_key = mc_repo iv_commit = mv_commit ).
+    cl_abap_unit_assert=>assert_differs(
+      act = ls_state-hist_level
+      exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-graph_complete ).
+  ENDMETHOD.
+
+  METHOD graph_http_error_wrapped.
+    " No response queued: the transport error is wrapped, keeping the cause.
+    TRY.
+        zcl_abapgit_ortec_cold_init=>acquire_blobless_graph(
+          iv_url        = mc_url
+          iv_repo_key   = mc_repo
+          iv_tip_commit = mv_commit ).
+        cl_abap_unit_assert=>fail( 'A transport error must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'Cold-init blobless fetch' ) ).
+        cl_abap_unit_assert=>assert_bound( lx_error->previous ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD graph_auth_passes_through.
+    mo_client->mv_raise_auth = abap_true.
+    TRY.
+        zcl_abapgit_ortec_cold_init=>acquire_blobless_graph(
+          iv_url        = mc_url
+          iv_repo_key   = mc_repo
+          iv_tip_commit = mv_commit ).
+        cl_abap_unit_assert=>fail( 'Authentication request must pass through' ).
+      CATCH cx_root INTO DATA(lx_error).
+        assert_auth_reached( lx_error ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD batches_fetch_missing_blobs.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-blob ) ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_cold_init=>materialize_missing_batches(
+      iv_url      = mc_url
+      iv_repo_key = mc_repo
+      it_sha1s    = VALUE #( ( mv_blob1 ) ( mv_blob2 ) ( mv_blob1 ) ) ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_blob1 ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_blob2 ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = mo_client->mv_close_count exp = 1 ).
+    cl_abap_unit_assert=>assert_true( xsdbool( request_text( 1 ) CS 'allow-reachable-sha1-in-want' ) ).
+  ENDMETHOD.
+
+  METHOD batches_oversize_split.
+    " First response exceeds the per-batch byte ceiling: the two-want batch
+    " is halved and each half is requested separately on the same client.
+    DATA lv_big TYPE xstring VALUE '00'.
+
+    WHILE xstrlen( lv_big ) <= zcl_abapgit_ortec_cold_init=>c_max_batch_response_bytes.
+      CONCATENATE lv_big lv_big INTO lv_big IN BYTE MODE.
+    ENDWHILE.
+    APPEND lv_big TO mo_client->mt_responses.
+    CLEAR lv_big.
+    APPEND pack_of( objects_of_type( iv_type = zif_abapgit_git_definitions=>c_type-blob iv_sha1 = mv_blob1 ) )
+      TO mo_client->mt_responses.
+    APPEND pack_of( objects_of_type( iv_type = zif_abapgit_git_definitions=>c_type-blob iv_sha1 = mv_blob2 ) )
+      TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_cold_init=>materialize_missing_batches(
+      iv_url      = mc_url
+      iv_repo_key = mc_repo
+      it_sha1s    = VALUE #( ( mv_blob1 ) ( mv_blob2 ) ) ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 3 ).
+    cl_abap_unit_assert=>assert_true( xsdbool( request_text( 2 ) CS |want { mv_blob1 }| ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( request_text( 3 ) CS |want { mv_blob2 }| ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_blob1 ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_blob2 ) ).
+    cl_abap_unit_assert=>assert_equals( act = mo_client->mv_close_count exp = 1 ).
+  ENDMETHOD.
+
+  METHOD batches_single_oversize_raises.
+    DATA lv_big TYPE xstring VALUE '00'.
+
+    WHILE xstrlen( lv_big ) <= zcl_abapgit_ortec_cold_init=>c_max_batch_response_bytes.
+      CONCATENATE lv_big lv_big INTO lv_big IN BYTE MODE.
+    ENDWHILE.
+    APPEND lv_big TO mo_client->mt_responses.
+    CLEAR lv_big.
+
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_missing_batches(
+          iv_url      = mc_url
+          iv_repo_key = mc_repo
+          it_sha1s    = VALUE #( ( mv_blob1 ) ) ).
+        cl_abap_unit_assert=>fail( 'A single oversized want cannot be split and must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'cannot be split further' ) ).
+    ENDTRY.
+
+    " The operation-owned client is closed on failure as well.
+    cl_abap_unit_assert=>assert_equals( act = mo_client->mv_close_count exp = 1 ).
+  ENDMETHOD.
+
+  METHOD batch_guards.
+    DATA lt_too_many TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lo_no_client TYPE REF TO zcl_abapgit_http_client.
+    DATA lv_raised TYPE i.
+
+    DO zcl_abapgit_ortec_fetch_req=>c_materialize_batch_max + 1 TIMES.
+      APPEND mv_blob1 TO lt_too_many.
+    ENDDO.
+
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_batch(
+          iv_url = mc_url iv_repo_key = mc_repo it_batch = VALUE #( )
+          iv_server_caps = mo_client->mv_cdata io_client = mo_client ).
+      CATCH zcx_abapgit_ortec_git.
+        lv_raised = lv_raised + 1.
+    ENDTRY.
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_batch(
+          iv_url = mc_url iv_repo_key = mc_repo it_batch = lt_too_many
+          iv_server_caps = mo_client->mv_cdata io_client = mo_client ).
+      CATCH zcx_abapgit_ortec_git.
+        lv_raised = lv_raised + 1.
+    ENDTRY.
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_batch(
+          iv_url = mc_url iv_repo_key = mc_repo it_batch = VALUE #( ( mv_blob1 ) )
+          iv_server_caps = mo_client->mv_cdata io_client = lo_no_client ).
+      CATCH zcx_abapgit_ortec_git.
+        lv_raised = lv_raised + 1.
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_equals( act = lv_raised exp = 3 ).
+    cl_abap_unit_assert=>assert_initial( mo_client->mt_requests ).
+  ENDMETHOD.
+
+  METHOD batch_without_pack_raises.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_batch(
+          iv_url = mc_url iv_repo_key = mc_repo it_batch = VALUE #( ( mv_blob1 ) )
+          iv_server_caps = mo_client->mv_cdata io_client = mo_client ).
+        cl_abap_unit_assert=>fail( 'An empty batch response must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'returned no pack data' ) ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD batch_auth_passes_through.
+    mo_client->mv_raise_auth = abap_true.
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_batch(
+          iv_url = mc_url iv_repo_key = mc_repo it_batch = VALUE #( ( mv_blob1 ) )
+          iv_server_caps = mo_client->mv_cdata io_client = mo_client ).
+        cl_abap_unit_assert=>fail( 'Authentication request must pass through' ).
+      CATCH cx_root INTO DATA(lx_error).
+        assert_auth_reached( lx_error ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD split_single_entry.
+    zcl_abapgit_ortec_cold_init=>split_batch_in_half(
+      EXPORTING it_batch       = VALUE #( ( mv_blob1 ) )
+      IMPORTING et_first_half  = DATA(lt_first)
+                et_second_half = DATA(lt_second) ).
+    cl_abap_unit_assert=>assert_equals( act = lt_first exp = VALUE zif_abapgit_git_definitions=>ty_sha1_tt( ( mv_blob1 ) ) ).
+    cl_abap_unit_assert=>assert_initial( lt_second ).
+  ENDMETHOD.
+
+  METHOD snapshot_fetches_and_publishes.
+    " Commit + tree + blob one are stored locally; blob two is missing and
+    " must be fetched through the double before the snapshot is published.
+    LOOP AT mt_objects INTO DATA(ls_object) WHERE sha1 <> mv_blob2.
+      zcl_abapgit_ortec_obj_store=>store_object(
+        iv_repo_key = mc_repo
+        iv_sha1     = ls_object-sha1
+        iv_type     = ls_object-type
+        iv_data     = ls_object-data ).
+    ENDLOOP.
+    " Documented precondition: the tip is already GRAPH_COMPLETE.
+    DATA(lv_attempt) = zcl_abapgit_ortec_mat_state=>begin_attempt( iv_repo_key = mc_repo iv_commit = mv_commit ).
+    zcl_abapgit_ortec_mat_state=>mark_graph_complete(
+      iv_repo_key = mc_repo iv_commit = mv_commit iv_attempt_id = lv_attempt ).
+    COMMIT WORK.
+    APPEND pack_of( objects_of_type( iv_type = zif_abapgit_git_definitions=>c_type-blob iv_sha1 = mv_blob2 ) )
+      TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_cold_init=>materialize_tip_snapshot(
+      iv_url         = mc_url
+      iv_repo_key    = mc_repo
+      iv_branch_name = mc_branch
+      iv_tip_commit  = mv_commit ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
+    cl_abap_unit_assert=>assert_true( xsdbool( request_text( 1 ) CS |want { mv_blob2 }| ) ).
+    cl_abap_unit_assert=>assert_false( xsdbool( request_text( 1 ) CS |want { mv_blob1 }| ) ).
+
+    DATA(ls_state) = zcl_abapgit_ortec_mat_state=>get_state( iv_repo_key = mc_repo iv_commit = mv_commit ).
+    cl_abap_unit_assert=>assert_equals(
+      act = ls_state-hist_level
+      exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-full_complete ).
+    cl_abap_unit_assert=>assert_equals(
+      act = ls_state-snap_state
+      exp = zcl_abapgit_ortec_mat_state=>cs_snap_state-complete ).
+  ENDMETHOD.
+
+  METHOD snapshot_guards.
+    DATA lv_raised TYPE i.
+
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_tip_snapshot(
+          iv_url = mc_url iv_repo_key = '' iv_branch_name = mc_branch iv_tip_commit = mv_commit ).
+      CATCH zcx_abapgit_ortec_git.
+        lv_raised = lv_raised + 1.
+    ENDTRY.
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_tip_snapshot(
+          iv_url = mc_url iv_repo_key = mc_repo iv_branch_name = '' iv_tip_commit = mv_commit ).
+      CATCH zcx_abapgit_ortec_git.
+        lv_raised = lv_raised + 1.
+    ENDTRY.
+    TRY.
+        zcl_abapgit_ortec_cold_init=>materialize_tip_snapshot(
+          iv_url = mc_url iv_repo_key = mc_repo iv_branch_name = mc_branch iv_tip_commit = '' ).
+      CATCH zcx_abapgit_ortec_git.
+        lv_raised = lv_raised + 1.
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_equals( act = lv_raised exp = 3 ).
+    cl_abap_unit_assert=>assert_initial( mo_client->mt_requests ).
+  ENDMETHOD.
 ENDCLASS.

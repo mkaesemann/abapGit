@@ -1,4 +1,5 @@
-CLASS zcl_abapgit_ortec_porcelain DEFINITION LOCAL FRIENDS ltcl_porcelain.
+CLASS ltcl_porcelain_seam DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_porcelain DEFINITION LOCAL FRIENDS ltcl_porcelain ltcl_porcelain_seam.
 
 CLASS ltcl_porcelain DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
 
@@ -761,4 +762,1222 @@ CLASS ltcl_porcelain IMPLEMENTATION.
   "     invalidate_all_history_wide.
   " See regression_variant_b_package_e_checkpoint_1.md for the full
   " finding-to-fix record.
+ENDCLASS.
+
+"! Branch list double: every branch's remote tip is MV_SHA1.
+CLASS ltd_pc_branch_list DEFINITION FOR TESTING FINAL.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_git_branch_list PARTIALLY IMPLEMENTED.
+    DATA mv_sha1 TYPE zif_abapgit_git_definitions=>ty_sha1.
+ENDCLASS.
+
+CLASS ltd_pc_branch_list IMPLEMENTATION.
+  METHOD zif_abapgit_git_branch_list~find_by_name.
+    rs_branch-name = iv_branch_name.
+    rs_branch-sha1 = mv_sha1.
+  ENDMETHOD.
+ENDCLASS.
+
+"! Standard transport double (ZCL_ABAPGIT_GIT_INJECTOR) for the remote
+"! branch tip lookup of PULL_BY_BRANCH.
+CLASS ltd_pc_git_transport DEFINITION FOR TESTING FINAL.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_git_transport.
+    DATA mo_branches TYPE REF TO ltd_pc_branch_list.
+ENDCLASS.
+
+CLASS ltd_pc_git_transport IMPLEMENTATION.
+  METHOD zif_abapgit_git_transport~branches.
+    ri_branch_list = mo_branches.
+  ENDMETHOD.
+ENDCLASS.
+
+"! Progress double: records every text, optionally fails on SHOW, and plays
+"! the remote side of a cold start: MT_STORE is persisted under MV_REPO when
+"! the tip snapshot is materialized (where COLD_INIT writes the objects).
+CLASS ltd_pc_progress DEFINITION FOR TESTING FINAL.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_progress.
+    DATA mt_texts TYPE string_table.
+    DATA mv_raise TYPE abap_bool.
+    DATA mt_store TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA mv_repo  TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key.
+ENDCLASS.
+
+CLASS ltd_pc_progress IMPLEMENTATION.
+  METHOD zif_abapgit_progress~show.
+    APPEND |{ iv_text }| TO mt_texts.
+    IF mt_store IS NOT INITIAL AND iv_text CS 'materializing tip snapshot'.
+      TRY.
+          zcl_abapgit_ortec_obj_store=>store_objects( iv_repo_key = mv_repo
+                                                      it_objects  = mt_store ).
+        CATCH zcx_abapgit_ortec_git INTO DATA(lx_store).
+          zcx_abapgit_exception=>raise_with_text( lx_store ).
+      ENDTRY.
+      zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+      CLEAR mt_store.
+    ENDIF.
+    IF mv_raise = abap_true.
+      zcx_abapgit_exception=>raise( 'Test double: progress display failed' ).
+    ENDIF.
+  ENDMETHOD.
+  METHOD zif_abapgit_progress~set_total.
+    RETURN.
+  ENDMETHOD.
+  METHOD zif_abapgit_progress~off.
+    RETURN.
+  ENDMETHOD.
+ENDCLASS.
+
+"! Drives PULL_BY_BRANCH, PULL_BY_COMMIT, PUSH and the private tree/blob
+"! helpers through the class's own test seam (GV_TEST_REMOTE answer queue,
+"! GR_TEST_ACTIVE) plus the transport injector and the progress singleton.
+"! Repository state/history tables are OSQL doubles; ZAOG_OBJ_STORE is real
+"! but only ever written under the dedicated test key MC_REPO.
+CLASS ltcl_porcelain_seam DEFINITION FINAL
+  FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+
+  PRIVATE SECTION.
+    CONSTANTS mc_repo      TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key VALUE 'ZAOG_PCH_TST'.
+    CONSTANTS mc_url       TYPE string VALUE 'https://example.invalid/ortec-porcelain-seam.git'.
+    CONSTANTS mc_other_url TYPE string VALUE 'https://example.invalid/ortec-porcelain-unknown.git'.
+    CONSTANTS mc_branch    TYPE string VALUE 'refs/heads/main'.
+    CONSTANTS mc_register  TYPE string VALUE 'refs/heads/zz_register'.
+    CONSTANTS mc_other     TYPE zif_abapgit_git_definitions=>ty_sha1
+      VALUE 'abababababababababababababababababababab'.
+
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    DATA mo_transport TYPE REF TO ltd_pc_git_transport.
+    DATA mo_progress  TYPE REF TO ltd_pc_progress.
+    DATA mt_objects   TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA mv_blob1     TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA mv_blob2     TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA mv_sub_tree  TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA mv_tree      TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA mv_commit    TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+    METHODS setup RAISING cx_static_check.
+    METHODS teardown.
+    METHODS cleanup_store.
+
+    "! commit -> root tree (one.txt, sub/) -> sub tree (two.txt) into MT_OBJECTS
+    METHODS build_objects RAISING cx_static_check.
+    METHODS tree_object
+      IMPORTING it_nodes         TYPE zcl_abapgit_git_pack=>ty_nodes_tt
+      RETURNING VALUE(rs_object) TYPE zif_abapgit_definitions=>ty_object
+      RAISING   zcx_abapgit_exception.
+    METHODS without_blobs
+      RETURNING VALUE(rt_objects) TYPE zif_abapgit_definitions=>ty_objects_tt.
+    METHODS store_all RAISING cx_static_check.
+    METHODS answer
+      IMPORTING it_objects     TYPE zif_abapgit_definitions=>ty_objects_tt OPTIONAL
+                iv_commit      TYPE zif_abapgit_git_definitions=>ty_sha1 OPTIONAL
+                ix_error       TYPE REF TO zcx_abapgit_exception OPTIONAL
+                ix_ortec_error TYPE REF TO zcx_abapgit_ortec_git OPTIONAL.
+    METHODS error
+      IMPORTING iv_text         TYPE string
+      RETURNING VALUE(rx_error) TYPE REF TO zcx_abapgit_exception.
+    METHODS certify
+      IMPORTING iv_commit  TYPE zif_abapgit_git_definitions=>ty_sha1
+                iv_publish TYPE abap_bool DEFAULT abap_false
+      RAISING   cx_static_check.
+    METHODS set_active
+      IMPORTING iv_active TYPE abap_bool.
+    METHODS texts_contain
+      IMPORTING iv_pattern       TYPE string
+      RETURNING VALUE(rv_found) TYPE abap_bool.
+
+    " PULL_BY_BRANCH
+    METHODS branch_inactive_registered  FOR TESTING RAISING cx_static_check.
+    METHODS branch_inactive_unknown_url FOR TESTING RAISING cx_static_check.
+    METHODS branch_backfill_warm_cache  FOR TESTING RAISING cx_static_check.
+    METHODS branch_warm_seed_missing    FOR TESTING RAISING cx_static_check.
+    METHODS branch_cold_start           FOR TESTING RAISING cx_static_check.
+    METHODS branch_cold_start_fails     FOR TESTING RAISING cx_static_check.
+    METHODS branch_certified_increment  FOR TESTING RAISING cx_static_check.
+    METHODS branch_unknown_tip          FOR TESTING RAISING cx_static_check.
+    METHODS branch_fetch_fails          FOR TESTING RAISING cx_static_check.
+    METHODS branch_pull_fails           FOR TESTING RAISING cx_static_check.
+    " PULL_BY_COMMIT
+    METHODS commit_inactive             FOR TESTING RAISING cx_static_check.
+    METHODS commit_active_progress_fail FOR TESTING RAISING cx_static_check.
+    " PUSH / RECEIVE_PACK_PUSH / BUILD_TREES / BUILD_NEW_FILES
+    METHODS push_add_rm_new_folders     FOR TESTING RAISING cx_static_check.
+    METHODS push_blobs_from_old_and_db  FOR TESTING RAISING cx_static_check.
+    METHODS push_blob_missing           FOR TESTING RAISING cx_static_check.
+    METHODS push_unsupported_method     FOR TESTING RAISING cx_static_check.
+    METHODS push_send_fails             FOR TESTING RAISING cx_static_check.
+    " PULL
+    METHODS pull_commit_missing         FOR TESTING RAISING cx_static_check.
+    METHODS pull_blobs_from_store       FOR TESTING RAISING cx_static_check.
+    METHODS pull_blob_missing           FOR TESTING RAISING cx_static_check.
+    " WALK / WALK_TREE / FULL_TREE / MATERIALIZE_FROM_MANIFEST
+    METHODS walk_objects_and_manifest   FOR TESTING RAISING cx_static_check.
+    METHODS walk_blob_objects_only      FOR TESTING RAISING cx_static_check.
+    METHODS walk_from_store             FOR TESTING RAISING cx_static_check.
+    METHODS walk_wrong_types            FOR TESTING RAISING cx_static_check.
+    METHODS walk_blob_missing           FOR TESTING RAISING cx_static_check.
+    METHODS walk_tree_errors            FOR TESTING RAISING cx_static_check.
+    METHODS walk_tree_many_entries      FOR TESTING RAISING cx_static_check.
+    METHODS full_tree_by_url_errors     FOR TESTING RAISING cx_static_check.
+    METHODS materialize_skips_progress  FOR TESTING RAISING cx_static_check.
+    METHODS branch_inactive_pull_fails  FOR TESTING RAISING cx_static_check.
+    METHODS commit_fetch_fails          FOR TESTING RAISING cx_static_check.
+    METHODS push_only_rm                FOR TESTING RAISING cx_static_check.
+    METHODS trees_of_nothing            FOR TESTING RAISING cx_static_check.
+    METHODS pull_empty_tree             FOR TESTING RAISING cx_static_check.
+    METHODS pull_skips_executable       FOR TESTING RAISING cx_static_check.
+    METHODS new_files_sha1_not_a_blob   FOR TESTING RAISING cx_static_check.
+    METHODS is_active_without_override  FOR TESTING RAISING cx_static_check.
+    METHODS new_files_in_windows        FOR TESTING RAISING cx_static_check.
+ENDCLASS.
+
+CLASS ltcl_porcelain_seam IMPLEMENTATION.
+
+  METHOD class_setup.
+    DATA lt_tables TYPE if_osql_test_environment=>ty_t_sobjnames.
+    APPEND 'ZAOG_REPO_STATE' TO lt_tables.
+    APPEND 'ZAOG_COMMIT_HIST' TO lt_tables.
+    APPEND 'ZAOG_FETCH_SESS' TO lt_tables.
+    APPEND 'ZAOG_RAW_PACK' TO lt_tables.
+    APPEND 'ZAOG_PACK_IDX' TO lt_tables.
+    APPEND 'ZAOG_PACK_META' TO lt_tables.
+    gi_environment = cl_osql_test_environment=>create( lt_tables ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
+    cleanup_store( ).
+    build_objects( ).
+
+    zcl_abapgit_ortec_porcelain=>gv_test_remote = abap_true.
+    CLEAR: zcl_abapgit_ortec_porcelain=>gt_test_answers,
+           zcl_abapgit_ortec_porcelain=>gt_test_calls.
+    set_active( abap_false ).
+    DELETE TABLE zcl_abapgit_ortec_porcelain=>gt_pull_cache WITH TABLE KEY repo_key = mc_repo.
+
+    CREATE OBJECT mo_transport.
+    CREATE OBJECT mo_transport->mo_branches.
+    zcl_abapgit_git_injector=>set_git_transport( mo_transport ).
+
+    CREATE OBJECT mo_progress.
+    mo_progress->mv_repo = mc_repo.
+    zcl_abapgit_progress=>set_instance( mo_progress ).
+
+    " URL -> MC_REPO mapping, registered on a branch no test reads.
+    zcl_abapgit_ortec_repo_state=>update_after_fetch(
+      iv_repo_key    = mc_repo
+      iv_branch_name = mc_register
+      iv_url         = mc_url
+      iv_commit      = '' ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    DATA li_no_progress TYPE REF TO zif_abapgit_progress.
+
+    CLEAR: zcl_abapgit_ortec_porcelain=>gv_test_remote,
+           zcl_abapgit_ortec_porcelain=>gt_test_answers,
+           zcl_abapgit_ortec_porcelain=>gt_test_calls,
+           zcl_abapgit_ortec_porcelain=>gr_test_active.
+    DELETE TABLE zcl_abapgit_ortec_porcelain=>gt_pull_cache WITH TABLE KEY repo_key = mc_repo.
+    zcl_abapgit_git_injector=>set_git_transport( ).
+    zcl_abapgit_progress=>set_instance( li_no_progress ).
+    cleanup_store( ).
+  ENDMETHOD.
+
+  METHOD cleanup_store.
+    " The SUT commits (backfill, persistence), so delete and commit
+    " explicitly and drop the store's session read cache.
+    ROLLBACK WORK. "#EC CI_ROLLBACK
+    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+    COMMIT WORK.
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+  ENDMETHOD.
+
+  METHOD build_objects.
+    DATA lt_nodes  TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA ls_node   LIKE LINE OF lt_nodes.
+    DATA ls_commit TYPE zcl_abapgit_git_pack=>ty_commit.
+    DATA ls_object LIKE LINE OF mt_objects.
+
+    CLEAR mt_objects.
+
+    ls_object-type = zif_abapgit_git_definitions=>c_type-blob.
+    ls_object-data = zcl_abapgit_convert=>string_to_xstring_utf8( 'porcelain seam blob one' ).
+    ls_object-sha1 = zcl_abapgit_hash=>sha1_blob( ls_object-data ).
+    mv_blob1 = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+
+    ls_object-data = zcl_abapgit_convert=>string_to_xstring_utf8( 'porcelain seam blob two' ).
+    ls_object-sha1 = zcl_abapgit_hash=>sha1_blob( ls_object-data ).
+    mv_blob2 = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+
+    ls_node-chmod = zif_abapgit_git_definitions=>c_chmod-file.
+    ls_node-name  = 'two.txt'.
+    ls_node-sha1  = mv_blob2.
+    APPEND ls_node TO lt_nodes.
+    ls_object = tree_object( lt_nodes ).
+    mv_sub_tree = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+
+    CLEAR lt_nodes.
+    ls_node-chmod = zif_abapgit_git_definitions=>c_chmod-file.
+    ls_node-name  = 'one.txt'.
+    ls_node-sha1  = mv_blob1.
+    APPEND ls_node TO lt_nodes.
+    ls_node-chmod = zif_abapgit_git_definitions=>c_chmod-dir.
+    ls_node-name  = 'sub'.
+    ls_node-sha1  = mv_sub_tree.
+    APPEND ls_node TO lt_nodes.
+    ls_object = tree_object( lt_nodes ).
+    mv_tree = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+
+    ls_commit-tree      = mv_tree.
+    ls_commit-author    = 'Test <test@example.com> 0 +0000'.
+    ls_commit-committer = 'Test <test@example.com> 0 +0000'.
+    ls_commit-body      = 'porcelain seam'.
+    CLEAR ls_object.
+    ls_object-type = zif_abapgit_git_definitions=>c_type-commit.
+    ls_object-data = zcl_abapgit_git_pack=>encode_commit( ls_commit ).
+    ls_object-sha1 = zcl_abapgit_hash=>sha1_commit( ls_object-data ).
+    mv_commit = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+  ENDMETHOD.
+
+  METHOD tree_object.
+    rs_object-type = zif_abapgit_git_definitions=>c_type-tree.
+    rs_object-data = zcl_abapgit_git_pack=>encode_tree( it_nodes ).
+    rs_object-sha1 = zcl_abapgit_hash=>sha1_tree( rs_object-data ).
+  ENDMETHOD.
+
+  METHOD without_blobs.
+    LOOP AT mt_objects INTO DATA(ls_object).
+      IF ls_object-type <> zif_abapgit_git_definitions=>c_type-blob.
+        APPEND ls_object TO rt_objects.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD store_all.
+    zcl_abapgit_ortec_obj_store=>store_objects( iv_repo_key = mc_repo
+                                                it_objects  = mt_objects ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+  ENDMETHOD.
+
+  METHOD answer.
+    DATA ls_answer TYPE zcl_abapgit_ortec_porcelain=>ty_test_answer.
+    ls_answer-objects     = it_objects.
+    ls_answer-commit      = iv_commit.
+    ls_answer-error       = ix_error.
+    ls_answer-ortec_error = ix_ortec_error.
+    APPEND ls_answer TO zcl_abapgit_ortec_porcelain=>gt_test_answers.
+  ENDMETHOD.
+
+  METHOD error.
+    TRY.
+        zcx_abapgit_exception=>raise( iv_text ).
+      CATCH zcx_abapgit_exception INTO rx_error.
+        RETURN.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD certify.
+    DATA(lv_attempt) = zcl_abapgit_ortec_mat_state=>begin_attempt( iv_repo_key = mc_repo
+                                                                  iv_commit   = iv_commit ).
+    zcl_abapgit_ortec_mat_state=>mark_graph_complete( iv_repo_key   = mc_repo
+                                                      iv_commit     = iv_commit
+                                                      iv_attempt_id = lv_attempt ).
+    zcl_abapgit_ortec_mat_state=>mark_full_complete( iv_repo_key   = mc_repo
+                                                     iv_commit     = iv_commit
+                                                     iv_attempt_id = lv_attempt ).
+    IF iv_publish = abap_true.
+      zcl_abapgit_ortec_mat_state=>publish_snapshot_complete( iv_repo_key    = mc_repo
+                                                              iv_branch_name = mc_branch
+                                                              iv_commit      = iv_commit
+                                                              iv_attempt_id  = lv_attempt ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD set_active.
+    zcl_abapgit_ortec_porcelain=>gr_test_active = NEW abap_bool( iv_active ).
+  ENDMETHOD.
+
+  METHOD texts_contain.
+    LOOP AT mo_progress->mt_texts INTO DATA(lv_text).
+      IF lv_text CP iv_pattern.
+        rv_found = abap_true.
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD branch_inactive_registered.
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                                   iv_branch_name = mc_branch ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_result-commit
+                                        exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_porcelain=>gt_test_calls
+                                        exp = VALUE string_table( ( `upload_pack_by_branch` ) ) ).
+    " ORTEC inactive: the session cache is not filled
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_porcelain=>get_cached_pull( iv_repo_key = mc_repo
+                                                    iv_commit   = mv_commit ) ).
+    cl_abap_unit_assert=>assert_true( texts_contain( 'Git: completed (2 files)' ) ).
+  ENDMETHOD.
+
+  METHOD branch_inactive_unknown_url.
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_other_url
+                                                                   iv_branch_name = mc_branch ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-objects )
+                                        exp = lines( mt_objects ) ).
+  ENDMETHOD.
+
+  METHOD branch_backfill_warm_cache.
+    " Everything is stored locally but not certified: COLD_BRANCH, then the
+    " one local backfill certifies it and the pull runs WARM_UNCHANGED.
+    set_active( abap_true ).
+    store_all( ).
+    mo_transport->mo_branches->mv_sha1 = mv_commit.
+
+    DATA(ls_first) = zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                                  iv_branch_name = mc_branch ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_first-commit
+                                        exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_first-files )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_first-objects )
+                                        exp = 1 ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_porcelain=>gt_test_calls ).
+    cl_abap_unit_assert=>assert_true( texts_contain( '*cache reuse*' ) ).
+
+    " Same commit again: served from the session cache
+    DATA(ls_second) = zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                                   iv_branch_name = mc_branch ).
+    cl_abap_unit_assert=>assert_equals( act = ls_second
+                                        exp = ls_first ).
+    cl_abap_unit_assert=>assert_true( texts_contain( '*session cache*' ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_porcelain=>gt_test_calls ).
+  ENDMETHOD.
+
+  METHOD branch_warm_seed_missing.
+    " Certificate says SNAPSHOT_COMPLETE, but the commit object is gone
+    set_active( abap_true ).
+    certify( iv_commit  = mv_commit
+             iv_publish = abap_true ).
+    mo_transport->mo_branches->mv_sha1 = mv_commit.
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                     iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'Missing warm seed commit must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_not_initial( lx_error->get_text( ) ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_porcelain=>gt_test_calls ).
+  ENDMETHOD.
+
+  METHOD branch_cold_start.
+    " Nothing local: COLD_BRANCH, backfill not possible, cold start writes
+    " the graph and the tip snapshot (played by the progress double).
+    set_active( abap_true ).
+    mo_transport->mo_branches->mv_sha1 = mv_commit.
+    mo_progress->mt_store = mt_objects.
+    answer( it_objects = mt_objects ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                                   iv_branch_name = mc_branch ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_porcelain=>gt_test_calls
+                                        exp = VALUE string_table( ( `cold_start` ) ) ).
+    cl_abap_unit_assert=>assert_true( texts_contain( '*cold start)' ) ).
+    cl_abap_unit_assert=>assert_not_initial(
+      zcl_abapgit_ortec_porcelain=>get_cached_pull( iv_repo_key = mc_repo
+                                                    iv_commit   = mv_commit ) ).
+  ENDMETHOD.
+
+  METHOD branch_cold_start_fails.
+    set_active( abap_true ).
+    mo_transport->mo_branches->mv_sha1 = mv_commit.
+    answer( ix_ortec_error = NEW zcx_abapgit_ortec_git( iv_text = 'Test cold start failed' ) ).
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                     iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'Cold start failure must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+                                             exp = '*cold start failed*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD branch_certified_increment.
+    " Another commit is FULL-certified: INCREMENTAL_UPDATE via upload-pack
+    set_active( abap_true ).
+    certify( mc_other ).
+    mo_transport->mo_branches->mv_sha1 = mv_commit.
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                                   iv_branch_name = mc_branch ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_porcelain=>gt_test_calls
+                                        exp = VALUE string_table( ( `upload_pack_by_branch` ) ) ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_porcelain=>get_cached_pull( iv_repo_key = mc_repo
+                                                          iv_commit   = mv_commit )
+      exp = ls_result ).
+  ENDMETHOD.
+
+  METHOD branch_unknown_tip.
+    " Remote tip not advertised: no classification, plain upload-pack
+    set_active( abap_true ).
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                                   iv_branch_name = mc_branch ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_result-commit
+                                        exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_porcelain=>gt_test_calls )
+                                        exp = 1 ).
+  ENDMETHOD.
+
+  METHOD branch_fetch_fails.
+    answer( ix_error = error( 'Test upload-pack failed' ) ).
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                     iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'Upload-pack failure must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_equals( act = lx_error->get_text( )
+                                            exp = 'Test upload-pack failed' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD branch_pull_fails.
+    " Fetched pack lacks the blobs and the store has none: the pull error is
+    " not a walk error, so it is raised without a recovery round trip.
+    set_active( abap_true ).
+    answer( it_objects = without_blobs( )
+            iv_commit  = mv_commit ).
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                     iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'Missing blobs must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+                                             exp = '*not found*' ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_porcelain=>gt_test_calls )
+                                        exp = 1 ).
+  ENDMETHOD.
+
+  METHOD commit_inactive.
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>pull_by_commit( iv_url         = mc_url
+                                                                   iv_commit_hash = mv_commit ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_result-commit
+                                        exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_porcelain=>gt_test_calls
+                                        exp = VALUE string_table( ( `upload_pack_by_commit` ) ) ).
+  ENDMETHOD.
+
+  METHOD commit_active_progress_fail.
+    " A failing progress display never fails the pull
+    set_active( abap_true ).
+    mo_progress->mv_raise = abap_true.
+    answer( it_objects = mt_objects
+            iv_commit  = mv_commit ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>pull_by_commit( iv_url         = mc_url
+                                                                   iv_commit_hash = mv_commit ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_not_initial( mo_progress->mt_texts ).
+  ENDMETHOD.
+
+  METHOD push_add_rm_new_folders.
+    DATA ls_comment TYPE zif_abapgit_git_definitions=>ty_comment.
+    DATA lo_stage   TYPE REF TO zcl_abapgit_stage.
+
+    DATA(lv_three) = zcl_abapgit_convert=>string_to_xstring_utf8( 'porcelain seam three' ).
+
+    CREATE OBJECT lo_stage.
+    lo_stage->add( iv_path     = '/new/'
+                   iv_filename = 'three.txt'
+                   iv_data     = lv_three ).
+    " identical folder and blob: both are packed only once
+    lo_stage->add( iv_path     = '/new2/'
+                   iv_filename = 'three.txt'
+                   iv_data     = lv_three ).
+    lo_stage->add( iv_path     = '/new3/deep/'
+                   iv_filename = 'four.txt'
+                   iv_data     = zcl_abapgit_convert=>string_to_xstring_utf8( 'porcelain seam four' ) ).
+    lo_stage->rm( iv_path     = '/sub/'
+                  iv_filename = 'two.txt' ).
+
+    ls_comment-committer-name  = 'Committer'.
+    ls_comment-committer-email = 'committer@example.com'.
+    ls_comment-author-name     = 'Author'.
+    ls_comment-author-email    = 'author@example.com'.
+    ls_comment-comment         = 'porcelain seam push'.
+    ls_comment-time            = 1700000000.
+
+    answer( ).
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>push( is_comment     = ls_comment
+                                                         io_stage       = lo_stage
+                                                         it_old_objects = mt_objects
+                                                         iv_parent      = mv_commit
+                                                         iv_url         = mc_url
+                                                         iv_branch_name = mc_branch
+                                                         ii_progress    = mo_progress ).
+
+    cl_abap_unit_assert=>assert_not_initial( ls_result-branch ).
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-updated_files )
+                                        exp = 4 ).
+    " one.txt (unchanged, from the old objects) + 3 added files
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-new_files )
+                                        exp = 4 ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_porcelain=>gt_test_calls
+      exp = VALUE string_table( ( |receive_pack { mc_branch } { mv_commit } { ls_result-branch }| ) ) ).
+
+    DATA(lv_three_sha1) = zcl_abapgit_hash=>sha1_blob( lv_three ).
+    DATA(lv_three_blobs) = 0.
+    LOOP AT ls_result-new_objects INTO DATA(ls_object) USING KEY type
+         WHERE type = zif_abapgit_git_definitions=>c_type-blob AND sha1 = lv_three_sha1.
+      lv_three_blobs = lv_three_blobs + 1.
+    ENDLOOP.
+    cl_abap_unit_assert=>assert_equals( act = lv_three_blobs
+                                        exp = 1 ).
+  ENDMETHOD.
+
+  METHOD push_blobs_from_old_and_db.
+    DATA ls_comment   TYPE zif_abapgit_git_definitions=>ty_comment.
+    DATA lo_stage     TYPE REF TO zcl_abapgit_stage.
+    DATA lt_old_files TYPE zif_abapgit_git_definitions=>ty_files_tt.
+
+    " one.txt comes from the old files, two.txt from ZAOG_OBJ_STORE
+    store_all( ).
+    INSERT VALUE #( path     = '/'
+                    filename = 'one.txt'
+                    sha1     = mv_blob1
+                    data     = mt_objects[ KEY sha sha1 = mv_blob1 ]-data ) INTO TABLE lt_old_files.
+    " outdated old copy of two.txt: its sha1 differs, so it is not used
+    INSERT VALUE #( path     = '/sub/'
+                    filename = 'two.txt'
+                    sha1     = mc_other
+                    data     = mt_objects[ KEY sha sha1 = mv_blob1 ]-data ) INTO TABLE lt_old_files.
+
+    CREATE OBJECT lo_stage.
+    lo_stage->add( iv_path     = '/'
+                   iv_filename = 'three.txt'
+                   iv_data     = zcl_abapgit_convert=>string_to_xstring_utf8( 'porcelain seam three' ) ).
+
+    ls_comment-committer-name  = 'Committer'.
+    ls_comment-committer-email = 'committer@example.com'.
+    ls_comment-comment         = 'porcelain seam push without author'.
+
+    answer( ).
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>push( is_comment     = ls_comment
+                                                         io_stage       = lo_stage
+                                                         it_old_objects = without_blobs( )
+                                                         iv_parent      = mv_commit
+                                                         iv_url         = mc_url
+                                                         iv_branch_name = mc_branch
+                                                         it_old_files   = lt_old_files ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-new_files )
+                                        exp = 3 ).
+    READ TABLE ls_result-new_files INTO DATA(ls_two)
+         WITH TABLE KEY file_path COMPONENTS path = '/sub/' filename = 'two.txt'.
+    cl_abap_unit_assert=>assert_subrc( ).
+    cl_abap_unit_assert=>assert_equals( act = ls_two-data
+                                        exp = mt_objects[ KEY sha sha1 = mv_blob2 ]-data ).
+  ENDMETHOD.
+
+  METHOD push_blob_missing.
+    DATA ls_comment TYPE zif_abapgit_git_definitions=>ty_comment.
+    DATA lo_stage   TYPE REF TO zcl_abapgit_stage.
+
+    CREATE OBJECT lo_stage.
+    lo_stage->add( iv_path     = '/'
+                   iv_filename = 'three.txt'
+                   iv_data     = zcl_abapgit_convert=>string_to_xstring_utf8( 'porcelain seam three' ) ).
+    answer( ).
+    answer( ).
+
+    " Result not requested: the new file list is not rebuilt at all
+    zcl_abapgit_ortec_porcelain=>push( is_comment     = ls_comment
+                                       io_stage       = lo_stage
+                                       it_old_objects = without_blobs( )
+                                       iv_parent      = mv_commit
+                                       iv_url         = mc_url
+                                       iv_branch_name = mc_branch ).
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_porcelain=>gt_test_calls )
+                                        exp = 1 ).
+
+    TRY.
+        DATA(ls_result) = zcl_abapgit_ortec_porcelain=>push( is_comment     = ls_comment
+                                                             io_stage       = lo_stage
+                                                             it_old_objects = without_blobs( )
+                                                             iv_parent      = mv_commit
+                                                             iv_url         = mc_url
+                                                             iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( |Unresolvable unchanged blobs must raise ({ lines( ls_result-new_files ) })| ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+                                             exp = '*not found*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD push_unsupported_method.
+    DATA ls_comment TYPE zif_abapgit_git_definitions=>ty_comment.
+    DATA lo_stage   TYPE REF TO zcl_abapgit_stage.
+
+    CREATE OBJECT lo_stage.
+    lo_stage->ignore( iv_path     = '/'
+                      iv_filename = 'one.txt' ).
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>push( is_comment     = ls_comment
+                                           io_stage       = lo_stage
+                                           it_old_objects = mt_objects
+                                           iv_parent      = mv_commit
+                                           iv_url         = mc_url
+                                           iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'IGNORE must not be pushed' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_equals( act = lx_error->get_text( )
+                                            exp = 'stage method not supported, todo' ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_porcelain=>gt_test_calls ).
+  ENDMETHOD.
+
+  METHOD push_send_fails.
+    DATA ls_comment TYPE zif_abapgit_git_definitions=>ty_comment.
+    DATA lo_stage   TYPE REF TO zcl_abapgit_stage.
+
+    CREATE OBJECT lo_stage.
+    lo_stage->add( iv_path     = '/'
+                   iv_filename = 'one.txt'
+                   iv_data     = zcl_abapgit_convert=>string_to_xstring_utf8( 'porcelain seam changed' ) ).
+    answer( ix_error = error( 'Test receive-pack rejected' ) ).
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>push( is_comment     = ls_comment
+                                           io_stage       = lo_stage
+                                           it_old_objects = mt_objects
+                                           iv_parent      = mv_commit
+                                           iv_url         = mc_url
+                                           iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'Rejected push must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_equals( act = lx_error->get_text( )
+                                            exp = 'Test receive-pack rejected' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD pull_commit_missing.
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull( iv_commit  = mv_commit
+                                           it_objects = VALUE #( ) ).
+        cl_abap_unit_assert=>fail( 'Missing commit must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_equals( act = lx_error->get_text( )
+                                            exp = 'Commit/Branch not found.' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD pull_blobs_from_store.
+    store_all( ).
+
+    DATA(lt_files) = zcl_abapgit_ortec_porcelain=>pull( iv_commit    = mv_commit
+                                                        it_objects   = without_blobs( )
+                                                        iv_repo_key  = mc_repo
+                                                        ii_progress  = mo_progress ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_files )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_true( texts_contain( '*reading 2 blobs*' ) ).
+  ENDMETHOD.
+
+  METHOD pull_blob_missing.
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull( iv_commit   = mv_commit
+                                           it_objects  = without_blobs( )
+                                           iv_repo_key = mc_repo ).
+        cl_abap_unit_assert=>fail( 'Missing blobs must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+                                             exp = '*not found*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD walk_objects_and_manifest.
+    DATA lt_files    TYPE zif_abapgit_git_definitions=>ty_files_tt.
+    DATA lt_manifest TYPE zif_abapgit_git_definitions=>ty_expanded_tt.
+
+    INSERT VALUE #( path  = '/moved/'
+                    name  = 'renamed.txt'
+                    sha1  = mv_blob1
+                    chmod = zif_abapgit_git_definitions=>c_chmod-file ) INTO TABLE lt_manifest.
+
+    zcl_abapgit_ortec_porcelain=>walk( EXPORTING it_objects       = mt_objects
+                                                 iv_sha1          = mv_tree
+                                                 iv_path          = '/'
+                                                 it_blob_manifest = lt_manifest
+                                                 ii_progress      = mo_progress
+                                       CHANGING  ct_files         = lt_files ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_files )
+                                        exp = 2 ).
+    READ TABLE lt_files TRANSPORTING NO FIELDS
+         WITH TABLE KEY file_path COMPONENTS path = '/moved/' filename = 'renamed.txt'.
+    cl_abap_unit_assert=>assert_subrc( ).
+    READ TABLE lt_files TRANSPORTING NO FIELDS
+         WITH TABLE KEY file_path COMPONENTS path = '/sub/' filename = 'two.txt'.
+    cl_abap_unit_assert=>assert_subrc( ).
+  ENDMETHOD.
+
+  METHOD walk_blob_objects_only.
+    " IT_BLOB_OBJECTS restricts the result to the blobs it holds
+    DATA lt_files TYPE zif_abapgit_git_definitions=>ty_files_tt.
+    DATA lt_blobs TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    INSERT mt_objects[ KEY sha sha1 = mv_blob1 ] INTO TABLE lt_blobs.
+
+    zcl_abapgit_ortec_porcelain=>walk( EXPORTING it_objects      = mt_objects
+                                                 iv_sha1         = mv_tree
+                                                 iv_path         = '/'
+                                                 it_blob_objects = lt_blobs
+                                                 ii_progress     = mo_progress
+                                       CHANGING  ct_files        = lt_files ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_files )
+                                        exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = lt_files[ 1 ]-sha1
+                                        exp = mv_blob1 ).
+  ENDMETHOD.
+
+  METHOD walk_from_store.
+    DATA lt_files TYPE zif_abapgit_git_definitions=>ty_files_tt.
+
+    store_all( ).
+
+    zcl_abapgit_ortec_porcelain=>walk( EXPORTING it_objects  = VALUE #( )
+                                                 iv_sha1     = mv_tree
+                                                 iv_path     = '/'
+                                                 iv_repo_key = mc_repo
+                                                 ii_progress = mo_progress
+                                       CHANGING  ct_files    = lt_files ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_files )
+                                        exp = 2 ).
+  ENDMETHOD.
+
+  METHOD walk_wrong_types.
+    DATA lt_files   TYPE zif_abapgit_git_definitions=>ty_files_tt.
+    DATA lt_nodes   TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    store_all( ).
+
+    " The tree sha1 is a stored blob
+    TRY.
+        zcl_abapgit_ortec_porcelain=>walk( EXPORTING it_objects  = VALUE #( )
+                                                     iv_sha1     = mv_blob1
+                                                     iv_path     = '/'
+                                                     iv_repo_key = mc_repo
+                                           CHANGING  ct_files    = lt_files ).
+        cl_abap_unit_assert=>fail( 'A blob is not a tree' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_tree).
+        cl_abap_unit_assert=>assert_equals( act = lx_tree->get_text( )
+                                            exp = 'Walk, tree not found' ).
+    ENDTRY.
+
+    " A file entry points to a stored tree
+    INSERT VALUE #( chmod = zif_abapgit_git_definitions=>c_chmod-file
+                    name  = 'bad.txt'
+                    sha1  = mv_sub_tree ) INTO TABLE lt_nodes.
+    DATA(ls_bad_tree) = tree_object( lt_nodes ).
+    INSERT ls_bad_tree INTO TABLE lt_objects.
+    TRY.
+        zcl_abapgit_ortec_porcelain=>walk( EXPORTING it_objects  = lt_objects
+                                                     iv_sha1     = ls_bad_tree-sha1
+                                                     iv_path     = '/'
+                                                     iv_repo_key = mc_repo
+                                           CHANGING  ct_files    = lt_files ).
+        cl_abap_unit_assert=>fail( 'A tree is not a blob' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_blob).
+        cl_abap_unit_assert=>assert_equals( act = lx_blob->get_text( )
+                                            exp = 'Walk, blob not found' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD walk_blob_missing.
+    DATA lt_files TYPE zif_abapgit_git_definitions=>ty_files_tt.
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>walk( EXPORTING it_objects  = without_blobs( )
+                                                     iv_sha1     = mv_tree
+                                                     iv_path     = '/'
+                                                     iv_repo_key = mc_repo
+                                           CHANGING  ct_files    = lt_files ).
+        cl_abap_unit_assert=>fail( 'Missing blob must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_equals( act = lx_error->get_text( )
+                                            exp = 'Walk, blob not found' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD walk_tree_errors.
+    DATA lt_nodes   TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    store_all( ).
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>walk_tree( it_objects  = VALUE #( )
+                                                iv_tree     = mv_blob1
+                                                iv_base     = '/'
+                                                iv_repo_key = mc_repo ).
+        cl_abap_unit_assert=>fail( 'A blob is not a tree' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_type).
+        cl_abap_unit_assert=>assert_equals( act = lx_type->get_text( )
+                                            exp = 'walk_tree, tree not found' ).
+    ENDTRY.
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>walk_tree( it_objects  = VALUE #( )
+                                                iv_tree     = mc_other
+                                                iv_base     = '/'
+                                                iv_repo_key = mc_repo ).
+        cl_abap_unit_assert=>fail( 'Unknown tree must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_missing).
+        cl_abap_unit_assert=>assert_equals( act = lx_missing->get_text( )
+                                            exp = 'tree not found' ).
+    ENDTRY.
+
+    INSERT VALUE #( chmod = '999999'
+                    name  = 'odd'
+                    sha1  = mv_blob1 ) INTO TABLE lt_nodes.
+    DATA(ls_odd_tree) = tree_object( lt_nodes ).
+    INSERT ls_odd_tree INTO TABLE lt_objects.
+    TRY.
+        zcl_abapgit_ortec_porcelain=>walk_tree( it_objects = lt_objects
+                                                iv_tree    = ls_odd_tree-sha1
+                                                iv_base    = '/' ).
+        cl_abap_unit_assert=>fail( 'Unknown chmod must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_chmod).
+        " DECODE_TREE already rejects it, before WALK_TREE's own WHEN OTHERS
+        cl_abap_unit_assert=>assert_equals( act = lx_chmod->get_text( )
+                                            exp = 'Unknown chmod 999999' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD walk_tree_many_entries.
+    DATA lt_nodes   TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    DO 100 TIMES.
+      INSERT VALUE #( chmod = zif_abapgit_git_definitions=>c_chmod-file
+                      name  = |f{ sy-index WIDTH = 3 ALIGN = RIGHT PAD = '0' }.txt|
+                      sha1  = mv_blob1 ) INTO TABLE lt_nodes.
+    ENDDO.
+    DATA(ls_tree) = tree_object( lt_nodes ).
+    INSERT ls_tree INTO TABLE lt_objects.
+
+    DATA(lt_expanded) = zcl_abapgit_ortec_porcelain=>walk_tree( it_objects  = lt_objects
+                                                                iv_tree     = ls_tree-sha1
+                                                                iv_base     = '/'
+                                                                ii_progress = mo_progress ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_expanded )
+                                        exp = 100 ).
+    cl_abap_unit_assert=>assert_true( texts_contain( '*(100 entries*' ) ).
+  ENDMETHOD.
+
+  METHOD full_tree_by_url_errors.
+    store_all( ).
+
+    " Repository key resolved from the URL, commit read from the store
+    DATA(lt_expanded) = zcl_abapgit_ortec_porcelain=>full_tree( iv_parent = mv_commit
+                                                                iv_url    = mc_url ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_expanded )
+                                        exp = 2 ).
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>full_tree( iv_parent   = mv_tree
+                                                iv_repo_key = mc_repo ).
+        cl_abap_unit_assert=>fail( 'A tree is not a commit' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_type).
+        cl_abap_unit_assert=>assert_equals( act = lx_type->get_text( )
+                                            exp = 'commit not found' ).
+    ENDTRY.
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>full_tree( iv_parent   = mc_other
+                                                iv_repo_key = mc_repo ).
+        cl_abap_unit_assert=>fail( 'Unknown commit must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_missing).
+        cl_abap_unit_assert=>assert_not_initial( lx_missing->get_text( ) ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD materialize_skips_progress.
+    DATA lt_objects  TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lt_manifest TYPE zif_abapgit_git_definitions=>ty_expanded_tt.
+    DATA lt_files    TYPE zif_abapgit_git_definitions=>ty_files_tt.
+
+    lt_objects = mt_objects.
+    " blob without sha1 is ignored
+    INSERT VALUE #( type = zif_abapgit_git_definitions=>c_type-blob
+                    data = mt_objects[ KEY sha sha1 = mv_blob1 ]-data ) INTO TABLE lt_objects.
+
+    " directory entries are ignored
+    INSERT VALUE #( path  = '/'
+                    name  = 'sub'
+                    sha1  = mv_sub_tree
+                    chmod = zif_abapgit_git_definitions=>c_chmod-dir ) INTO TABLE lt_manifest.
+    DO 100 TIMES.
+      INSERT VALUE #( path  = '/'
+                      name  = |f{ sy-index WIDTH = 3 ALIGN = RIGHT PAD = '0' }.txt|
+                      sha1  = mv_blob1
+                      chmod = zif_abapgit_git_definitions=>c_chmod-file ) INTO TABLE lt_manifest.
+    ENDDO.
+
+    zcl_abapgit_ortec_porcelain=>materialize_from_manifest(
+      EXPORTING it_objects       = lt_objects
+                it_blob_manifest = lt_manifest
+                ii_progress      = mo_progress
+      CHANGING  ct_files         = lt_files ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_files )
+                                        exp = 100 ).
+    cl_abap_unit_assert=>assert_true( texts_contain( '*(100 files)*' ) ).
+    cl_abap_unit_assert=>assert_true( texts_contain( 'Git: materialized 100 files' ) ).
+  ENDMETHOD.
+
+  METHOD branch_inactive_pull_fails.
+    " ORTEC inactive: a failed pull is raised as is, no recovery attempt
+    answer( it_objects = without_blobs( )
+            iv_commit  = mv_commit ).
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull_by_branch( iv_url         = mc_url
+                                                     iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'Missing blobs must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+                                             exp = '*not found*' ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_porcelain=>gt_test_calls )
+                                        exp = 1 ).
+  ENDMETHOD.
+
+  METHOD commit_fetch_fails.
+    answer( ix_error = error( 'Test upload-pack by commit failed' ) ).
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>pull_by_commit( iv_url         = mc_url
+                                                     iv_commit_hash = mv_commit ).
+        cl_abap_unit_assert=>fail( 'Upload-pack failure must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_equals( act = lx_error->get_text( )
+                                            exp = 'Test upload-pack by commit failed' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD push_only_rm.
+    " Nothing added: no blob in the pack, the remaining file comes from the
+    " old objects
+    DATA ls_comment TYPE zif_abapgit_git_definitions=>ty_comment.
+    DATA lo_stage   TYPE REF TO zcl_abapgit_stage.
+
+    CREATE OBJECT lo_stage.
+    lo_stage->rm( iv_path     = '/'
+                  iv_filename = 'one.txt' ).
+    answer( ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_porcelain=>push( is_comment     = ls_comment
+                                                         io_stage       = lo_stage
+                                                         it_old_objects = mt_objects
+                                                         iv_parent      = mv_commit
+                                                         iv_url         = mc_url
+                                                         iv_branch_name = mc_branch ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-new_files )
+                                        exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = ls_result-new_files[ 1 ]-filename
+                                        exp = 'two.txt' ).
+    cl_abap_unit_assert=>assert_initial( ls_result-updated_files[ 1 ]-sha1 ).
+  ENDMETHOD.
+
+  METHOD trees_of_nothing.
+    DATA lt_expanded TYPE zif_abapgit_git_definitions=>ty_expanded_tt.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_porcelain=>find_folders( lt_expanded ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_porcelain=>build_trees( lt_expanded ) ).
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_porcelain=>build_new_files( it_expanded    = lt_expanded
+                                                    it_blobs       = VALUE #( )
+                                                    it_old_objects = VALUE #( )
+                                                    iv_repo_key    = mc_repo ) ).
+  ENDMETHOD.
+
+  METHOD pull_empty_tree.
+    DATA lt_nodes   TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA ls_commit  TYPE zcl_abapgit_git_pack=>ty_commit.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA ls_object  LIKE LINE OF lt_objects.
+
+    DATA(ls_tree) = tree_object( lt_nodes ).
+    INSERT ls_tree INTO TABLE lt_objects.
+    ls_commit-tree      = ls_tree-sha1.
+    ls_commit-author    = 'Test <test@example.com> 0 +0000'.
+    ls_commit-committer = 'Test <test@example.com> 0 +0000'.
+    ls_commit-body      = 'empty'.
+    ls_object-type = zif_abapgit_git_definitions=>c_type-commit.
+    ls_object-data = zcl_abapgit_git_pack=>encode_commit( ls_commit ).
+    ls_object-sha1 = zcl_abapgit_hash=>sha1_commit( ls_object-data ).
+    INSERT ls_object INTO TABLE lt_objects.
+
+    DATA(lt_files) = zcl_abapgit_ortec_porcelain=>pull( iv_commit  = ls_object-sha1
+                                                        it_objects = lt_objects ).
+
+    cl_abap_unit_assert=>assert_initial( lt_files ).
+  ENDMETHOD.
+
+  METHOD pull_skips_executable.
+    " Only regular files are materialized; an executable entry is listed
+    " by WALK_TREE but neither fetched nor returned
+    DATA lt_nodes   TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA ls_commit  TYPE zcl_abapgit_git_pack=>ty_commit.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA ls_object  LIKE LINE OF lt_objects.
+
+    INSERT VALUE #( chmod = zif_abapgit_git_definitions=>c_chmod-executable
+                    name  = 'run.sh'
+                    sha1  = mv_blob1 ) INTO TABLE lt_nodes.
+    DATA(ls_tree) = tree_object( lt_nodes ).
+    INSERT ls_tree INTO TABLE lt_objects.
+    ls_commit-tree      = ls_tree-sha1.
+    ls_commit-author    = 'Test <test@example.com> 0 +0000'.
+    ls_commit-committer = 'Test <test@example.com> 0 +0000'.
+    ls_commit-body      = 'executable'.
+    ls_object-type = zif_abapgit_git_definitions=>c_type-commit.
+    ls_object-data = zcl_abapgit_git_pack=>encode_commit( ls_commit ).
+    ls_object-sha1 = zcl_abapgit_hash=>sha1_commit( ls_object-data ).
+    INSERT ls_object INTO TABLE lt_objects.
+
+    DATA(lt_files) = zcl_abapgit_ortec_porcelain=>pull( iv_commit   = ls_object-sha1
+                                                        it_objects  = lt_objects
+                                                        iv_repo_key = mc_repo ).
+
+    cl_abap_unit_assert=>assert_initial( lt_files ).
+  ENDMETHOD.
+
+  METHOD new_files_sha1_not_a_blob.
+    " A file entry whose sha1 is a tree (in the old objects and the store)
+    " can never be resolved to file content
+    DATA lt_expanded TYPE zif_abapgit_git_definitions=>ty_expanded_tt.
+
+    store_all( ).
+    INSERT VALUE #( path  = '/'
+                    name  = 'bad.txt'
+                    sha1  = mv_sub_tree
+                    chmod = zif_abapgit_git_definitions=>c_chmod-file ) INTO TABLE lt_expanded.
+
+    TRY.
+        zcl_abapgit_ortec_porcelain=>build_new_files( it_expanded    = lt_expanded
+                                                      it_blobs       = VALUE #( )
+                                                      it_old_objects = mt_objects
+                                                      iv_repo_key    = mc_repo
+                                                      ii_progress    = mo_progress ).
+        cl_abap_unit_assert=>fail( 'A tree is not file content' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        " The bulk read already rejects the type, so BUILD_NEW_FILES' own
+        " final 'blob not found' check is never reached
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+                                             exp = '*expected type blob, got tree*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD new_files_in_windows.
+    " More unchanged blobs than one bulk key window (2000): resolved in
+    " several rounds from ZAOG_OBJ_STORE
+    DATA lt_store    TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA ls_object   LIKE LINE OF lt_store.
+    DATA lt_expanded TYPE zif_abapgit_git_definitions=>ty_expanded_tt.
+
+    ls_object-type = zif_abapgit_git_definitions=>c_type-blob.
+    DO 2001 TIMES.
+      ls_object-data = zcl_abapgit_convert=>string_to_xstring_utf8( |porcelain seam window { sy-index }| ).
+      ls_object-sha1 = zcl_abapgit_hash=>sha1_blob( ls_object-data ).
+      INSERT ls_object INTO TABLE lt_store.
+      INSERT VALUE #( path  = '/w/'
+                      name  = |f{ sy-index }.txt|
+                      sha1  = ls_object-sha1
+                      chmod = zif_abapgit_git_definitions=>c_chmod-file ) INTO TABLE lt_expanded.
+    ENDDO.
+    zcl_abapgit_ortec_obj_store=>store_objects( iv_repo_key = mc_repo
+                                                it_objects  = lt_store ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+
+    DATA(lt_files) = zcl_abapgit_ortec_porcelain=>build_new_files( it_expanded    = lt_expanded
+                                                                   it_blobs       = VALUE #( )
+                                                                   it_old_objects = VALUE #( )
+                                                                   iv_repo_key    = mc_repo
+                                                                   ii_progress    = mo_progress ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_files )
+                                        exp = 2001 ).
+    LOOP AT lt_files INTO DATA(ls_file) WHERE data IS INITIAL.
+      cl_abap_unit_assert=>fail( |{ ls_file-filename } has no content| ).
+    ENDLOOP.
+    cl_abap_unit_assert=>assert_true( texts_contain( '*resolving 2001 changed*' ) ).
+  ENDMETHOD.
+
+  METHOD is_active_without_override.
+    " Without the override the real switch decides; an unknown URL is never active
+    CLEAR zcl_abapgit_ortec_porcelain=>gr_test_active.
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_porcelain=>is_active( mc_other_url ) ).
+  ENDMETHOD.
 ENDCLASS.

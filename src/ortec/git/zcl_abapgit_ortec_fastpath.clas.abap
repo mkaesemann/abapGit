@@ -398,6 +398,36 @@ CLASS zcl_abapgit_ortec_fastpath DEFINITION
                 iv_current  TYPE i
                 iv_text     TYPE string.
 
+    "! Unit-test seams only - never set productively. When bound/set they
+    "! replace the HTTP client factories (OPEN_UPLOAD_CLIENT, CREATE_CLIENT)
+    "! and the repository switch (IS_ACTIVE) so tests run without network
+    "! access and without touching the shared repository configuration.
+    CLASS-DATA go_test_client       TYPE REF TO zcl_abapgit_http_client.
+    CLASS-DATA gv_test_branch_sha1  TYPE zif_abapgit_git_definitions=>ty_sha1.
+    CLASS-DATA gx_test_client_error TYPE REF TO zcx_abapgit_exception.
+    CLASS-DATA gr_test_active       TYPE REF TO abap_bool.
+
+    "! ZCL_ABAPGIT_ORTEC_GIT_SWITCH=>IS_ACTIVE_FOR_REPO (test seam).
+    CLASS-METHODS is_active
+      IMPORTING iv_url           TYPE string
+      RETURNING VALUE(rv_active) TYPE abap_bool.
+
+    "! ZCL_ABAPGIT_HTTP=>CREATE_BY_URL (test seam).
+    CLASS-METHODS create_client
+      IMPORTING iv_url           TYPE string
+                it_headers       TYPE zcl_abapgit_http=>ty_headers
+      RETURNING VALUE(ro_client) TYPE REF TO zcl_abapgit_http_client
+      RAISING   zcx_abapgit_exception.
+
+    "! ZCL_ABAPGIT_GIT_TRANSPORT=>FIND_BRANCH_ORTEC (test seam).
+    CLASS-METHODS open_upload_client
+      IMPORTING iv_url         TYPE string
+                iv_service     TYPE string
+                iv_branch_name TYPE string
+      EXPORTING eo_client      TYPE REF TO zcl_abapgit_http_client
+                ev_branch      TYPE zif_abapgit_git_definitions=>ty_sha1
+      RAISING   zcx_abapgit_exception.
+
 ENDCLASS.
 
 
@@ -435,7 +465,7 @@ CLASS zcl_abapgit_ortec_fastpath IMPLEMENTATION.
     ENDIF.
 
     " Open a standard v1 upload-pack connection — no ORTEC fastpath routing
-    zcl_abapgit_git_transport=>find_branch_ortec(
+    open_upload_client(
       EXPORTING
         iv_url         = iv_url
         iv_service     = 'upload'
@@ -547,7 +577,7 @@ CLASS zcl_abapgit_ortec_fastpath IMPLEMENTATION.
         " exception can validly propagate without a RAISING declaration in
         " ABAP, but every caller of this ORTEC-internal API expects only
         " ZCX_ABAPGIT_ORTEC_GIT to ever cross it).
-        lo_client = zcl_abapgit_http=>create_by_url(
+        lo_client = create_client(
           iv_url     = iv_url
           it_headers = lt_headers ).
 
@@ -597,7 +627,7 @@ CLASS zcl_abapgit_ortec_fastpath IMPLEMENTATION.
         " Open a standard v1 upload-pack connection - same pattern as
         " fetch_tip_commits, no ORTEC fastpath routing needed for this
         " one-shot structural fetch.
-        zcl_abapgit_git_transport=>find_branch_ortec(
+        open_upload_client(
           EXPORTING
             iv_url         = iv_url
             iv_service     = 'upload'
@@ -695,7 +725,7 @@ METHOD pull_by_branch.
     FIELD-SYMBOLS <ls_blob> LIKE LINE OF rs_result-objects.
 
     " Check master switch
-    IF zcl_abapgit_ortec_git_switch=>is_active_for_repo( iv_url ) = abap_false.
+    IF is_active( iv_url ) = abap_false.
       RETURN.
     ENDIF.
 
@@ -1005,7 +1035,7 @@ METHOD pull_by_branch.
       ENDLOOP.
     ENDIF.
 
-    zcl_abapgit_git_transport=>find_branch_ortec(
+    open_upload_client(
       EXPORTING
         iv_url         = iv_url
         iv_service     = 'upload'
@@ -1053,7 +1083,7 @@ METHOD pull_by_branch.
         " the Ortec pack decoder raises zcx_abapgit_ortec_git, but a
         " fallback to the standard decoder (which cannot understand an
         " ofs-delta/thin pack) raises zcx_abapgit_exception instead.
-        zcl_abapgit_git_transport=>find_branch_ortec(
+        open_upload_client(
           EXPORTING
             iv_url         = iv_url
             iv_service     = 'upload'
@@ -1101,7 +1131,7 @@ METHOD pull_by_branch.
               " .memory/logs/variant_b_slice2_design.md §8) - in addition
               " to, not instead of, the once-per-call reset above.
               zcl_abapgit_ortec_pack_stream=>reset_completion_budget( ).
-              zcl_abapgit_git_transport=>find_branch_ortec(
+              open_upload_client(
                 EXPORTING
                   iv_url         = iv_url
                   iv_service     = 'upload'
@@ -1174,7 +1204,7 @@ METHOD pull_by_branch.
     ls_header-value = zcl_abapgit_url=>path_name( iv_url ) && |/info/refs?service=git-upload-pack|.
     APPEND ls_header TO lt_headers.
 
-    lo_client = zcl_abapgit_http=>create_by_url(
+    lo_client = create_client(
       iv_url     = iv_url
       it_headers = lt_headers ).
 
@@ -1202,7 +1232,7 @@ METHOD pull_by_branch.
         " consumed). See target_design_phase5.md §6 fail-safe cascade.
         " Both exception types are caught - see the matching comment in
         " upload_pack_by_branch for why zcx_abapgit_exception can also occur.
-        lo_client = zcl_abapgit_http=>create_by_url(
+        lo_client = create_client(
           iv_url     = iv_url
           it_headers = lt_headers ).
         lv_ref_data = lo_client->get_cdata( ).
@@ -1234,7 +1264,7 @@ METHOD pull_by_branch.
               " in addition to, not instead of, the once-per-call reset
               " above.
               zcl_abapgit_ortec_pack_stream=>reset_completion_budget( ).
-              lo_client = zcl_abapgit_http=>create_by_url(
+              lo_client = create_client(
                 iv_url     = iv_url
                 it_headers = lt_headers ).
               lv_ref_data = lo_client->get_cdata( ).
@@ -1376,7 +1406,7 @@ METHOD upload_pack.
     ENDIF.
 
     TRY.
-        IF zcl_abapgit_ortec_git_switch=>is_active_for_repo( iv_url ) = abap_true.
+        IF is_active( iv_url ) = abap_true.
           DATA lv_ortec_rk TYPE zcl_abapgit_ortec_pack_dec=>ty_repo_key.
           DATA lv_via_streaming TYPE abap_bool.
           lv_ortec_rk = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( iv_url ).
@@ -1804,7 +1834,7 @@ METHOD upload_pack.
     DATA lv_repo_key   TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key.
     DATA lv_attempt_id TYPE zcl_abapgit_ortec_mat_state=>ty_attempt_id.
 
-    IF zcl_abapgit_ortec_git_switch=>is_active_for_repo( iv_url ) = abap_false.
+    IF is_active( iv_url ) = abap_false.
       RETURN.
     ENDIF.
     IF iv_repo_key IS NOT INITIAL.
@@ -1915,5 +1945,57 @@ METHOD upload_pack.
 
   METHOD resolve_repo_key.
     rv_key = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( iv_url ).
+  ENDMETHOD.
+
+  METHOD is_active.
+    IF gr_test_active IS BOUND.
+      rv_active = gr_test_active->*.
+      RETURN.
+    ENDIF.
+    rv_active = zcl_abapgit_ortec_git_switch=>is_active_for_repo( iv_url ).
+  ENDMETHOD.
+
+  METHOD create_client.
+    IF gx_test_client_error IS BOUND.
+      RAISE EXCEPTION gx_test_client_error.
+    ENDIF.
+    IF go_test_client IS BOUND.
+      ro_client = go_test_client.
+      RETURN.
+    ENDIF.
+    ro_client = zcl_abapgit_http=>create_by_url(
+      iv_url     = iv_url
+      it_headers = it_headers ).
+  ENDMETHOD.
+
+  METHOD open_upload_client.
+    IF gx_test_client_error IS BOUND.
+      RAISE EXCEPTION gx_test_client_error.
+    ENDIF.
+    IF go_test_client IS BOUND.
+      eo_client = go_test_client.
+      ev_branch = gv_test_branch_sha1.
+      RETURN.
+    ENDIF.
+    " FIND_BRANCH only resolves (and validates) the branch SHA1 when
+    " EV_BRANCH is requested - forward exactly what the caller requested.
+    IF ev_branch IS SUPPLIED.
+      zcl_abapgit_git_transport=>find_branch_ortec(
+        EXPORTING
+          iv_url         = iv_url
+          iv_service     = iv_service
+          iv_branch_name = iv_branch_name
+        IMPORTING
+          eo_client      = eo_client
+          ev_branch      = ev_branch ).
+    ELSE.
+      zcl_abapgit_git_transport=>find_branch_ortec(
+        EXPORTING
+          iv_url         = iv_url
+          iv_service     = iv_service
+          iv_branch_name = iv_branch_name
+        IMPORTING
+          eo_client      = eo_client ).
+    ENDIF.
   ENDMETHOD.
 ENDCLASS.

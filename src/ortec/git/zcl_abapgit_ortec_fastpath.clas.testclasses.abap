@@ -1,4 +1,5 @@
-CLASS zcl_abapgit_ortec_fastpath DEFINITION LOCAL FRIENDS ltcl_fastpath.
+CLASS ltcl_fastpath_http DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_fastpath DEFINITION LOCAL FRIENDS ltcl_fastpath ltcl_fastpath_http.
 
 CLASS ltcl_fastpath DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
 
@@ -69,6 +70,13 @@ CLASS ltcl_fastpath IMPLEMENTATION.
     DELETE FROM zaog_obj_store WHERE repo_key = iv_repo.
     DELETE FROM zaog_repo_state WHERE repo_key = iv_repo.
     COMMIT WORK.
+    " The object store keeps a static per-session read cache (MT_CACHE)
+    " that is only invalidated by its own write APIs. The direct DELETE
+    " above bypasses it, so without this call a tree read by an earlier
+    " test method (build_commit is deterministic: same blob, tree and
+    " commit SHA1 in every test) stays visible as status 'R' and makes
+    " verify_tree_closure succeed for a tree that is no longer stored.
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD build_commit.
@@ -990,5 +998,1382 @@ CLASS ltcl_fastpath_progress IMPLEMENTATION.
       msg = 'A repo where the ORTEC switch is off must still return an INITIAL result unchanged' ).
     cl_abap_unit_assert=>assert_true( act = xsdbool( lo_recorder->mt_calls IS INITIAL )
       msg = 'No progress call may fire before the disabled-switch short-circuit' ).
+  ENDMETHOD.
+ENDCLASS.
+
+"! HTTP client double for the GO_TEST_CLIENT seam: no network. Returns a
+"! fixed ref advertisement from GET_CDATA and queued responses from
+"! SEND_RECEIVE_CLOSE/_DATA (raises when the queue is empty), and records
+"! every request body.
+CLASS ltd_fp_http_client DEFINITION INHERITING FROM zcl_abapgit_http_client FINAL FOR TESTING.
+  PUBLIC SECTION.
+    DATA mv_cdata      TYPE string.
+    DATA mt_responses  TYPE STANDARD TABLE OF xstring WITH EMPTY KEY.
+    DATA mt_requests   TYPE STANDARD TABLE OF xstring WITH EMPTY KEY.
+    DATA mv_raise_auth TYPE abap_bool.
+    METHODS constructor.
+    METHODS close REDEFINITION.
+    METHODS get_cdata REDEFINITION.
+    METHODS set_headers REDEFINITION.
+    METHODS send_receive_close REDEFINITION.
+    METHODS send_receive_data REDEFINITION.
+  PRIVATE SECTION.
+    METHODS next_response
+      IMPORTING iv_data        TYPE xstring
+      RETURNING VALUE(rv_data) TYPE xstring
+      RAISING   zcx_abapgit_exception.
+ENDCLASS.
+
+CLASS ltd_fp_http_client IMPLEMENTATION.
+  METHOD constructor.
+    DATA li_client TYPE REF TO if_http_client.
+    super->constructor( li_client ).
+  ENDMETHOD.
+  METHOD close.
+    RETURN.
+  ENDMETHOD.
+  METHOD get_cdata.
+    rv_value = mv_cdata.
+  ENDMETHOD.
+  METHOD set_headers.
+    RETURN.
+  ENDMETHOD.
+  METHOD send_receive_close.
+    rv_data = next_response( iv_data ).
+  ENDMETHOD.
+  METHOD send_receive_data.
+    rv_data = next_response( iv_data ).
+  ENDMETHOD.
+  METHOD next_response.
+    APPEND iv_data TO mt_requests.
+    IF mv_raise_auth = abap_true.
+      RAISE EXCEPTION TYPE zcx_abapgit_auth_required.
+    ENDIF.
+    IF mt_responses IS INITIAL.
+      zcx_abapgit_exception=>raise( 'Test double: no response queued' ).
+    ENDIF.
+    rv_data = mt_responses[ 1 ].
+    DELETE mt_responses INDEX 1.
+  ENDMETHOD.
+ENDCLASS.
+
+CLASS ltd_fp_branch_list DEFINITION FOR TESTING FINAL.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_git_branch_list PARTIALLY IMPLEMENTED.
+    DATA mv_sha1 TYPE zif_abapgit_git_definitions=>ty_sha1.
+ENDCLASS.
+
+CLASS ltd_fp_branch_list IMPLEMENTATION.
+  METHOD zif_abapgit_git_branch_list~find_by_name.
+    rs_branch-name = iv_branch_name.
+    rs_branch-sha1 = mv_sha1.
+  ENDMETHOD.
+ENDCLASS.
+
+"! Standard transport double (ZCL_ABAPGIT_GIT_INJECTOR): answers the remote
+"! branch tip lookup of PULL_BY_BRANCH without network access.
+CLASS ltd_fp_git_transport DEFINITION FOR TESTING FINAL.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_git_transport.
+    DATA mv_fail     TYPE abap_bool.
+    DATA mo_branches TYPE REF TO ltd_fp_branch_list.
+ENDCLASS.
+
+CLASS ltd_fp_git_transport IMPLEMENTATION.
+  METHOD zif_abapgit_git_transport~branches.
+    IF mv_fail = abap_true.
+      zcx_abapgit_exception=>raise( 'Test double: no network in unit tests' ).
+    ENDIF.
+    ri_branch_list = mo_branches.
+  ENDMETHOD.
+ENDCLASS.
+
+"! Progress double: records every text and optionally fails on SHOW.
+CLASS ltd_fp_progress DEFINITION FOR TESTING FINAL.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_progress.
+    DATA mt_texts TYPE string_table.
+    DATA mv_raise TYPE abap_bool.
+ENDCLASS.
+
+CLASS ltd_fp_progress IMPLEMENTATION.
+  METHOD zif_abapgit_progress~show.
+    APPEND |{ iv_text }| TO mt_texts.
+    IF mv_raise = abap_true.
+      zcx_abapgit_exception=>raise( 'Test double: progress display failed' ).
+    ENDIF.
+  ENDMETHOD.
+  METHOD zif_abapgit_progress~set_total.
+    RETURN.
+  ENDMETHOD.
+  METHOD zif_abapgit_progress~off.
+    RETURN.
+  ENDMETHOD.
+ENDCLASS.
+
+"! HTTP-level tests through the class's own seams (GO_TEST_CLIENT,
+"! GV_TEST_BRANCH_SHA1, GX_TEST_CLIENT_ERROR, GR_TEST_ACTIVE), the standard
+"! transport injector (remote branch tip) and the progress singleton, with
+"! real packs built by ZCL_ABAPGIT_GIT_PACK=>ENCODE. Repository state,
+"! history and fetch-session tables are OSQL doubles; ZAOG_OBJ_STORE is real
+"! but only ever written under the dedicated test key MC_REPO.
+CLASS ltcl_fastpath_http DEFINITION FINAL
+  FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+
+  PRIVATE SECTION.
+    CONSTANTS mc_repo     TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key VALUE 'ZAOG_FPH_TST'.
+    CONSTANTS mc_url      TYPE string VALUE 'https://example.invalid/ortec-fastpath-http.git'.
+    CONSTANTS mc_branch   TYPE string VALUE 'refs/heads/main'.
+    CONSTANTS mc_register TYPE string VALUE 'refs/heads/zz_register'.
+    CONSTANTS mc_pack_id  TYPE zcl_abapgit_ortec_pack_raw=>ty_pack_id VALUE 'ZAOGFPHTSTPACK01'.
+    CONSTANTS mc_caps     TYPE string
+      VALUE 'multi_ack side-band-64k thin-pack ofs-delta filter allow-reachable-sha1-in-want'.
+
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    DATA mo_client    TYPE REF TO ltd_fp_http_client.
+    DATA mo_transport TYPE REF TO ltd_fp_git_transport.
+    DATA mo_progress  TYPE REF TO ltd_fp_progress.
+    DATA mt_objects   TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA mv_commit    TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA mv_tree      TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA mv_blob1     TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA mv_blob2     TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+    METHODS setup RAISING cx_static_check.
+    METHODS teardown.
+    METHODS cleanup_store.
+
+    "! Builds commit -> tree -> two blobs into MT_OBJECTS (nothing stored).
+    METHODS build_objects RAISING cx_static_check.
+    METHODS objects_of_type
+      IMPORTING iv_type           TYPE zif_abapgit_git_definitions=>ty_type
+      RETURNING VALUE(rt_objects) TYPE zif_abapgit_definitions=>ty_objects_tt.
+    "! Wraps a pack into one side-band channel-1 pkt-line plus flush.
+    METHODS sideband
+      IMPORTING iv_pack        TYPE xstring
+      RETURNING VALUE(rv_data) TYPE xstring
+      RAISING   cx_static_check.
+    METHODS pack_of
+      IMPORTING it_objects     TYPE zif_abapgit_definitions=>ty_objects_tt
+      RETURNING VALUE(rv_data) TYPE xstring
+      RAISING   cx_static_check.
+    "! A flush-only response: no pack section ("nothing new").
+    METHODS flush_only
+      RETURNING VALUE(rv_data) TYPE xstring.
+    METHODS request_text
+      IMPORTING iv_index       TYPE i
+      RETURNING VALUE(rv_text) TYPE string
+      RAISING   cx_static_check.
+    METHODS set_caps
+      IMPORTING iv_caps TYPE string.
+    METHODS store_all RAISING cx_static_check.
+    METHODS set_state
+      IMPORTING iv_commit TYPE zif_abapgit_git_definitions=>ty_sha1
+                iv_deepen TYPE i DEFAULT 1
+      RAISING   cx_static_check.
+    METHODS has_commit
+      IMPORTING it_objects    TYPE zif_abapgit_definitions=>ty_objects_tt
+      RETURNING VALUE(rv_has) TYPE abap_bool.
+    METHODS connect_error
+      RETURNING VALUE(rx_error) TYPE REF TO zcx_abapgit_exception.
+    "! Authentication requests must reach the caller. Accepts the exception
+    "! itself or as PREVIOUS of a wrapper: the productive RAISE EXCEPTION of
+    "! ZCX_ABAPGIT_AUTH_REQUIRED in COMPLETE_MISSING_OBJECT is not declared in
+    "! its RAISING clause, so the runtime currently delivers CX_SY_NO_HANDLER.
+    METHODS assert_auth_reached
+      IMPORTING ix_error TYPE REF TO cx_root.
+
+    METHODS tip_commits_guards FOR TESTING RAISING cx_static_check.
+    METHODS tip_commits_decodes FOR TESTING RAISING cx_static_check.
+    METHODS tip_commits_empty_pack FOR TESTING RAISING cx_static_check.
+    METHODS complete_missing_persists FOR TESTING RAISING cx_static_check.
+    METHODS complete_missing_errors FOR TESTING RAISING cx_static_check.
+    METHODS filtered_fetch_paths FOR TESTING RAISING cx_static_check.
+    METHODS filtered_fetch_not_applicable FOR TESTING RAISING cx_static_check.
+    METHODS pull_unregistered_url FOR TESTING RAISING cx_static_check.
+    METHODS pull_remote_unknown FOR TESTING RAISING cx_static_check.
+    METHODS pull_without_state FOR TESTING RAISING cx_static_check.
+    METHODS pull_reconstitutes_cache FOR TESTING RAISING cx_static_check.
+    METHODS pull_incomplete_cache FOR TESTING RAISING cx_static_check.
+    METHODS pull_empty_cache FOR TESTING RAISING cx_static_check.
+    METHODS pull_session_mismatch FOR TESTING RAISING cx_static_check.
+    METHODS pull_resume_without_raw FOR TESTING RAISING cx_static_check.
+    METHODS pull_resume_completes FOR TESTING RAISING cx_static_check.
+    METHODS pull_resume_other_tip FOR TESTING RAISING cx_static_check.
+    METHODS progress_failure_ignored FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_warm_cache FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_thin_fetch FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_self_contained FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_both_fail FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_recovery FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_recovery_fails FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_branch_list FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_cached_nothing_new FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_inactive FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_corrupt_pack FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_connect_error FOR TESTING RAISING cx_static_check.
+    METHODS by_commit_thin_fetch FOR TESTING RAISING cx_static_check.
+    METHODS by_commit_self_contained FOR TESTING RAISING cx_static_check.
+    METHODS by_commit_both_fail FOR TESTING RAISING cx_static_check.
+    METHODS by_commit_recovery FOR TESTING RAISING cx_static_check.
+    METHODS by_commit_recovery_fails FOR TESTING RAISING cx_static_check.
+    METHODS by_commit_connect_error FOR TESTING RAISING cx_static_check.
+    METHODS persist_inactive_noop FOR TESTING RAISING cx_static_check.
+    METHODS persist_certifies_full FOR TESTING RAISING cx_static_check.
+    METHODS persist_forwards_attempt FOR TESTING RAISING cx_static_check.
+    METHODS persist_missing_skips_blank FOR TESTING RAISING cx_static_check.
+    METHODS pull_resume_incomplete FOR TESTING RAISING cx_static_check.
+    METHODS pull_resume_partial_blobs FOR TESTING RAISING cx_static_check.
+    METHODS pull_cache_missing_blob FOR TESTING RAISING cx_static_check.
+    METHODS serve_cached_refusals FOR TESTING RAISING cx_static_check.
+    METHODS by_branch_zero_object_pack FOR TESTING RAISING cx_static_check.
+    METHODS filtered_fetch_blob_only FOR TESTING RAISING cx_static_check.
+    METHODS parse_framing_errors FOR TESTING RAISING cx_static_check.
+    METHODS buffer_thin_haves_and_force FOR TESTING RAISING cx_static_check.
+    METHODS pull_resume_bad_raw_pack FOR TESTING RAISING cx_static_check.
+    METHODS filtered_fetch_corrupt_pack FOR TESTING RAISING cx_static_check.
+    "! Builds a raw pack of IT_OBJECTS plus an active decode session for
+    "! MC_BRANCH, i.e. an interrupted fetch that PULL_BY_BRANCH can resume.
+    METHODS prepare_resume
+      IMPORTING it_objects TYPE zif_abapgit_definitions=>ty_objects_tt
+      RAISING   cx_static_check.
+ENDCLASS.
+
+CLASS ltcl_fastpath_http IMPLEMENTATION.
+  METHOD class_setup.
+    DATA lt_tables TYPE if_osql_test_environment=>ty_t_sobjnames.
+    APPEND 'ZAOG_REPO_STATE' TO lt_tables.
+    APPEND 'ZAOG_COMMIT_HIST' TO lt_tables.
+    APPEND 'ZAOG_FETCH_SESS' TO lt_tables.
+    APPEND 'ZAOG_RAW_PACK' TO lt_tables.
+    APPEND 'ZAOG_PACK_IDX' TO lt_tables.
+    APPEND 'ZAOG_PACK_META' TO lt_tables.
+    gi_environment = cl_osql_test_environment=>create( lt_tables ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
+    cleanup_store( ).
+    build_objects( ).
+
+    CREATE OBJECT mo_client.
+    set_caps( mc_caps ).
+    zcl_abapgit_ortec_fastpath=>go_test_client = mo_client.
+    zcl_abapgit_ortec_fastpath=>gv_test_branch_sha1 = mv_commit.
+    zcl_abapgit_ortec_fastpath=>gr_test_active = NEW abap_bool( abap_true ).
+
+    CREATE OBJECT mo_transport.
+    CREATE OBJECT mo_transport->mo_branches.
+    mo_transport->mo_branches->mv_sha1 = mv_commit.
+    zcl_abapgit_git_injector=>set_git_transport( mo_transport ).
+
+    CREATE OBJECT mo_progress.
+    zcl_abapgit_progress=>set_instance( mo_progress ).
+
+    " URL -> MC_REPO mapping, registered on a branch no test reads.
+    zcl_abapgit_ortec_repo_state=>update_after_fetch(
+      iv_repo_key    = mc_repo
+      iv_branch_name = mc_register
+      iv_url         = mc_url
+      iv_commit      = '' ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    DATA li_no_progress TYPE REF TO zif_abapgit_progress.
+
+    CLEAR: zcl_abapgit_ortec_fastpath=>go_test_client,
+           zcl_abapgit_ortec_fastpath=>gv_test_branch_sha1,
+           zcl_abapgit_ortec_fastpath=>gx_test_client_error,
+           zcl_abapgit_ortec_fastpath=>gr_test_active.
+    zcl_abapgit_git_injector=>set_git_transport( ).
+    zcl_abapgit_progress=>set_instance( li_no_progress ).
+    cleanup_store( ).
+  ENDMETHOD.
+
+  METHOD cleanup_store.
+    " The SUT commits (decode/persist), so delete and commit explicitly and
+    " drop the store's session read cache.
+    ROLLBACK WORK. "#EC CI_ROLLBACK
+    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+    COMMIT WORK.
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+  ENDMETHOD.
+
+  METHOD build_objects.
+    DATA lt_nodes  TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
+    DATA ls_node   LIKE LINE OF lt_nodes.
+    DATA ls_commit TYPE zcl_abapgit_git_pack=>ty_commit.
+    DATA ls_object LIKE LINE OF mt_objects.
+
+    CLEAR mt_objects.
+
+    ls_object-type  = zif_abapgit_git_definitions=>c_type-blob.
+    ls_object-data  = zcl_abapgit_convert=>string_to_xstring_utf8( 'fastpath http blob one' ).
+    ls_object-sha1  = zcl_abapgit_hash=>sha1_blob( ls_object-data ).
+    ls_object-index = 1.
+    mv_blob1 = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+
+    ls_object-data  = zcl_abapgit_convert=>string_to_xstring_utf8( 'fastpath http blob two' ).
+    ls_object-sha1  = zcl_abapgit_hash=>sha1_blob( ls_object-data ).
+    ls_object-index = 2.
+    mv_blob2 = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+
+    ls_node-chmod = zif_abapgit_git_definitions=>c_chmod-file.
+    ls_node-name  = 'one.txt'.
+    ls_node-sha1  = mv_blob1.
+    APPEND ls_node TO lt_nodes.
+    ls_node-name  = 'two.txt'.
+    ls_node-sha1  = mv_blob2.
+    APPEND ls_node TO lt_nodes.
+
+    ls_object-type  = zif_abapgit_git_definitions=>c_type-tree.
+    ls_object-data  = zcl_abapgit_git_pack=>encode_tree( lt_nodes ).
+    ls_object-sha1  = zcl_abapgit_hash=>sha1_tree( ls_object-data ).
+    ls_object-index = 3.
+    mv_tree = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+
+    ls_commit-tree      = mv_tree.
+    ls_commit-author    = 'Test <test@example.com> 0 +0000'.
+    ls_commit-committer = 'Test <test@example.com> 0 +0000'.
+    ls_commit-body      = 'fastpath http double'.
+    ls_object-type  = zif_abapgit_git_definitions=>c_type-commit.
+    ls_object-data  = zcl_abapgit_git_pack=>encode_commit( ls_commit ).
+    ls_object-sha1  = zcl_abapgit_hash=>sha1_commit( ls_object-data ).
+    ls_object-index = 4.
+    mv_commit = ls_object-sha1.
+    APPEND ls_object TO mt_objects.
+  ENDMETHOD.
+
+  METHOD objects_of_type.
+    LOOP AT mt_objects INTO DATA(ls_object) USING KEY type WHERE type = iv_type.
+      APPEND ls_object TO rt_objects.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD sideband.
+    CONSTANTS lc_band1 TYPE x LENGTH 1 VALUE '01'.
+    DATA lv_len_x TYPE x LENGTH 2.
+    DATA lv_len_c TYPE c LENGTH 4.
+
+    lv_len_x = xstrlen( iv_pack ) + 5.
+    lv_len_c = lv_len_x.
+    DATA(lv_header) = zcl_abapgit_convert=>string_to_xstring_utf8( CONV string( lv_len_c ) ).
+    DATA(lv_flush) = flush_only( ).
+    CONCATENATE lv_header lc_band1 iv_pack lv_flush INTO rv_data IN BYTE MODE.
+  ENDMETHOD.
+
+  METHOD pack_of.
+    rv_data = sideband( zcl_abapgit_git_pack=>encode( it_objects ) ).
+  ENDMETHOD.
+
+  METHOD flush_only.
+    rv_data = '30303030'.
+  ENDMETHOD.
+
+  METHOD request_text.
+    rv_text = zcl_abapgit_convert=>xstring_to_string_utf8( mo_client->mt_requests[ iv_index ] ).
+  ENDMETHOD.
+
+  METHOD set_caps.
+    mo_client->mv_cdata = |0000tip{ zcl_abapgit_git_utils=>get_null( ) }{ iv_caps }{ cl_abap_char_utilities=>newline }|.
+  ENDMETHOD.
+
+  METHOD store_all.
+    zcl_abapgit_ortec_obj_store=>store_objects(
+      iv_repo_key = mc_repo
+      it_objects  = mt_objects ).
+  ENDMETHOD.
+
+  METHOD set_state.
+    zcl_abapgit_ortec_repo_state=>update_after_fetch(
+      iv_repo_key    = mc_repo
+      iv_branch_name = mc_branch
+      iv_url         = mc_url
+      iv_commit      = iv_commit
+      iv_deepen      = iv_deepen ).
+  ENDMETHOD.
+
+  METHOD has_commit.
+    rv_has = xsdbool( line_exists( it_objects[ KEY type COMPONENTS
+                                               type = zif_abapgit_git_definitions=>c_type-commit
+                                               sha1 = mv_commit ] ) ).
+  ENDMETHOD.
+
+  METHOD connect_error.
+    TRY.
+        zcx_abapgit_exception=>raise( 'Test double: connection refused' ).
+      CATCH zcx_abapgit_exception INTO rx_error.
+        RETURN.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD assert_auth_reached.
+    DATA(lv_reached) = xsdbool( ix_error IS INSTANCE OF zcx_abapgit_auth_required
+      OR ( ix_error->previous IS BOUND AND ix_error->previous IS INSTANCE OF zcx_abapgit_auth_required ) ).
+    cl_abap_unit_assert=>assert_true( act = lv_reached msg = 'Authentication request must reach the caller' ).
+  ENDMETHOD.
+
+  METHOD tip_commits_guards.
+    DATA lt_branches TYPE zif_abapgit_git_definitions=>ty_git_branch_list_tt.
+
+    " No tip SHA1 at all: nothing to fetch.
+    zcl_abapgit_ortec_fastpath=>fetch_tip_commits(
+      EXPORTING iv_url      = mc_url
+                iv_branch   = mc_branch
+                it_branches = lt_branches
+      IMPORTING et_objects  = DATA(lt_objects) ).
+    cl_abap_unit_assert=>assert_initial( lt_objects ).
+
+    APPEND VALUE #( name = mc_branch sha1 = mv_commit ) TO lt_branches.
+
+    " Advertisement without capability section, without line end, or
+    " without 'filter': returns empty instead of a full-history fetch.
+    mo_client->mv_cdata = 'no capability section'.
+    zcl_abapgit_ortec_fastpath=>fetch_tip_commits(
+      EXPORTING iv_url      = mc_url
+                iv_branch   = mc_branch
+                it_branches = lt_branches
+      IMPORTING et_objects  = lt_objects ).
+    cl_abap_unit_assert=>assert_initial( lt_objects ).
+
+    mo_client->mv_cdata = |0000tip{ zcl_abapgit_git_utils=>get_null( ) }filter|.
+    zcl_abapgit_ortec_fastpath=>fetch_tip_commits(
+      EXPORTING iv_url      = mc_url
+                iv_branch   = mc_branch
+                it_branches = lt_branches
+      IMPORTING et_objects  = lt_objects ).
+    cl_abap_unit_assert=>assert_initial( lt_objects ).
+
+    mo_client->mv_cdata = |0000tip{ zcl_abapgit_git_utils=>get_null( ) }{ cl_abap_char_utilities=>newline }filter|.
+    zcl_abapgit_ortec_fastpath=>fetch_tip_commits(
+      EXPORTING iv_url      = mc_url
+                iv_branch   = mc_branch
+                it_branches = lt_branches
+      IMPORTING et_objects  = lt_objects ).
+    cl_abap_unit_assert=>assert_initial( lt_objects ).
+
+    set_caps( 'multi_ack side-band-64k' ).
+    zcl_abapgit_ortec_fastpath=>fetch_tip_commits(
+      EXPORTING iv_url      = mc_url
+                iv_branch   = mc_branch
+                it_branches = lt_branches
+      IMPORTING et_objects  = lt_objects ).
+    cl_abap_unit_assert=>assert_initial( lt_objects ).
+
+    cl_abap_unit_assert=>assert_initial( mo_client->mt_requests ).
+  ENDMETHOD.
+
+  METHOD tip_commits_decodes.
+    DATA lt_branches TYPE zif_abapgit_git_definitions=>ty_git_branch_list_tt.
+
+    APPEND VALUE #( name = mc_branch sha1 = mv_commit ) TO lt_branches.
+    APPEND VALUE #( name = 'refs/heads/copy' sha1 = mv_commit ) TO lt_branches.
+    APPEND VALUE #( name = 'refs/heads/empty' ) TO lt_branches.
+    APPEND VALUE #( name = 'refs/heads/feature' sha1 = mv_tree ) TO lt_branches.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-commit ) ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>fetch_tip_commits(
+      EXPORTING iv_url      = mc_url
+                iv_branch   = mc_branch
+                it_branches = lt_branches
+      IMPORTING et_objects  = DATA(lt_objects) ).
+
+    cl_abap_unit_assert=>assert_true( has_commit( lt_objects ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
+    DATA(lv_request) = request_text( 1 ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lv_request CS 'filter tree:0' ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lv_request CS 'deepen 1' ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lv_request CS |want { mv_tree }| ) ).
+  ENDMETHOD.
+
+  METHOD tip_commits_empty_pack.
+    DATA lt_branches TYPE zif_abapgit_git_definitions=>ty_git_branch_list_tt.
+
+    APPEND VALUE #( name = mc_branch sha1 = mv_commit ) TO lt_branches.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>fetch_tip_commits(
+      EXPORTING iv_url      = mc_url
+                iv_branch   = mc_branch
+                it_branches = lt_branches
+      IMPORTING et_objects  = DATA(lt_objects) ).
+
+    cl_abap_unit_assert=>assert_initial( lt_objects ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
+  ENDMETHOD.
+
+  METHOD complete_missing_persists.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-commit ) ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>complete_missing_object(
+      iv_url      = mc_url
+      iv_repo_key = mc_repo
+      iv_sha1     = mv_commit ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_commit ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( request_text( 1 ) CS 'allow-reachable-sha1-in-want' ) ).
+  ENDMETHOD.
+
+  METHOD complete_missing_errors.
+    " Transport failure (no response queued) is wrapped, keeping the cause.
+    TRY.
+        zcl_abapgit_ortec_fastpath=>complete_missing_object(
+          iv_url      = mc_url
+          iv_repo_key = mc_repo
+          iv_sha1     = mv_commit ).
+        cl_abap_unit_assert=>fail( 'A transport failure must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'Thin-pack completion failed' ) ).
+        cl_abap_unit_assert=>assert_bound( lx_error->previous ).
+    ENDTRY.
+
+    " A failing client factory is wrapped the same way.
+    zcl_abapgit_ortec_fastpath=>gx_test_client_error = connect_error( ).
+    TRY.
+        zcl_abapgit_ortec_fastpath=>complete_missing_object(
+          iv_url      = mc_url
+          iv_repo_key = mc_repo
+          iv_sha1     = mv_commit ).
+        cl_abap_unit_assert=>fail( 'A connection failure must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'connection refused' ) ).
+    ENDTRY.
+    CLEAR zcl_abapgit_ortec_fastpath=>gx_test_client_error.
+
+    " Authentication requests are passed through, never wrapped.
+    mo_client->mv_raise_auth = abap_true.
+    TRY.
+        zcl_abapgit_ortec_fastpath=>complete_missing_object(
+          iv_url      = mc_url
+          iv_repo_key = mc_repo
+          iv_sha1     = mv_commit ).
+        cl_abap_unit_assert=>fail( 'Authentication request must not be swallowed' ).
+      CATCH cx_root INTO DATA(lx_root).
+        assert_auth_reached( lx_root ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD filtered_fetch_paths.
+    DATA lt_graph TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    " Guard: no commit, nothing to do.
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_fastpath=>try_filtered_commit_fetch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      iv_commit      = ''
+      iv_repo_key    = mc_repo ) ).
+
+    " Blobless structural fetch of commit + tree.
+    APPEND LINES OF objects_of_type( zif_abapgit_git_definitions=>c_type-tree ) TO lt_graph.
+    APPEND LINES OF objects_of_type( zif_abapgit_git_definitions=>c_type-commit ) TO lt_graph.
+    APPEND pack_of( lt_graph ) TO mo_client->mt_responses.
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_fastpath=>try_filtered_commit_fetch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      iv_commit      = mv_commit
+      iv_repo_key    = mc_repo ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_tree ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( request_text( 1 ) CS 'filter blob:none' ) ).
+
+    " The commit is now local: answered without another request.
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_fastpath=>try_filtered_commit_fetch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      iv_commit      = mv_commit
+      iv_repo_key    = mc_repo ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
+  ENDMETHOD.
+
+  METHOD filtered_fetch_not_applicable.
+    " Empty response: nothing decoded.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_fastpath=>try_filtered_commit_fetch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      iv_commit      = mv_commit
+      iv_repo_key    = mc_repo ) ).
+
+    " Server without 'filter': the request is refused before sending.
+    set_caps( 'multi_ack side-band-64k' ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_fastpath=>try_filtered_commit_fetch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      iv_commit      = mv_commit
+      iv_repo_key    = mc_repo ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
+
+    " Transport failure is swallowed.
+    set_caps( mc_caps ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_fastpath=>try_filtered_commit_fetch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      iv_commit      = mv_commit
+      iv_repo_key    = mc_repo ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 2 ).
+  ENDMETHOD.
+
+  METHOD pull_unregistered_url.
+    DATA(ls_result) = zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = 'https://example.invalid/ortec-fastpath-unknown.git'
+      iv_branch_name = mc_branch ).
+
+    cl_abap_unit_assert=>assert_initial( ls_result ).
+    " Without II_PROGRESS the shared progress instance is used.
+    cl_abap_unit_assert=>assert_true(
+      xsdbool( line_exists( mo_progress->mt_texts[ table_line = `Git: Checking local cache` ] ) ) ).
+  ENDMETHOD.
+
+  METHOD pull_remote_unknown.
+    mo_transport->mv_fail = abap_true.
+    set_state( mv_commit ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ) ).
+  ENDMETHOD.
+
+  METHOD pull_without_state.
+    " No previous fetch for this branch: standard path.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ) ).
+
+    " Remote tip differs from the stored fetch commit: caller fetches.
+    set_state( mv_tree ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ) ).
+
+    cl_abap_unit_assert=>assert_initial( mo_client->mt_requests ).
+  ENDMETHOD.
+
+  METHOD pull_reconstitutes_cache.
+    store_all( ).
+    set_state( mv_commit ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url          = mc_url
+      iv_branch_name  = mc_branch
+      iv_deepen_level = 0
+      ii_progress     = mo_progress ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_result-commit exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files ) exp = 2 ).
+    cl_abap_unit_assert=>assert_initial( mo_client->mt_requests ).
+  ENDMETHOD.
+
+  METHOD pull_incomplete_cache.
+    " Only the commit is stored: the tree walk fails and the tip is
+    " de-registered so it is not reconstituted again.
+    zcl_abapgit_ortec_obj_store=>store_objects(
+      iv_repo_key = mc_repo
+      it_objects  = objects_of_type( zif_abapgit_git_definitions=>c_type-commit ) ).
+    set_state( mv_commit ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ) ).
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_repo_state=>get_state( iv_repo_key = mc_repo iv_branch_name = mc_branch )-fetch_commit ).
+  ENDMETHOD.
+
+  METHOD pull_empty_cache.
+    set_state( mv_commit ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ) ).
+  ENDMETHOD.
+
+  METHOD pull_session_mismatch.
+    DATA(lv_session) = zcl_abapgit_ortec_pack_raw=>create_session(
+      iv_repo_key     = mc_repo
+      iv_pack_id      = mc_pack_id
+      iv_obj_total    = 4
+      iv_branch_name  = 'refs/heads/other'
+      iv_deepen_level = 1 ).
+    cl_abap_unit_assert=>assert_not_initial( lv_session ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ) ).
+    " A partial decode of another request context is cleaned up.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_pack_raw=>find_active_session( mc_repo )-session_id ).
+  ENDMETHOD.
+
+  METHOD pull_resume_without_raw.
+    zcl_abapgit_ortec_pack_raw=>create_session(
+      iv_repo_key     = mc_repo
+      iv_pack_id      = mc_pack_id
+      iv_obj_total    = 4
+      iv_branch_name  = mc_branch
+      iv_deepen_level = 1 ).
+
+    " Matching session but the raw pack is gone: resume is not possible,
+    " the session is failed and the standard path continues.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url          = mc_url
+      iv_branch_name  = mc_branch
+      iv_deepen_level = 0
+      ii_progress     = mo_progress ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_pack_raw=>find_active_session( mc_repo )-session_id ).
+  ENDMETHOD.
+
+  METHOD pull_resume_completes.
+    zcl_abapgit_ortec_pack_raw=>store(
+      iv_repo_key = mc_repo
+      iv_pack_id  = mc_pack_id
+      iv_raw_data = zcl_abapgit_git_pack=>encode( mt_objects ) ).
+    zcl_abapgit_ortec_pack_raw=>create_session(
+      iv_repo_key     = mc_repo
+      iv_pack_id      = mc_pack_id
+      iv_obj_total    = lines( mt_objects )
+      iv_branch_name  = mc_branch
+      iv_deepen_level = 1 ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_result-commit exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files ) exp = 2 ).
+    " The resumed result is persisted as the new fetch state.
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_repo_state=>get_state( iv_repo_key = mc_repo iv_branch_name = mc_branch )-fetch_commit
+      exp = mv_commit ).
+    cl_abap_unit_assert=>assert_initial( mo_client->mt_requests ).
+  ENDMETHOD.
+
+  METHOD pull_resume_other_tip.
+    " The resumed pack does not contain the current remote tip.
+    mo_transport->mo_branches->mv_sha1 = mv_tree.
+    zcl_abapgit_ortec_pack_raw=>store(
+      iv_repo_key = mc_repo
+      iv_pack_id  = mc_pack_id
+      iv_raw_data = zcl_abapgit_git_pack=>encode( mt_objects ) ).
+    zcl_abapgit_ortec_pack_raw=>create_session(
+      iv_repo_key     = mc_repo
+      iv_pack_id      = mc_pack_id
+      iv_obj_total    = lines( mt_objects )
+      iv_branch_name  = mc_branch
+      iv_deepen_level = 1 ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ) ).
+  ENDMETHOD.
+
+  METHOD progress_failure_ignored.
+    mo_progress->mv_raise = abap_true.
+    store_all( ).
+    set_state( mv_commit ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_result-commit exp = mv_commit ).
+    cl_abap_unit_assert=>assert_not_initial( mo_progress->mt_texts ).
+  ENDMETHOD.
+
+  METHOD by_branch_warm_cache.
+    store_all( ).
+    set_state( mv_commit ).
+
+    zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+      EXPORTING iv_url         = mc_url
+                iv_branch_name = mc_branch
+      IMPORTING et_objects     = DATA(lt_objects)
+                ev_branch      = DATA(lv_branch) ).
+
+    cl_abap_unit_assert=>assert_equals( act = lv_branch exp = mv_commit ).
+    cl_abap_unit_assert=>assert_true( has_commit( lt_objects ) ).
+    cl_abap_unit_assert=>assert_initial( mo_client->mt_requests ).
+  ENDMETHOD.
+
+  METHOD by_branch_thin_fetch.
+    " A larger persisted depth than requested is used as the baseline.
+    set_state( iv_commit = mv_tree iv_deepen = 5 ).
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+      EXPORTING iv_url         = mc_url
+                iv_branch_name = mc_branch
+      IMPORTING et_objects     = DATA(lt_objects)
+                ev_branch      = DATA(lv_branch)
+                ev_deepen_used = DATA(lv_deepen) ).
+
+    cl_abap_unit_assert=>assert_equals( act = lv_branch exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lv_deepen exp = 0 ).
+    cl_abap_unit_assert=>assert_true( has_commit( lt_objects ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
+    cl_abap_unit_assert=>assert_true( xsdbool( request_text( 1 ) CS |want { mv_commit }| ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_blob2 ) ).
+  ENDMETHOD.
+
+  METHOD by_branch_self_contained.
+    " Thin tier: a blob-only pack decodes no commit -> not applicable.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-blob ) ) TO mo_client->mt_responses.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+      EXPORTING iv_url         = mc_url
+                iv_branch_name = mc_branch
+      IMPORTING et_objects     = DATA(lt_objects) ).
+
+    cl_abap_unit_assert=>assert_true( has_commit( lt_objects ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 2 ).
+  ENDMETHOD.
+
+  METHOD by_branch_both_fail.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-blob ) ) TO mo_client->mt_responses.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-blob ) ) TO mo_client->mt_responses.
+
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+          iv_url         = mc_url
+          iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'Both tiers failed - must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'thin+self-contained retry' ) ).
+    ENDTRY.
+    " No retry-without-haves signal: no recovery attempt.
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 2 ).
+  ENDMETHOD.
+
+  METHOD by_branch_recovery.
+    " "Nothing new" twice, but the cache cannot stand in: one haves-free
+    " recovery attempt follows.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+      EXPORTING iv_url         = mc_url
+                iv_branch_name = mc_branch
+      IMPORTING et_objects     = DATA(lt_objects)
+                ev_deepen_used = DATA(lv_deepen) ).
+
+    cl_abap_unit_assert=>assert_true( has_commit( lt_objects ) ).
+    cl_abap_unit_assert=>assert_equals( act = lv_deepen exp = 0 ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 3 ).
+  ENDMETHOD.
+
+  METHOD by_branch_recovery_fails.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+          iv_url         = mc_url
+          iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'All three tiers failed - must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'recovery' ) ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 3 ).
+  ENDMETHOD.
+
+  METHOD by_branch_branch_list.
+    DATA lt_branches TYPE zif_abapgit_git_definitions=>ty_git_branch_list_tt.
+
+    " Two wants: every migrated fetch mode is single-want, so both tiers
+    " refuse the request before anything is sent.
+    APPEND VALUE #( name = mc_branch sha1 = mv_commit ) TO lt_branches.
+    APPEND VALUE #( name = 'refs/heads/feature' sha1 = mv_tree ) TO lt_branches.
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+          iv_url         = mc_url
+          iv_branch_name = mc_branch
+          it_branches    = lt_branches ).
+        cl_abap_unit_assert=>fail( 'A multi-want request must be refused' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'thin+self-contained retry' ) ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_initial( mo_client->mt_requests ).
+
+    " One explicit want from the branch list runs through all three tiers.
+    DELETE lt_branches WHERE sha1 = mv_tree.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+      EXPORTING iv_url         = mc_url
+                iv_branch_name = mc_branch
+                it_branches    = lt_branches
+      IMPORTING et_objects     = DATA(lt_objects) ).
+
+    cl_abap_unit_assert=>assert_true( has_commit( lt_objects ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 3 ).
+    cl_abap_unit_assert=>assert_true( xsdbool( request_text( 3 ) CS |want { mv_commit }| ) ).
+  ENDMETHOD.
+
+  METHOD by_branch_cached_nothing_new.
+    " Server says "nothing new" and the local store holds the full tree.
+    store_all( ).
+    APPEND flush_only( ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+      EXPORTING iv_url         = mc_url
+                iv_branch_name = mc_branch
+      IMPORTING et_objects     = DATA(lt_objects) ).
+
+    cl_abap_unit_assert=>assert_true( has_commit( lt_objects ) ).
+    cl_abap_unit_assert=>assert_true(
+      xsdbool( line_exists( lt_objects[ KEY sha COMPONENTS sha1 = mv_blob1 ] ) ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
+  ENDMETHOD.
+
+  METHOD by_branch_inactive.
+    " Switch off: no fast-path pull, and a received pack is not decoded.
+    zcl_abapgit_ortec_fastpath=>gr_test_active->* = abap_false.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+          iv_url         = mc_url
+          iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'Decode is not applicable - must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'not applicable' ) ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_commit ) ).
+  ENDMETHOD.
+
+  METHOD by_branch_corrupt_pack.
+    " Valid objects, but the trailing pack checksum does not match.
+    CONSTANTS lc_mask TYPE x LENGTH 1 VALUE 'FF'.
+    DATA lv_last TYPE x LENGTH 1.
+    DATA lv_bad  TYPE xstring.
+
+    DATA(lv_pack) = zcl_abapgit_git_pack=>encode( mt_objects ).
+    DATA(lv_len) = xstrlen( lv_pack ) - 1.
+    lv_last = lv_pack+lv_len(1).
+    lv_last = lv_last BIT-XOR lc_mask.
+    CONCATENATE lv_pack(lv_len) lv_last INTO lv_bad IN BYTE MODE.
+
+    APPEND sideband( lv_bad ) TO mo_client->mt_responses.
+    APPEND sideband( lv_bad ) TO mo_client->mt_responses.
+
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+          iv_url         = mc_url
+          iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'A corrupt pack must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'thin+self-contained retry' ) ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD by_branch_connect_error.
+    zcl_abapgit_ortec_fastpath=>gx_test_client_error = connect_error( ).
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+          iv_url         = mc_url
+          iv_branch_name = mc_branch ).
+        cl_abap_unit_assert=>fail( 'A connection failure must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'connection refused' ) ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD by_commit_thin_fetch.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>upload_pack_by_commit(
+      EXPORTING iv_url         = mc_url
+                iv_hash        = mv_commit
+      IMPORTING et_objects     = DATA(lt_objects)
+                ev_commit      = DATA(lv_commit)
+                ev_deepen_used = DATA(lv_deepen) ).
+
+    cl_abap_unit_assert=>assert_equals( act = lv_commit exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lv_deepen exp = 0 ).
+    cl_abap_unit_assert=>assert_true( has_commit( lt_objects ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
+  ENDMETHOD.
+
+  METHOD by_commit_self_contained.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-blob ) ) TO mo_client->mt_responses.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>upload_pack_by_commit(
+      EXPORTING iv_url     = mc_url
+                iv_hash    = mv_commit
+      IMPORTING et_objects = DATA(lt_objects) ).
+
+    cl_abap_unit_assert=>assert_true( has_commit( lt_objects ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 2 ).
+  ENDMETHOD.
+
+  METHOD by_commit_both_fail.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-blob ) ) TO mo_client->mt_responses.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-blob ) ) TO mo_client->mt_responses.
+
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_commit(
+          iv_url  = mc_url
+          iv_hash = mv_commit ).
+        cl_abap_unit_assert=>fail( 'Both tiers failed - must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'thin+self-contained retry' ) ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 2 ).
+  ENDMETHOD.
+
+  METHOD by_commit_recovery.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND pack_of( mt_objects ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>upload_pack_by_commit(
+      EXPORTING iv_url     = mc_url
+                iv_hash    = mv_commit
+      IMPORTING et_objects = DATA(lt_objects) ).
+
+    cl_abap_unit_assert=>assert_true( has_commit( lt_objects ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 3 ).
+  ENDMETHOD.
+
+  METHOD by_commit_recovery_fails.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+    APPEND flush_only( ) TO mo_client->mt_responses.
+
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_commit(
+          iv_url  = mc_url
+          iv_hash = mv_commit ).
+        cl_abap_unit_assert=>fail( 'All three tiers failed - must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'recovery' ) ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD by_commit_connect_error.
+    zcl_abapgit_ortec_fastpath=>gx_test_client_error = connect_error( ).
+    TRY.
+        zcl_abapgit_ortec_fastpath=>upload_pack_by_commit(
+          iv_url  = mc_url
+          iv_hash = mv_commit ).
+        cl_abap_unit_assert=>fail( 'A connection failure must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'connection refused' ) ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD persist_inactive_noop.
+    zcl_abapgit_ortec_fastpath=>gr_test_active->* = abap_false.
+
+    zcl_abapgit_ortec_fastpath=>persist_pull_result(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      iv_commit      = mv_commit
+      it_objects     = mt_objects ).
+
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_repo_state=>get_state( iv_repo_key = mc_repo iv_branch_name = mc_branch ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_blob1 ) ).
+  ENDMETHOD.
+
+  METHOD persist_certifies_full.
+    " No repo key supplied: resolved from the URL; attempt minted internally.
+    zcl_abapgit_ortec_fastpath=>persist_pull_result(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      iv_commit      = mv_commit
+      it_objects     = mt_objects
+      iv_deepen_used = 3 ).
+
+    DATA(ls_state) = zcl_abapgit_ortec_repo_state=>get_state( iv_repo_key = mc_repo iv_branch_name = mc_branch ).
+    cl_abap_unit_assert=>assert_equals( act = ls_state-fetch_commit exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = ls_state-deepen_lvl exp = 3 ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_mat_state=>get_state( iv_repo_key = mc_repo iv_commit = mv_commit )-snap_state
+      exp = zcl_abapgit_ortec_mat_state=>cs_snap_state-complete ).
+  ENDMETHOD.
+
+  METHOD persist_forwards_attempt.
+    DATA(lv_attempt) = zcl_abapgit_ortec_mat_state=>begin_attempt(
+      iv_repo_key = mc_repo
+      iv_commit   = mv_commit ).
+
+    zcl_abapgit_ortec_fastpath=>persist_pull_result(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      iv_commit      = mv_commit
+      it_objects     = mt_objects
+      iv_repo_key    = mc_repo
+      iv_attempt_id  = lv_attempt ).
+
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_mat_state=>get_state( iv_repo_key = mc_repo iv_commit = mv_commit )-hist_level
+      exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-full_complete ).
+  ENDMETHOD.
+
+  METHOD prepare_resume.
+    zcl_abapgit_ortec_pack_raw=>store(
+      iv_repo_key = mc_repo
+      iv_pack_id  = mc_pack_id
+      iv_raw_data = zcl_abapgit_git_pack=>encode( it_objects ) ).
+    zcl_abapgit_ortec_pack_raw=>create_session(
+      iv_repo_key     = mc_repo
+      iv_pack_id      = mc_pack_id
+      iv_obj_total    = lines( it_objects )
+      iv_branch_name  = mc_branch
+      iv_deepen_level = 1 ).
+  ENDMETHOD.
+
+  METHOD persist_missing_skips_blank.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    lt_objects = objects_of_type( zif_abapgit_git_definitions=>c_type-blob ).
+    APPEND VALUE #( type = zif_abapgit_git_definitions=>c_type-blob ) TO lt_objects.
+
+    zcl_abapgit_ortec_fastpath=>persist_missing_objects(
+      iv_repo_key = mc_repo
+      it_objects  = lt_objects ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_blob1 ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo iv_sha1 = mv_blob2 ) ).
+  ENDMETHOD.
+
+  METHOD pull_resume_incomplete.
+    " The resumed pack holds the tip commit but not its tree: the result
+    " cannot be built, so the standard path takes over.
+    prepare_resume( objects_of_type( zif_abapgit_git_definitions=>c_type-commit ) ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ) ).
+  ENDMETHOD.
+
+  METHOD pull_resume_partial_blobs.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    " Blob two is not part of the resumed pack: only one file is returned.
+    lt_objects = mt_objects.
+    DELETE lt_objects WHERE sha1 = mv_blob2.
+    prepare_resume( lt_objects ).
+
+    DATA(ls_result) = zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_result-commit exp = mv_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lines( ls_result-files ) exp = 1 ).
+  ENDMETHOD.
+
+  METHOD pull_cache_missing_blob.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    lt_objects = mt_objects.
+    DELETE lt_objects WHERE sha1 = mv_blob2.
+    zcl_abapgit_ortec_obj_store=>store_objects(
+      iv_repo_key = mc_repo
+      it_objects  = lt_objects ).
+    set_state( mv_commit ).
+
+    " The store walk refuses a commit whose blob is missing (unlike a
+    " resumed pack, see PULL_RESUME_PARTIAL_BLOBS): never a partial result.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ) ).
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_repo_state=>get_state( iv_repo_key = mc_repo iv_branch_name = mc_branch )-fetch_commit ).
+  ENDMETHOD.
+
+  METHOD pull_resume_bad_raw_pack.
+    DATA lv_raw TYPE xstring VALUE 'DEADBEEF'.
+
+    " The stored raw pack is unreadable: the resume fails, the lock is
+    " released and the standard path continues.
+    zcl_abapgit_ortec_pack_raw=>store(
+      iv_repo_key = mc_repo
+      iv_pack_id  = mc_pack_id
+      iv_raw_data = lv_raw ).
+    zcl_abapgit_ortec_pack_raw=>create_session(
+      iv_repo_key     = mc_repo
+      iv_pack_id      = mc_pack_id
+      iv_obj_total    = 1
+      iv_branch_name  = mc_branch
+      iv_deepen_level = 1 ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_fastpath=>pull_by_branch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      ii_progress    = mo_progress ) ).
+
+    " The repository lock is free again.
+    DATA(lv_lock) = zcl_abapgit_ortec_pack_dec=>acquire_repo_lock( iv_repo_key = mc_repo ).
+    zcl_abapgit_ortec_pack_dec=>release_repo_lock( lv_lock ).
+  ENDMETHOD.
+
+  METHOD filtered_fetch_corrupt_pack.
+    CONSTANTS lc_mask TYPE x LENGTH 1 VALUE 'FF'.
+    DATA lv_last TYPE x LENGTH 1.
+    DATA lv_bad  TYPE xstring.
+
+    " Both decoders reject a pack with a wrong trailing checksum.
+    DATA(lv_pack) = zcl_abapgit_git_pack=>encode( mt_objects ).
+    DATA(lv_len) = xstrlen( lv_pack ) - 1.
+    lv_last = lv_pack+lv_len(1).
+    lv_last = lv_last BIT-XOR lc_mask.
+    CONCATENATE lv_pack(lv_len) lv_last INTO lv_bad IN BYTE MODE.
+    APPEND sideband( lv_bad ) TO mo_client->mt_responses.
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_fastpath=>try_filtered_commit_fetch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      iv_commit      = mv_commit
+      iv_repo_key    = mc_repo ) ).
+  ENDMETHOD.
+
+  METHOD serve_cached_refusals.
+    DATA lt_hashes TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    store_all( ).
+
+    " Multi-want "nothing new" is never answered from the cache.
+    APPEND mv_commit TO lt_hashes.
+    APPEND mv_tree TO lt_hashes.
+    TRY.
+        zcl_abapgit_ortec_fastpath=>serve_cached_when_nothing_new(
+          iv_url    = mc_url
+          it_hashes = lt_hashes ).
+        cl_abap_unit_assert=>fail( 'Multi-want must be refused' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( lx_error->mv_retry_without_haves ).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'multi-want' ) ).
+    ENDTRY.
+
+    " Unknown repository: no cache to serve from.
+    TRY.
+        zcl_abapgit_ortec_fastpath=>serve_cached_when_nothing_new(
+          iv_url    = 'https://example.invalid/ortec-fastpath-unknown.git'
+          it_hashes = VALUE #( ( mv_commit ) ) ).
+        cl_abap_unit_assert=>fail( 'An unknown repository must be refused' ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+        cl_abap_unit_assert=>assert_true( lx_error->mv_retry_without_haves ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD by_branch_zero_object_pack.
+    DATA lt_none TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    " A well-formed pack with zero objects also means "nothing new".
+    store_all( ).
+    APPEND pack_of( lt_none ) TO mo_client->mt_responses.
+
+    zcl_abapgit_ortec_fastpath=>upload_pack_by_branch(
+      EXPORTING iv_url         = mc_url
+                iv_branch_name = mc_branch
+      IMPORTING et_objects     = DATA(lt_objects) ).
+
+    cl_abap_unit_assert=>assert_true( has_commit( lt_objects ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_client->mt_requests ) exp = 1 ).
+  ENDMETHOD.
+
+  METHOD filtered_fetch_blob_only.
+    " Nothing commit-shaped decoded: no structural benefit.
+    APPEND pack_of( objects_of_type( zif_abapgit_git_definitions=>c_type-blob ) ) TO mo_client->mt_responses.
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_fastpath=>try_filtered_commit_fetch(
+      iv_url         = mc_url
+      iv_branch_name = mc_branch
+      iv_commit      = mv_commit
+      iv_repo_key    = mc_repo ) ).
+  ENDMETHOD.
+
+  METHOD parse_framing_errors.
+    CONSTANTS lc_short_band1 TYPE x LENGTH 9 VALUE '303030350130303030'.
+    CONSTANTS lc_not_utf8    TYPE x LENGTH 7 VALUE '30303037FFFEFD'.
+    DATA lv_data TYPE xstring.
+    DATA lv_line TYPE xstring.
+
+    " Declared length beyond the available data.
+    lv_data = '303031300000'.
+    TRY.
+        zcl_abapgit_ortec_fastpath=>parse( CHANGING cv_data = lv_data ).
+        cl_abap_unit_assert=>fail( 'An oversized pkt-line must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'too large' ) ).
+    ENDTRY.
+
+    " Lengths 1-3 are invalid frames.
+    lv_data = '303030330000'.
+    TRY.
+        zcl_abapgit_ortec_fastpath=>parse( CHANGING cv_data = lv_data ).
+        cl_abap_unit_assert=>fail( 'A too-short pkt-line must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'invalid pkt-line length' ) ).
+    ENDTRY.
+
+    " An unshallow line is collected; a bare "unshallow " line, a non-UTF-8
+    " frame and a one-byte band-1 frame are ignored.
+    lv_line = zcl_abapgit_convert=>string_to_xstring_utf8(
+      zcl_abapgit_git_utils=>pkt_string( |unshallow { mv_commit }{ cl_abap_char_utilities=>newline }| ) ).
+    DATA(lv_bare) = zcl_abapgit_convert=>string_to_xstring_utf8(
+      zcl_abapgit_git_utils=>pkt_string( |unshallow { cl_abap_char_utilities=>newline }| ) ).
+    CONCATENATE lv_line lv_bare lc_not_utf8 lc_short_band1 INTO lv_data IN BYTE MODE.
+    zcl_abapgit_ortec_fastpath=>parse(
+      IMPORTING ev_pack      = DATA(lv_pack)
+                et_unshallow = DATA(lt_unshallow)
+      CHANGING  cv_data      = lv_data ).
+    cl_abap_unit_assert=>assert_initial( lv_pack ).
+    cl_abap_unit_assert=>assert_equals( act = lt_unshallow exp = VALUE zif_abapgit_git_definitions=>ty_sha1_tt( ( mv_commit ) ) ).
+  ENDMETHOD.
+
+  METHOD buffer_thin_haves_and_force.
+    DATA lt_hashes TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lt_haves  TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    APPEND mv_commit TO lt_hashes.
+    APPEND mv_tree TO lt_hashes.
+    APPEND mv_blob1 TO lt_haves.
+
+    " Thin allowed and a verified have exists: thin-pack/ofs-delta advertised.
+    DATA(lv_buffer) = zcl_abapgit_ortec_fastpath=>build_upload_pack_buffer(
+      it_hashes      = lt_hashes
+      it_ortec_haves = lt_haves
+      iv_allow_thin  = abap_true ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lv_buffer CS 'thin-pack ofs-delta' ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lv_buffer CS |have { mv_blob1 }| ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lv_buffer CS |want { mv_tree }| ) ).
+
+    " Forced full: haves are neither advertised nor sent as shallow lines.
+    lv_buffer = zcl_abapgit_ortec_fastpath=>build_upload_pack_buffer(
+      it_hashes      = lt_hashes
+      it_ortec_haves = lt_haves
+      iv_force_full  = abap_true ).
+    cl_abap_unit_assert=>assert_false( xsdbool( lv_buffer CS 'have ' ) ).
+    cl_abap_unit_assert=>assert_false( xsdbool( lv_buffer CS 'shallow ' ) ).
+    cl_abap_unit_assert=>assert_false( xsdbool( lv_buffer CS 'thin-pack' ) ).
   ENDMETHOD.
 ENDCLASS.

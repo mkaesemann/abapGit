@@ -37,6 +37,10 @@ CLASS ltcl_fetch_req DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT F
     METHODS parse_capability_extracts_line FOR TESTING RAISING cx_static_check.
     METHODS parse_capabilities_no_null FOR TESTING RAISING cx_static_check.
     METHODS parse_capability_no_trailng_nl FOR TESTING RAISING cx_static_check.
+    METHODS parse_capability_leading_nl FOR TESTING RAISING cx_static_check.
+
+    METHODS unknown_mode_raises FOR TESTING RAISING cx_static_check.
+    METHODS single_want_modes_reject_two FOR TESTING RAISING cx_static_check.
 
 ENDCLASS.
 
@@ -342,6 +346,64 @@ CLASS ltcl_fetch_req IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals(
       exp = 'multi_ack filter'
       act = lv_caps ).
+  ENDMETHOD.
+
+  METHOD parse_capability_leading_nl.
+    " A newline directly after the NUL byte (offset 0) is not treated as a
+    " terminator - the remainder is returned unchanged.
+    DATA lv_null TYPE c LENGTH 1.
+    lv_null = zcl_abapgit_git_utils=>get_null( ).
+
+    DATA(lv_ref_data) = |0000tip{ lv_null }{ cl_abap_char_utilities=>newline }filter|.
+
+    DATA(lv_caps) = zcl_abapgit_ortec_fetch_req=>parse_capabilities( lv_ref_data ).
+
+    cl_abap_unit_assert=>assert_equals(
+      exp = |{ cl_abap_char_utilities=>newline }filter|
+      act = lv_caps ).
+  ENDMETHOD.
+
+  METHOD unknown_mode_raises.
+    DATA lt_want TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    APPEND c_tip TO lt_want.
+
+    TRY.
+        zcl_abapgit_ortec_fetch_req=>build_request(
+          iv_mode        = 'X'
+          it_want_hashes = lt_want
+          iv_server_caps = c_caps_full ).
+        cl_abap_unit_assert=>fail( 'Unknown mode must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'Unknown ORTEC fetch mode' ) ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD single_want_modes_reject_two.
+    DATA lt_want TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lt_modes TYPE STANDARD TABLE OF zcl_abapgit_ortec_fetch_req=>ty_fetch_mode WITH EMPTY KEY.
+    DATA lv_raised TYPE i.
+
+    APPEND c_tip TO lt_want.
+    APPEND c_have1 TO lt_want.
+
+    APPEND zcl_abapgit_ortec_fetch_req=>cs_fetch_mode-incremental_thin TO lt_modes.
+    APPEND zcl_abapgit_ortec_fetch_req=>cs_fetch_mode-incremental_self_contained TO lt_modes.
+    APPEND zcl_abapgit_ortec_fetch_req=>cs_fetch_mode-initial_branch_blobless TO lt_modes.
+    APPEND zcl_abapgit_ortec_fetch_req=>cs_fetch_mode-recovery_branch_full TO lt_modes.
+
+    LOOP AT lt_modes INTO DATA(lv_mode).
+      TRY.
+          zcl_abapgit_ortec_fetch_req=>build_request(
+            iv_mode        = lv_mode
+            it_want_hashes = lt_want
+            iv_server_caps = c_caps_full ).
+        CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+          cl_abap_unit_assert=>assert_true( xsdbool( lx_error->get_text( ) CS 'requires exactly one want' ) ).
+          lv_raised = lv_raised + 1.
+      ENDTRY.
+    ENDLOOP.
+
+    cl_abap_unit_assert=>assert_equals( exp = lines( lt_modes ) act = lv_raised ).
   ENDMETHOD.
 
 ENDCLASS.

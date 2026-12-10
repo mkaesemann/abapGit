@@ -315,6 +315,23 @@ CLASS zcl_abapgit_ortec_cold_init DEFINITION
       RETURNING
         VALUE(rv_next_rows) TYPE i.
 
+    "! Unit-test seam only: when bound, CREATE_CLIENT returns this client
+    "! instead of opening a real HTTP connection. Never set productively.
+    CLASS-DATA go_test_client TYPE REF TO zcl_abapgit_http_client.
+    "! Unit-test seam only: when bound, CREATE_CLIENT raises it (simulates a
+    "! failing connection). Never set productively.
+    CLASS-DATA gx_test_client_error TYPE REF TO zcx_abapgit_exception.
+
+    "! Thin wrapper around ZCL_ABAPGIT_HTTP=>CREATE_BY_URL (test seam).
+    CLASS-METHODS create_client
+      IMPORTING
+        iv_url           TYPE string
+        it_headers       TYPE zcl_abapgit_http=>ty_headers
+      RETURNING
+        VALUE(ro_client) TYPE REF TO zcl_abapgit_http_client
+      RAISING
+        zcx_abapgit_exception.
+
 ENDCLASS.
 
 
@@ -360,7 +377,7 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
         ls_header-value = |{ zcl_abapgit_url=>path_name( iv_url ) }/info/refs?service=git-upload-pack|.
         APPEND ls_header TO lt_headers.
 
-        lo_client = zcl_abapgit_http=>create_by_url(
+        lo_client = create_client(
                         iv_url     = iv_url
                         it_headers = lt_headers ).
 
@@ -935,7 +952,7 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
         "
         " This exact client remains open and executes every following
         " upload-pack POST belonging to this materialization operation.
-        eo_client = zcl_abapgit_http=>create_by_url(
+        eo_client = create_client(
           iv_url     = iv_url
           it_headers = lt_headers ).
 
@@ -1066,5 +1083,22 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
 
   ENDMETHOD.
 
-ENDCLASS.
 
+  METHOD create_client.
+
+    IF gx_test_client_error IS BOUND.
+      RAISE EXCEPTION gx_test_client_error.
+    ENDIF.
+
+    IF go_test_client IS BOUND.
+      ro_client = go_test_client.
+      RETURN.
+    ENDIF.
+
+    ro_client = zcl_abapgit_http=>create_by_url(
+      iv_url     = iv_url
+      it_headers = it_headers ).
+
+  ENDMETHOD.
+
+ENDCLASS.
