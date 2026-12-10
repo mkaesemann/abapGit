@@ -1,3 +1,6 @@
+CLASS ltcl_zlib_fallback DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_pack_dec DEFINITION LOCAL FRIENDS ltcl_zlib_fallback.
+
 "! Tests for {@link ZCL_ABAPGIT_ORTEC_PACK_DEC}.
 "! Verifies the full decode_and_persist and crash-resume flow.
 "! All data is isolated by MC_REPO. Tests access real DB tables
@@ -403,4 +406,328 @@ CLASS ltcl_pack_decoder IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = lv_raw_count exp = 0
       msg = 'raw_pack cleaned up after resume even when phase 1.5 fired' ).
   ENDMETHOD.
+ENDCLASS.
+
+"! Slow zlib fallback (copied from upstream abapGit 1.134 ZCL_ABAPGIT_GIT_PACK) behind the
+"! kernel stream inflate of STREAM_DECOMPRESS. Ports the upstream zlib-end test cases.
+CLASS ltcl_zlib_fallback DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+  PRIVATE SECTION.
+    "! Zlib output of another implementation (stored blocks), followed by more pack bytes:
+    "! STREAM_DECOMPRESS must return the data and the exact DEFLATE length.
+    METHODS stream_foreign_zlib FOR TESTING RAISING zcx_abapgit_exception.
+    "! The same through DECOMPRESS_FALLBACK: recompressing differs, the Adler-32 search finds the end.
+    METHODS fallback_foreign_zlib FOR TESTING RAISING zcx_abapgit_exception.
+    "! Kernel-compressed data: DECOMPRESS_FALLBACK finds the end by recompressing.
+    METHODS fallback_kernel_zlib FOR TESTING RAISING zcx_abapgit_exception.
+    "! Upstream pack_checksum_overlaps_eob: Adler-32 00000000 directly after a stream ending in 00.
+    METHODS checksum_overlaps_eob FOR TESTING RAISING zcx_abapgit_exception.
+    "! A length that does not match the object header must raise, not return wrong data.
+    METHODS wrong_length_raises FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS zlib_end_false_hit FOR TESTING.
+    METHODS zlib_end_corrupt_checksum FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS zlib_end_corrupt_adjacent FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS zlib_end_corrupt_short FOR TESTING.
+    METHODS stored_deflate
+      IMPORTING iv_data          TYPE xstring
+      RETURNING VALUE(rv_stream) TYPE xstring.
+ENDCLASS.
+
+CLASS ltcl_zlib_fallback IMPLEMENTATION.
+
+  METHOD stored_deflate.
+    " DEFLATE stream of uncompressed blocks (RFC 1951, BTYPE 00). Valid for every
+    " inflater, but never what the kernel produces when compressing.
+    DATA lv_offset TYPE i.
+    DATA lv_chunk  TYPE i.
+    DATA lv_final  TYPE x LENGTH 1.
+    DATA lv_len    TYPE x LENGTH 2.
+    DATA lv_nlen   TYPE x LENGTH 2.
+
+    DO.
+      lv_chunk = xstrlen( iv_data ) - lv_offset.
+      IF lv_chunk > 65535.
+        lv_chunk = 65535.
+        lv_final = '00'.
+      ELSE.
+        lv_final = '01'.
+      ENDIF.
+      lv_len  = lv_chunk.
+      lv_nlen = 65535 - lv_chunk.
+      CONCATENATE rv_stream lv_final lv_len+1(1) lv_len(1) lv_nlen+1(1) lv_nlen(1)
+        iv_data+lv_offset(lv_chunk) INTO rv_stream IN BYTE MODE.
+      lv_offset = lv_offset + lv_chunk.
+      IF lv_final = '01'.
+        EXIT.
+      ENDIF.
+    ENDDO.
+  ENDMETHOD.
+
+  METHOD stream_foreign_zlib.
+    " The next pack object follows directly behind the checksum
+    CONSTANTS lc_next TYPE x LENGTH 4 VALUE '3A789CFF'.
+
+    DATA lv_data         TYPE xstring.
+    DATA lv_stream       TYPE xstring.
+    DATA lv_input        TYPE xstring.
+    DATA lv_adler32      TYPE zif_abapgit_git_definitions=>ty_adler32.
+    DATA lv_decompressed TYPE xstring.
+    DATA lv_len          TYPE i.
+
+    lv_data = zcl_abapgit_convert=>string_to_xstring_utf8( 'Compressed by another zlib, ORTEC' ).
+    lv_adler32 = zcl_abapgit_hash=>adler32( lv_data ).
+    lv_stream = stored_deflate( lv_data ).
+    CONCATENATE lv_stream lv_adler32 lc_next INTO lv_input IN BYTE MODE.
+
+    zcl_abapgit_ortec_pack_dec=>stream_decompress(
+      EXPORTING
+        iv_data           = lv_input
+        iv_expected_len   = xstrlen( lv_data )
+      IMPORTING
+        ev_decompressed   = lv_decompressed
+        ev_compressed_len = lv_len ).
+
+    cl_abap_unit_assert=>assert_equals( exp = lv_data
+                                        act = lv_decompressed ).
+    cl_abap_unit_assert=>assert_equals( exp = xstrlen( lv_stream )
+                                        act = lv_len ).
+  ENDMETHOD.
+
+  METHOD fallback_foreign_zlib.
+    CONSTANTS lc_next TYPE x LENGTH 4 VALUE '3A789CFF'.
+
+    DATA lv_data         TYPE xstring.
+    DATA lv_stream       TYPE xstring.
+    DATA lv_input        TYPE xstring.
+    DATA lv_adler32      TYPE zif_abapgit_git_definitions=>ty_adler32.
+    DATA lv_decompressed TYPE xstring.
+    DATA lv_len          TYPE i.
+
+    lv_data = zcl_abapgit_convert=>string_to_xstring_utf8( 'Fallback finds the Adler-32 end, ORTEC' ).
+    lv_adler32 = zcl_abapgit_hash=>adler32( lv_data ).
+    lv_stream = stored_deflate( lv_data ).
+    CONCATENATE lv_stream lv_adler32 lc_next INTO lv_input IN BYTE MODE.
+
+    zcl_abapgit_ortec_pack_dec=>decompress_fallback(
+      EXPORTING
+        iv_data           = lv_input
+        iv_expected_len   = xstrlen( lv_data )
+      IMPORTING
+        ev_decompressed   = lv_decompressed
+        ev_compressed_len = lv_len ).
+
+    cl_abap_unit_assert=>assert_equals( exp = lv_data
+                                        act = lv_decompressed ).
+    cl_abap_unit_assert=>assert_equals( exp = xstrlen( lv_stream )
+                                        act = lv_len ).
+  ENDMETHOD.
+
+  METHOD fallback_kernel_zlib.
+    CONSTANTS lc_next TYPE x LENGTH 2 VALUE 'FFFF'.
+
+    DATA lv_text         TYPE string.
+    DATA lv_data         TYPE xstring.
+    DATA lv_compressed   TYPE xstring.
+    DATA lv_input        TYPE xstring.
+    DATA lv_adler32      TYPE zif_abapgit_git_definitions=>ty_adler32.
+    DATA lv_decompressed TYPE xstring.
+    DATA lv_len          TYPE i.
+
+    DO 50 TIMES.
+      lv_text = |{ lv_text }line { sy-index } of a blob compressed by the kernel itself\n|.
+    ENDDO.
+    lv_data = zcl_abapgit_convert=>string_to_xstring_utf8( lv_text ).
+    lv_adler32 = zcl_abapgit_hash=>adler32( lv_data ).
+    cl_abap_gzip=>compress_binary(
+      EXPORTING
+        raw_in   = lv_data
+      IMPORTING
+        gzip_out = lv_compressed ).
+    CONCATENATE lv_compressed lv_adler32 lc_next INTO lv_input IN BYTE MODE.
+
+    zcl_abapgit_ortec_pack_dec=>decompress_fallback(
+      EXPORTING
+        iv_data           = lv_input
+        iv_expected_len   = xstrlen( lv_data )
+      IMPORTING
+        ev_decompressed   = lv_decompressed
+        ev_compressed_len = lv_len ).
+
+    cl_abap_unit_assert=>assert_equals( exp = lv_data
+                                        act = lv_decompressed ).
+    cl_abap_unit_assert=>assert_equals( exp = xstrlen( lv_compressed )
+                                        act = lv_len ).
+  ENDMETHOD.
+
+  METHOD checksum_overlaps_eob.
+    " 600-byte blob compressed by zlib level 1 (from upstream pack_checksum_overlaps_eob). Its
+    " Adler-32 is 00000000, and the stream ends with the byte 00 (end-of-block code and padding
+    " only). Without that last byte the kernel already returns all 600 bytes, so a checksum hit
+    " one byte early must be rejected. Pack header 12 bytes, object header B825, zlib header 7801.
+    CONSTANTS lc_pack1 TYPE x LENGTH 46
+      VALUE '5041434B0000000200000001B82578010B63A00310543276094D2BE790D4B2F689CDAB17503472A683AD082B1811'.
+    CONSTANTS lc_pack2 TYPE x LENGTH 34
+      VALUE '4C3AB2FCFE8F5CB0020000000000BA069217AC353F145F416109445EAF542A863D6A'.
+    CONSTANTS lc_checksum TYPE x LENGTH 4 VALUE '00000000'.
+
+    DATA lv_pack         TYPE xstring.
+    DATA lv_input        TYPE xstring.
+    DATA lv_decompressed TYPE xstring.
+    DATA lv_len          TYPE i.
+    DATA lv_exp_len      TYPE i.
+    DATA lv_tail         TYPE x LENGTH 4.
+
+    CONCATENATE lc_pack1 lc_pack2 INTO lv_pack IN BYTE MODE.
+    lv_input = lv_pack+16.
+    " DEFLATE data ends before the 4-byte Adler-32 and the 20-byte pack checksum
+    lv_exp_len = xstrlen( lv_input ) - 24.
+
+    zcl_abapgit_ortec_pack_dec=>stream_decompress(
+      EXPORTING
+        iv_data           = lv_input
+        iv_expected_len   = 600
+      IMPORTING
+        ev_decompressed   = lv_decompressed
+        ev_compressed_len = lv_len ).
+    cl_abap_unit_assert=>assert_equals( exp = 600
+                                        act = xstrlen( lv_decompressed ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_len
+                                        act = lv_len ).
+    lv_tail = lv_input+lv_len(4).
+    cl_abap_unit_assert=>assert_equals( exp = lc_checksum
+                                        act = lv_tail ).
+
+    zcl_abapgit_ortec_pack_dec=>decompress_fallback(
+      EXPORTING
+        iv_data           = lv_input
+        iv_expected_len   = 600
+      IMPORTING
+        ev_decompressed   = lv_decompressed
+        ev_compressed_len = lv_len ).
+    cl_abap_unit_assert=>assert_equals( exp = 600
+                                        act = xstrlen( lv_decompressed ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_len
+                                        act = lv_len ).
+  ENDMETHOD.
+
+  METHOD wrong_length_raises.
+    DATA lv_data         TYPE xstring.
+    DATA lv_stream       TYPE xstring.
+    DATA lv_input        TYPE xstring.
+    DATA lv_adler32      TYPE zif_abapgit_git_definitions=>ty_adler32.
+    DATA lv_decompressed TYPE xstring.
+    DATA lv_len          TYPE i.
+
+    lv_data = zcl_abapgit_convert=>string_to_xstring_utf8( 'Length does not match the header' ).
+    lv_adler32 = zcl_abapgit_hash=>adler32( lv_data ).
+    lv_stream = stored_deflate( lv_data ).
+    CONCATENATE lv_stream lv_adler32 INTO lv_input IN BYTE MODE.
+
+    TRY.
+        zcl_abapgit_ortec_pack_dec=>stream_decompress(
+          EXPORTING
+            iv_data           = lv_input
+            iv_expected_len   = xstrlen( lv_data ) + 1
+          IMPORTING
+            ev_decompressed   = lv_decompressed
+            ev_compressed_len = lv_len ).
+        cl_abap_unit_assert=>fail( 'Length mismatch not detected' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD zlib_end_false_hit.
+    " 31744 zero bytes followed by 7F7F0100 have the Adler-32 checksum 7F7F0100,
+    " so the checksum also occurs inside the stream, before its end
+    CONSTANTS lc_tail TYPE x LENGTH 4 VALUE '7F7F0100'.
+    CONSTANTS lc_next TYPE x LENGTH 2 VALUE 'FFFF'.
+
+    DATA lv_zeros   TYPE xstring.
+    DATA lv_data    TYPE xstring.
+    DATA lv_stream  TYPE xstring.
+    DATA lv_input   TYPE xstring.
+    DATA lv_adler32 TYPE zif_abapgit_git_definitions=>ty_adler32.
+    DATA lv_offset  TYPE i.
+
+    lv_zeros = '00'.
+    DO 15 TIMES. " 2^15 = 32768 bytes
+      CONCATENATE lv_zeros lv_zeros INTO lv_zeros IN BYTE MODE.
+    ENDDO.
+    lv_zeros = lv_zeros(31744).
+    CONCATENATE lv_zeros lc_tail INTO lv_data IN BYTE MODE.
+
+    lv_adler32 = zcl_abapgit_hash=>adler32( lv_data ).
+    cl_abap_unit_assert=>assert_equals( exp = lc_tail
+                                        act = lv_adler32 ).
+
+    lv_stream = stored_deflate( lv_data ).
+    CONCATENATE lv_stream lv_adler32 lc_next INTO lv_input IN BYTE MODE.
+
+    FIND FIRST OCCURRENCE OF lv_adler32 IN lv_input IN BYTE MODE MATCH OFFSET lv_offset.
+    cl_abap_unit_assert=>assert_equals( exp = xstrlen( lv_stream ) - 4
+                                        act = lv_offset ).
+
+    cl_abap_unit_assert=>assert_equals(
+      exp = xstrlen( lv_stream )
+      act = zcl_abapgit_ortec_pack_dec=>find_zlib_end( iv_data         = lv_input
+                                                       iv_decompressed = lv_data ) ).
+  ENDMETHOD.
+
+  METHOD zlib_end_corrupt_checksum.
+    " The checksum at the real end is corrupt, the right one follows later.
+    " The kernel would decompress up to the later one, the end must not be found there.
+    CONSTANTS lc_corrupt TYPE x LENGTH 4 VALUE '00000000'.
+    CONSTANTS lc_filler  TYPE x LENGTH 12 VALUE 'FFFFFFFFFFFFFFFFFFFFFFFF'.
+
+    DATA lv_data    TYPE xstring.
+    DATA lv_stream  TYPE xstring.
+    DATA lv_input   TYPE xstring.
+    DATA lv_adler32 TYPE zif_abapgit_git_definitions=>ty_adler32.
+
+    lv_data = zcl_abapgit_convert=>string_to_xstring_utf8( 'Corrupt checksum at the end of the stream' ).
+    lv_adler32 = zcl_abapgit_hash=>adler32( lv_data ).
+    lv_stream = stored_deflate( lv_data ).
+    CONCATENATE lv_stream lc_corrupt lc_filler lv_adler32 INTO lv_input IN BYTE MODE.
+
+    cl_abap_unit_assert=>assert_equals(
+      exp = -1
+      act = zcl_abapgit_ortec_pack_dec=>find_zlib_end( iv_data         = lv_input
+                                                       iv_decompressed = lv_data ) ).
+  ENDMETHOD.
+
+  METHOD zlib_end_corrupt_adjacent.
+    " The right checksum follows directly after the corrupt one at the real end
+    CONSTANTS lc_corrupt TYPE x LENGTH 4 VALUE '00000000'.
+
+    DATA lv_data    TYPE xstring.
+    DATA lv_stream  TYPE xstring.
+    DATA lv_input   TYPE xstring.
+    DATA lv_adler32 TYPE zif_abapgit_git_definitions=>ty_adler32.
+
+    lv_data = zcl_abapgit_convert=>string_to_xstring_utf8( 'Corrupt checksum, right one directly behind' ).
+    lv_adler32 = zcl_abapgit_hash=>adler32( lv_data ).
+    lv_stream = stored_deflate( lv_data ).
+    CONCATENATE lv_stream lc_corrupt lv_adler32 INTO lv_input IN BYTE MODE.
+
+    cl_abap_unit_assert=>assert_equals(
+      exp = -1
+      act = zcl_abapgit_ortec_pack_dec=>find_zlib_end( iv_data         = lv_input
+                                                       iv_decompressed = lv_data ) ).
+  ENDMETHOD.
+
+  METHOD zlib_end_corrupt_short.
+    " Empty blob: fixed-Huffman final block with only the end-of-block code, two bytes.
+    " Its checksum is 00000001; a corrupt one is followed by the right one.
+    CONSTANTS lc_input TYPE x LENGTH 10 VALUE '0300FFFFFFFF00000001'.
+
+    DATA lv_input TYPE xstring.
+    DATA lv_empty TYPE xstring.
+
+    lv_input = lc_input.
+
+    cl_abap_unit_assert=>assert_equals(
+      exp = -1
+      act = zcl_abapgit_ortec_pack_dec=>find_zlib_end( iv_data         = lv_input
+                                                       iv_decompressed = lv_empty ) ).
+  ENDMETHOD.
+
 ENDCLASS.

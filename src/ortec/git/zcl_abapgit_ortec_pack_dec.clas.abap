@@ -202,6 +202,48 @@ CLASS zcl_abapgit_ortec_pack_dec DEFINITION
     CLASS-DATA gv_resume_branch TYPE string.
     CLASS-DATA gv_resume_deepen TYPE i.
 
+    "! Optimization #6 proper: kernel streaming inflate (CL_ABAP_UNGZIP_BINARY_STREAM).
+    "! Raises when the kernel rejects the data; STREAM_DECOMPRESS then takes the slow fallback.
+    CLASS-METHODS stream_decompress_kernel
+      IMPORTING iv_data           TYPE xstring
+                iv_expected_len   TYPE i
+      EXPORTING ev_decompressed   TYPE xstring
+                ev_compressed_len TYPE i
+      RAISING   zcx_abapgit_exception.
+
+    "! Slow fallback, copied from upstream ZCL_ABAPGIT_GIT_PACK=>DECOMPRESS_OBJECT (abapGit 1.134):
+    "! kernel inflate + recompress comparison, then the verified Adler-32 end search, and as last
+    "! resort the pure ABAP inflate. iv_data starts after the 2-byte zlib header; ev_compressed_len
+    "! is the DEFLATE length, so the Adler-32 checksum follows at that offset.
+    CLASS-METHODS decompress_fallback
+      IMPORTING iv_data           TYPE xstring
+                iv_expected_len   TYPE i
+      EXPORTING ev_decompressed   TYPE xstring
+                ev_compressed_len TYPE i
+      RAISING   zcx_abapgit_exception.
+
+    "! Copy of upstream ZCL_ABAPGIT_GIT_PACK=>FIND_ZLIB_END: offset of the Adler-32 checksum that
+    "! really ends the DEFLATE stream in iv_data, -1 if there is none.
+    CLASS-METHODS find_zlib_end
+      IMPORTING iv_data         TYPE xstring
+                iv_decompressed TYPE xstring
+      RETURNING VALUE(rv_end)   TYPE i.
+
+    "! Copy of upstream ZCL_ABAPGIT_GIT_PACK=>STREAM_ENDED_BY
+    CLASS-METHODS stream_ended_by
+      IMPORTING iv_data         TYPE xstring
+                iv_length       TYPE i
+                iv_decompressed TYPE xstring
+      RETURNING VALUE(rv_ended) TYPE abap_bool.
+
+    "! Copy of upstream ZCL_ABAPGIT_GIT_PACK=>INFLATES_TO
+    CLASS-METHODS inflates_to
+      IMPORTING iv_data         TYPE xstring
+                iv_length       TYPE i
+                iv_tail         TYPE xstring
+                iv_decompressed TYPE xstring
+      RETURNING VALUE(rv_equal) TYPE abap_bool.
+
     CLASS-METHODS create_session
       IMPORTING iv_repo_key          TYPE ty_repo_key
                 iv_obj_total         TYPE i
@@ -1490,6 +1532,187 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD stream_decompress.
+    " Fast path: kernel streaming inflate (optimization #6). When the kernel rejects the data or
+    " the result does not match the size from the object header, the slow fallback copied from
+    " upstream abapGit 1.134 takes over instead of failing the whole pull.
+    TRY.
+        stream_decompress_kernel(
+          EXPORTING
+            iv_data           = iv_data
+            iv_expected_len   = iv_expected_len
+          IMPORTING
+            ev_decompressed   = ev_decompressed
+            ev_compressed_len = ev_compressed_len ).
+        IF ev_compressed_len > 0 AND xstrlen( ev_decompressed ) = iv_expected_len.
+          RETURN.
+        ENDIF.
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+        " handled by the fallback below
+    ENDTRY.
+
+    decompress_fallback(
+      EXPORTING
+        iv_data           = iv_data
+        iv_expected_len   = iv_expected_len
+      IMPORTING
+        ev_decompressed   = ev_decompressed
+        ev_compressed_len = ev_compressed_len ).
+  ENDMETHOD.
+
+  METHOD decompress_fallback.
+    " Copy of upstream ZCL_ABAPGIT_GIT_PACK=>DECOMPRESS_OBJECT (abapGit 1.134). Instead of
+    " CHANGING cv_data it returns the consumed DEFLATE length, as the ORTEC callers expect.
+    DATA lv_data           TYPE xstring.
+    DATA lv_decompress_len TYPE i.
+    DATA lv_compressed     TYPE xstring.
+    DATA lv_compressed_len TYPE i.
+    DATA lv_end            TYPE i.
+
+    CLEAR: ev_decompressed,
+           ev_compressed_len.
+
+    " Data the kernel cannot decompress takes the fallback below
+    TRY.
+        cl_abap_gzip=>decompress_binary(
+          EXPORTING
+            gzip_in     = iv_data
+          IMPORTING
+            raw_out     = ev_decompressed
+            raw_out_len = lv_decompress_len ).
+      CATCH cx_sy_compression_error cx_sy_buffer_overflow.
+        lv_decompress_len = -1.
+    ENDTRY.
+
+    IF lv_decompress_len = iv_expected_len.
+      " The kernel does not tell where the stream ends. If the git server compressed the
+      " same way as the kernel, compressing again gives the length.
+      cl_abap_gzip=>compress_binary(
+        EXPORTING
+          raw_in       = ev_decompressed
+        IMPORTING
+          gzip_out     = lv_compressed
+          gzip_out_len = lv_compressed_len ).
+
+      IF xstrlen( iv_data ) > lv_compressed_len AND lv_compressed(lv_compressed_len) = iv_data(lv_compressed_len).
+        ev_compressed_len = lv_compressed_len.
+        RETURN.
+      ENDIF.
+
+      " Otherwise find the Adler-32 checksum that ends the stream
+      lv_end = find_zlib_end(
+        iv_data         = iv_data
+        iv_decompressed = ev_decompressed ).
+      IF lv_end > 0.
+        ev_compressed_len = lv_end.
+        RETURN.
+      ENDIF.
+    ENDIF.
+
+    " Last resort, slow: DEFLATE implemented in ABAP
+    lv_data = iv_data.
+    zlib_decompress( CHANGING cv_data         = lv_data
+                              cv_decompressed = ev_decompressed ).
+
+    IF xstrlen( ev_decompressed ) <> iv_expected_len.
+      zcx_abapgit_exception=>raise( |Decompression failed| ).
+    ENDIF.
+
+    " zlib_decompress leaves lv_data at the Adler-32 checksum
+    ev_compressed_len = xstrlen( iv_data ) - xstrlen( lv_data ).
+  ENDMETHOD.
+
+  METHOD find_zlib_end.
+    " Copy of upstream ZCL_ABAPGIT_GIT_PACK=>FIND_ZLIB_END (abapGit 1.134).
+    " A zlib stream ends with the Adler-32 checksum of the uncompressed data (RFC 1950).
+    " The same four bytes can also occur inside the compressed data, and can overlap the
+    " end-of-block code at the real end. A position only counts if the DEFLATE stream ends
+    " exactly there: it has ended within the bytes in front of it, but not within one byte
+    " less (see stream_ended_by).
+    " The kernel ignores bytes after the end of the stream. If the checksum at the real end
+    " is corrupt, a later occurrence lies behind the end; that is detected by the same check
+    " and the position is rejected.
+    DATA lv_adler32 TYPE zif_abapgit_git_definitions=>ty_adler32.
+    DATA lv_from    TYPE i.
+    DATA lv_offset  TYPE i.
+
+    rv_end = -1.
+    lv_adler32 = zcl_abapgit_hash=>adler32( iv_decompressed ).
+
+    " The shortest DEFLATE stream has two bytes
+    lv_from = 2.
+    WHILE lv_from < xstrlen( iv_data ).
+      FIND FIRST OCCURRENCE OF lv_adler32 IN SECTION OFFSET lv_from OF iv_data
+        IN BYTE MODE MATCH OFFSET lv_offset.
+      IF sy-subrc <> 0.
+        RETURN.
+      ENDIF.
+
+      IF stream_ended_by( iv_data         = iv_data
+                          iv_length       = lv_offset
+                          iv_decompressed = iv_decompressed ) = abap_true.
+        IF stream_ended_by( iv_data         = iv_data
+                            iv_length       = lv_offset - 1
+                            iv_decompressed = iv_decompressed ) = abap_true.
+          " Behind the end of the stream, every later position is as well
+          RETURN.
+        ENDIF.
+        rv_end = lv_offset.
+        RETURN.
+      ENDIF.
+
+      lv_from = lv_offset + 1.
+    ENDWHILE.
+  ENDMETHOD.
+
+  METHOD stream_ended_by.
+    " Copy of upstream ZCL_ABAPGIT_GIT_PACK=>STREAM_ENDED_BY (abapGit 1.134).
+    " The kernel does not report a truncated stream: a stream cut after its last data byte,
+    " but before the end-of-block code, still decompresses to all of the data. So the first
+    " iv_length bytes are decompressed twice, followed once by zero bits and once by one bits.
+    " If the stream ended within iv_length bytes, both tails are ignored. Otherwise the next
+    " bit differs between the tails, so at least one of them continues the stream and yields
+    " more data or an error (another block, invalid block type or code, stored block length).
+    CONSTANTS lc_zeros TYPE x LENGTH 8 VALUE '0000000000000000'.
+    CONSTANTS lc_ones  TYPE x LENGTH 8 VALUE 'FFFFFFFFFFFFFFFF'.
+
+    DATA lv_tail TYPE xstring.
+
+    rv_ended = abap_false.
+
+    lv_tail = lc_zeros.
+    IF inflates_to( iv_data         = iv_data
+                    iv_length       = iv_length
+                    iv_tail         = lv_tail
+                    iv_decompressed = iv_decompressed ) = abap_false.
+      RETURN.
+    ENDIF.
+
+    lv_tail = lc_ones.
+    rv_ended = inflates_to( iv_data         = iv_data
+                            iv_length       = iv_length
+                            iv_tail         = lv_tail
+                            iv_decompressed = iv_decompressed ).
+  ENDMETHOD.
+
+  METHOD inflates_to.
+    " Copy of upstream ZCL_ABAPGIT_GIT_PACK=>INFLATES_TO (abapGit 1.134).
+    DATA lv_prefix TYPE xstring.
+    DATA lv_raw    TYPE xstring.
+
+    CONCATENATE iv_data(iv_length) iv_tail INTO lv_prefix IN BYTE MODE.
+    TRY.
+        cl_abap_gzip=>decompress_binary(
+          EXPORTING
+            gzip_in = lv_prefix
+          IMPORTING
+            raw_out = lv_raw ).
+        rv_equal = boolc( lv_raw = iv_decompressed ).
+      CATCH cx_sy_compression_error cx_sy_buffer_overflow.
+        rv_equal = abap_false.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD stream_decompress_kernel.
     " Optimization #6: CL_ABAP_UNGZIP_BINARY_STREAM kernel-backed streaming inflate.
     " Uses the enhanced method DECOMPRESS_BINARY_STREAM_GIT which exposes the
     " consumed input byte count (gzip_in_off) directly from the kernel —
