@@ -150,6 +150,12 @@ CLASS ltcl_pack_decoder IMPLEMENTATION.
     DATA lv_raw TYPE i.
     SELECT COUNT(*) FROM zaog_raw_pack INTO lv_raw WHERE repo_key = mc_repo.
     cl_abap_unit_assert=>assert_equals( act = lv_raw exp = 0 msg = 'raw_pack cleaned up after decode' ).
+    " The pack index row of the object is promoted to decoded with its real SHA1
+    DATA ls_idx TYPE zaog_pack_idx.
+    SELECT SINGLE * FROM zaog_pack_idx INTO ls_idx WHERE repo_key = mc_repo AND obj_index = 1.
+    cl_abap_unit_assert=>assert_subrc( msg = 'Pack index row exists' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_idx-dec_status exp = 'D' msg = 'Pack index row decoded' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_idx-obj_sha1 exp = lv_sha1 msg = 'Pack index row has the real SHA1' ).
   ENDMETHOD.
 
   METHOD resume_after_partial.

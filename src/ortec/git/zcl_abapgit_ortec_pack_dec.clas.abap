@@ -1429,6 +1429,9 @@ CLASS zcl_abapgit_ortec_pack_dec IMPLEMENTATION.
       APPEND ls_row TO lt_final_rows.
 
       CLEAR ls_idx_upd.
+      " OBJ_INDEX is part of the ZAOG_PACK_IDX key: without it the UPDATE
+      " would not find the row of this object
+      ls_idx_upd-obj_index  = ls_object-index.
       ls_idx_upd-dec_status = 'D'.
       ls_idx_upd-obj_sha1   = ls_object-sha1.
       ls_idx_upd-_control-dec_status = if_abap_behv=>mk-on.
