@@ -411,3 +411,100 @@ CLASS ltcl_repo_full_snapshot IMPLEMENTATION.
   ENDMETHOD.
 
 ENDCLASS.
+
+"! has_state, reset_fetch_commit and the branch-less invalidate_tip_commit
+"! path. Uses its own repository key only.
+CLASS ltcl_repo_state_branches DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+  PRIVATE SECTION.
+    CONSTANTS c_repo TYPE zcl_abapgit_ortec_repo_state=>ty_repo_key VALUE 'ZAOGT_REPS02'.
+    CONSTANTS c_url TYPE string VALUE 'https://unit.example.com/repo-state-branches.git'.
+    CONSTANTS c_main TYPE string VALUE 'refs/heads/unit-main'.
+    CONSTANTS c_dev TYPE string VALUE 'refs/heads/unit-dev'.
+    CONSTANTS c_other TYPE string VALUE 'refs/heads/unit-other'.
+    CONSTANTS c_commit TYPE zif_abapgit_git_definitions=>ty_sha1
+      VALUE '1111111111111111111111111111111111111111'.
+    CONSTANTS c_commit_other TYPE zif_abapgit_git_definitions=>ty_sha1
+      VALUE '2222222222222222222222222222222222222222'.
+
+    METHODS setup.
+    METHODS teardown.
+    METHODS cleanup.
+    METHODS has_state_and_reset_fetch FOR TESTING RAISING cx_static_check.
+    METHODS invalidate_tip_all_branches FOR TESTING RAISING cx_static_check.
+ENDCLASS.
+
+CLASS ltcl_repo_state_branches IMPLEMENTATION.
+  METHOD setup.
+    cleanup( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    cleanup( ).
+  ENDMETHOD.
+
+  METHOD cleanup.
+    ROLLBACK WORK.
+    DELETE FROM zaog_repo_state WHERE repo_key = c_repo.
+    DELETE FROM zaog_commit_hist WHERE repo_key = c_repo.
+    COMMIT WORK.
+  ENDMETHOD.
+
+  METHOD has_state_and_reset_fetch.
+    DATA ls_state TYPE zcl_abapgit_ortec_repo_state=>ty_state.
+
+    cl_abap_unit_assert=>assert_false(
+      act = zcl_abapgit_ortec_repo_state=>has_state( iv_repo_key = c_repo iv_branch_name = c_main )
+      msg = 'No state may exist before the first fetch' ).
+
+    zcl_abapgit_ortec_repo_state=>update_after_fetch(
+      iv_repo_key    = c_repo
+      iv_branch_name = c_main
+      iv_url         = c_url
+      iv_commit      = c_commit ).
+
+    cl_abap_unit_assert=>assert_true(
+      act = zcl_abapgit_ortec_repo_state=>has_state( iv_repo_key = c_repo iv_branch_name = c_main )
+      msg = 'State must exist after a fetch' ).
+    cl_abap_unit_assert=>assert_false(
+      act = zcl_abapgit_ortec_repo_state=>has_state( iv_repo_key = c_repo iv_branch_name = c_dev )
+      msg = 'State is per branch' ).
+
+    zcl_abapgit_ortec_repo_state=>reset_fetch_commit( iv_repo_key = c_repo iv_branch_name = c_main ).
+
+    ls_state = zcl_abapgit_ortec_repo_state=>get_state( iv_repo_key = c_repo iv_branch_name = c_main ).
+    cl_abap_unit_assert=>assert_initial( act = ls_state-fetch_commit
+      msg = 'reset_fetch_commit must blank fetch_commit' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_state-curr_commit exp = c_commit
+      msg = 'reset_fetch_commit must keep curr_commit' ).
+  ENDMETHOD.
+
+  METHOD invalidate_tip_all_branches.
+    DATA lt_commits TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    zcl_abapgit_ortec_repo_state=>update_after_fetch(
+      iv_repo_key = c_repo iv_branch_name = c_main iv_url = c_url iv_commit = c_commit ).
+    zcl_abapgit_ortec_repo_state=>update_after_fetch(
+      iv_repo_key = c_repo iv_branch_name = c_dev iv_url = c_url iv_commit = c_commit ).
+    zcl_abapgit_ortec_repo_state=>update_after_fetch(
+      iv_repo_key = c_repo iv_branch_name = c_other iv_url = c_url iv_commit = c_commit_other ).
+    INSERT zaog_commit_hist FROM @( VALUE #(
+      repo_key = c_repo commit_sha1 = c_commit branch_name = c_main ) ).
+    COMMIT WORK.
+
+    " No branch name: every branch whose tip is this commit is cleared.
+    zcl_abapgit_ortec_repo_state=>invalidate_tip_commit( iv_repo_key = c_repo iv_commit = c_commit ).
+
+    cl_abap_unit_assert=>assert_initial(
+      act = zcl_abapgit_ortec_repo_state=>get_state( iv_repo_key = c_repo iv_branch_name = c_main )-fetch_commit ).
+    cl_abap_unit_assert=>assert_initial(
+      act = zcl_abapgit_ortec_repo_state=>get_state( iv_repo_key = c_repo iv_branch_name = c_dev )-fetch_commit ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_repo_state=>get_state( iv_repo_key = c_repo iv_branch_name = c_other )-fetch_commit
+      exp = c_commit_other
+      msg = 'A branch with a different tip must not be touched' ).
+
+    lt_commits = zcl_abapgit_ortec_repo_state=>get_complete_commits( c_repo ).
+    cl_abap_unit_assert=>assert_equals( act = lt_commits exp = VALUE zif_abapgit_git_definitions=>ty_sha1_tt( ( c_commit_other ) )
+      msg = 'Only the untouched branch tip may remain a have candidate' ).
+  ENDMETHOD.
+ENDCLASS.

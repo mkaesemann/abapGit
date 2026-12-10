@@ -1,4 +1,6 @@
 CLASS zcl_abapgit_ortec_pack_stream DEFINITION LOCAL FRIENDS ltcl_pack_stream.
+CLASS ltcl_pack_stream_units DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_pack_stream DEFINITION LOCAL FRIENDS ltcl_pack_stream_units.
 
 CLASS ltcl_pack_stream DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
@@ -1149,5 +1151,631 @@ CLASS ltcl_pack_stream_progress IMPLEMENTATION.
     SELECT COUNT(*) FROM zaog_obj_store INTO lv_count WHERE repo_key = mc_repo.
     cl_abap_unit_assert=>assert_equals( act = lv_count exp = 0
       msg = 'Failure cleanup must still happen even when progress is attached' ).
+  ENDMETHOD.
+ENDCLASS.
+
+"! Progress double whose show( ) always fails - report_progress must
+"! swallow the error.
+CLASS ltd_failing_progress DEFINITION CREATE PUBLIC FOR TESTING.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_progress.
+    DATA mv_shows TYPE i READ-ONLY.
+ENDCLASS.
+
+CLASS ltd_failing_progress IMPLEMENTATION.
+  METHOD zif_abapgit_progress~set_total.
+    RETURN.
+  ENDMETHOD.
+  METHOD zif_abapgit_progress~show.
+    mv_shows = mv_shows + 1.
+    zcx_abapgit_exception=>raise( 'Progress display failed' ).
+  ENDMETHOD.
+  METHOD zif_abapgit_progress~off.
+    RETURN.
+  ENDMETHOD.
+ENDCLASS.
+
+"! Unit-level tests for the private helpers (get_base_bytes,
+"! preload_external_bases, resolve_one_meta, report_progress) and the
+"! decode/resolve error paths. Uses its own repository key only.
+CLASS ltcl_pack_stream_units DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_PSUNIT'.
+    CONSTANTS mc_pack TYPE c LENGTH 32 VALUE 'ZAOGT_PSUNIT_PACK'.
+    CONSTANTS mc_sha_a TYPE zif_abapgit_git_definitions=>ty_sha1
+      VALUE 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'.
+    CONSTANTS mc_sha_b TYPE zif_abapgit_git_definitions=>ty_sha1
+      VALUE 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'.
+    CONSTANTS mc_sha_c TYPE zif_abapgit_git_definitions=>ty_sha1
+      VALUE 'cccccccccccccccccccccccccccccccccccccccc'.
+    CONSTANTS mc_tmp_1 TYPE zif_abapgit_git_definitions=>ty_sha1 VALUE 'ZAOGTPSUNITTMP00000001'.
+    CONSTANTS mc_tmp_2 TYPE zif_abapgit_git_definitions=>ty_sha1 VALUE 'ZAOGTPSUNITTMP00000002'.
+
+    DATA mt_meta    TYPE zcl_abapgit_ortec_pack_stream=>ty_meta_tt.
+    DATA mt_offsets TYPE zcl_abapgit_ortec_pack_stream=>ty_tabix_by_offset_tt.
+    DATA mt_sha_idx TYPE zcl_abapgit_ortec_pack_stream=>ty_sha_idx_tt.
+    DATA mt_write   TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA mt_delete  TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    METHODS setup.
+    METHODS teardown.
+
+    METHODS budget_and_completion_noop FOR TESTING.
+    METHODS report_progress_paths FOR TESTING.
+    METHODS base_bytes_from_cache FOR TESTING RAISING cx_static_check.
+    METHODS base_bytes_from_store FOR TESTING RAISING cx_static_check.
+    METHODS base_bytes_missing_raises FOR TESTING RAISING cx_static_check.
+    METHODS preload_ext_skips_and_dedupes FOR TESTING RAISING cx_static_check.
+    METHODS preload_ext_no_candidates FOR TESTING RAISING cx_static_check.
+    METHODS resolve_bad_tabix FOR TESTING RAISING cx_static_check.
+    METHODS resolve_already_resolved FOR TESTING RAISING cx_static_check.
+    METHODS resolve_depth_limit FOR TESTING RAISING cx_static_check.
+    METHODS resolve_ref_deferred FOR TESTING RAISING cx_static_check.
+    METHODS resolve_ref_missing_raises FOR TESTING RAISING cx_static_check.
+    METHODS resolve_ref_external_store FOR TESTING RAISING cx_static_check.
+    METHODS resolve_ofs_negative_offset FOR TESTING RAISING cx_static_check.
+    METHODS resolve_ofs_unknown_offset FOR TESTING RAISING cx_static_check.
+    METHODS resolve_ofs_base_from_batch FOR TESTING RAISING cx_static_check.
+    METHODS resolve_ofs_recursive_chain FOR TESTING RAISING cx_static_check.
+    METHODS resolve_ofs_recursion_defers FOR TESTING RAISING cx_static_check.
+    METHODS resolve_identity_mismatch FOR TESTING RAISING cx_static_check.
+    METHODS resolve_temp_data_missing FOR TESTING RAISING cx_static_check.
+    METHODS resolve_apply_error FOR TESTING RAISING cx_static_check.
+    METHODS resolve_flushes_full_batch FOR TESTING RAISING cx_static_check.
+    METHODS decode_header_errors FOR TESTING RAISING cx_static_check.
+    METHODS decode_streaming_ofs_pack FOR TESTING RAISING cx_static_check.
+    METHODS decode_streaming_ext_commit FOR TESTING RAISING cx_static_check.
+    METHODS decode_streaming_missing_base FOR TESTING RAISING cx_static_check.
+
+    METHODS resolve
+      IMPORTING iv_tabix TYPE i DEFAULT 1
+                iv_depth TYPE i DEFAULT 1
+                iv_allow TYPE abap_bool DEFAULT abap_true
+      PREFERRED PARAMETER iv_tabix
+      RAISING   zcx_abapgit_ortec_git.
+    METHODS resolve_fails
+      IMPORTING iv_tabix        TYPE i DEFAULT 1
+                iv_depth        TYPE i DEFAULT 1
+                iv_allow        TYPE abap_bool DEFAULT abap_true
+      PREFERRED PARAMETER iv_tabix
+      RETURNING VALUE(rx_error) TYPE REF TO zcx_abapgit_ortec_git.
+    METHODS decode_fails
+      IMPORTING iv_data         TYPE xstring
+      RETURNING VALUE(rv_text)  TYPE string.
+    METHODS stage_delta
+      IMPORTING iv_key  TYPE zif_abapgit_git_definitions=>ty_sha1
+                iv_data TYPE xstring
+      RAISING   zcx_abapgit_ortec_git.
+    METHODS store_object
+      IMPORTING iv_type        TYPE zif_abapgit_git_definitions=>ty_type
+                iv_data        TYPE xstring
+      RETURNING VALUE(rv_sha1) TYPE zif_abapgit_git_definitions=>ty_sha1
+      RAISING   zcx_abapgit_ortec_git zcx_abapgit_exception.
+    METHODS pack_object
+      IMPORTING iv_header       TYPE xstring
+                iv_raw          TYPE xstring
+                iv_zlib         TYPE x DEFAULT '789C'
+      RETURNING VALUE(rv_bytes) TYPE xstring.
+    METHODS build_pack
+      IMPORTING iv_count       TYPE x
+                iv_body        TYPE xstring
+      RETURNING VALUE(rv_pack) TYPE xstring
+      RAISING   zcx_abapgit_exception.
+    METHODS ref_delta_pack
+      IMPORTING iv_base_sha    TYPE zif_abapgit_git_definitions=>ty_sha1
+      RETURNING VALUE(rv_pack) TYPE xstring
+      RAISING   zcx_abapgit_exception.
+ENDCLASS.
+
+CLASS ltcl_pack_stream_units IMPLEMENTATION.
+  METHOD setup.
+    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+    COMMIT WORK.
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+    zcl_abapgit_ortec_base_cache=>get_instance( )->clear( ).
+    zcl_abapgit_ortec_pack_stream=>gv_thin_fetch_calls = 0.
+  ENDMETHOD.
+
+  METHOD teardown.
+    ROLLBACK WORK.
+    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+    COMMIT WORK.
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+    zcl_abapgit_ortec_base_cache=>get_instance( )->clear( ).
+    zcl_abapgit_ortec_pack_stream=>gv_thin_fetch_calls = 0.
+  ENDMETHOD.
+
+  METHOD resolve.
+    zcl_abapgit_ortec_pack_stream=>resolve_one_meta(
+      EXPORTING
+        iv_tabix            = iv_tabix
+        iv_depth            = iv_depth
+        iv_allow_thin_fetch = iv_allow
+        iv_repo_key         = mc_repo
+        iv_pack_id          = mc_pack
+      CHANGING
+        ct_meta             = mt_meta
+        ct_tabix_by_offset  = mt_offsets
+        ct_sha_idx          = mt_sha_idx
+        ct_write_batch      = mt_write
+        ct_delete_batch     = mt_delete ).
+  ENDMETHOD.
+
+  METHOD resolve_fails.
+    TRY.
+        resolve( iv_tabix = iv_tabix
+                 iv_depth = iv_depth
+                 iv_allow = iv_allow ).
+      CATCH zcx_abapgit_ortec_git INTO rx_error.
+        RETURN.
+    ENDTRY.
+    cl_abap_unit_assert=>fail( 'resolve_one_meta must raise' ).
+  ENDMETHOD.
+
+  METHOD decode_fails.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_git.
+    TRY.
+        zcl_abapgit_ortec_pack_stream=>decode_and_persist_streaming(
+          iv_data     = iv_data
+          iv_repo_key = mc_repo ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+        rv_text = lx_error->get_text( ).
+        RETURN.
+    ENDTRY.
+    cl_abap_unit_assert=>fail( 'decode_and_persist_streaming must raise' ).
+  ENDMETHOD.
+
+  METHOD stage_delta.
+    zcl_abapgit_ortec_obj_store=>store_objects(
+      iv_repo_key = mc_repo
+      it_objects  = VALUE #( ( sha1 = iv_key type = zcl_abapgit_ortec_delta=>c_type_ofs_d data = iv_data ) )
+      iv_pack_id  = mc_pack
+      iv_status   = zcl_abapgit_ortec_pack_stream=>c_status_decoded ).
+  ENDMETHOD.
+
+  METHOD store_object.
+    rv_sha1 = zcl_abapgit_hash=>sha1( iv_type = iv_type iv_data = iv_data ).
+    zcl_abapgit_ortec_obj_store=>store_object(
+      iv_repo_key = mc_repo
+      iv_sha1     = rv_sha1
+      iv_type     = iv_type
+      iv_data     = iv_data ).
+  ENDMETHOD.
+
+  METHOD pack_object.
+    DATA lv_compressed TYPE xstring.
+    DATA lv_adler      TYPE zif_abapgit_git_definitions=>ty_adler32.
+    cl_abap_gzip=>compress_binary( EXPORTING raw_in = iv_raw IMPORTING gzip_out = lv_compressed ).
+    lv_adler = zcl_abapgit_hash=>adler32( iv_raw ).
+    CONCATENATE iv_header iv_zlib lv_compressed lv_adler INTO rv_bytes IN BYTE MODE.
+  ENDMETHOD.
+
+  METHOD build_pack.
+    DATA lv_magic       TYPE x LENGTH 4 VALUE '5041434B'.
+    DATA lv_version     TYPE x LENGTH 4 VALUE '00000002'.
+    DATA lv_trailer_hex TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lv_trailer_raw TYPE x LENGTH 20.
+    CONCATENATE lv_magic lv_version iv_count iv_body INTO rv_pack IN BYTE MODE.
+    lv_trailer_hex = zcl_abapgit_hash=>sha1_raw( rv_pack ).
+    lv_trailer_raw = to_upper( lv_trailer_hex ).
+    CONCATENATE rv_pack lv_trailer_raw INTO rv_pack IN BYTE MODE.
+  ENDMETHOD.
+
+  METHOD ref_delta_pack.
+    " One REF_DELTA (type 7, size 6) onto iv_base_sha: copy 4 bytes + '!'.
+    DATA lv_type_len TYPE x LENGTH 1 VALUE '76'.
+    DATA lv_base_raw TYPE x LENGTH 20.
+    DATA lv_header   TYPE xstring.
+    DATA lv_delta    TYPE xstring VALUE '040590040121'.
+    lv_base_raw = to_upper( iv_base_sha ).
+    CONCATENATE lv_type_len lv_base_raw INTO lv_header IN BYTE MODE.
+    rv_pack = build_pack( iv_count = '00000001'
+                          iv_body  = pack_object( iv_header = lv_header iv_raw = lv_delta ) ).
+  ENDMETHOD.
+
+  METHOD budget_and_completion_noop.
+    zcl_abapgit_ortec_pack_stream=>gv_completion_attempts = 7.
+    zcl_abapgit_ortec_pack_stream=>reset_completion_budget( ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_pack_stream=>gv_completion_attempts exp = 0
+      msg = 'reset_completion_budget must zero the completion counter' ).
+
+    cl_abap_unit_assert=>assert_false(
+      act = zcl_abapgit_ortec_pack_stream=>complete_missing_base(
+              iv_repo_key = mc_repo
+              iv_sha1     = mc_sha_a
+              iv_url      = 'https://example.invalid/repo.git' )
+      msg = 'Thin-pack completion is disabled and must report "not attempted"' ).
+  ENDMETHOD.
+
+  METHOD report_progress_paths.
+    DATA lo_progress TYPE REF TO ltd_failing_progress.
+
+    " Unbound reference: silent no-op.
+    zcl_abapgit_ortec_pack_stream=>report_progress( iv_current = 1 iv_text = 'unbound' ).
+
+    CREATE OBJECT lo_progress.
+    zcl_abapgit_ortec_pack_stream=>report_progress(
+      ii_progress = lo_progress
+      iv_current  = 1
+      iv_text     = 'failing' ).
+    cl_abap_unit_assert=>assert_equals( act = lo_progress->mv_shows exp = 1
+      msg = 'A failing progress display must be called and its error swallowed' ).
+  ENDMETHOD.
+
+  METHOD base_bytes_from_cache.
+    DATA lv_data TYPE xstring VALUE '0102'.
+    zcl_abapgit_ortec_base_cache=>get_instance( )->put( iv_sha1 = mc_sha_a iv_data = lv_data ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_pack_stream=>get_base_bytes( iv_repo_key = mc_repo iv_sha1 = mc_sha_a )
+      exp = lv_data
+      msg = 'A cached base must be served from the base cache without a DB read' ).
+  ENDMETHOD.
+
+  METHOD base_bytes_from_store.
+    DATA lv_data TYPE xstring VALUE '41414141'.
+    DATA lv_sha1 TYPE zif_abapgit_git_definitions=>ty_sha1.
+    lv_sha1 = store_object( iv_type = zif_abapgit_git_definitions=>c_type-blob iv_data = lv_data ).
+
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_pack_stream=>get_base_bytes( iv_repo_key = mc_repo iv_sha1 = lv_sha1 )
+      exp = lv_data
+      msg = 'A base missing from the cache must be read from the object store' ).
+    cl_abap_unit_assert=>assert_true(
+      act = zcl_abapgit_ortec_base_cache=>get_instance( )->has( lv_sha1 )
+      msg = 'A base read from the store must be put into the base cache' ).
+  ENDMETHOD.
+
+  METHOD base_bytes_missing_raises.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_git.
+    TRY.
+        zcl_abapgit_ortec_pack_stream=>get_base_bytes(
+          iv_repo_key = mc_repo
+          iv_sha1     = mc_sha_b
+          iv_url      = 'https://example.invalid/repo.git' ).
+        cl_abap_unit_assert=>fail( 'A missing base must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( ) exp = '*Delta base not found*' ).
+        cl_abap_unit_assert=>assert_true( act = lx_error->mv_retry_without_haves
+          msg = 'A missing base must request a retry without haves' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD preload_ext_skips_and_dedupes.
+    DATA lv_stored_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lv_cached TYPE xstring VALUE '09'.
+    DATA lo_cache TYPE REF TO zcl_abapgit_ortec_base_cache.
+
+    lo_cache = zcl_abapgit_ortec_base_cache=>get_instance( ).
+    lv_stored_sha = store_object( iv_type = zif_abapgit_git_definitions=>c_type-blob iv_data = '42424242' ).
+    lo_cache->put( iv_sha1 = mc_sha_b iv_data = lv_cached ).
+    INSERT VALUE #( sha1 = mc_sha_a tabix = 1 ) INTO TABLE mt_sha_idx.
+
+    mt_meta = VALUE #(
+      ( obj_index = 1 is_resolved = abap_true  sha1 = mc_sha_a delta_base = mc_sha_c )
+      ( obj_index = 2 is_resolved = abap_false delta_base = mc_sha_a )      " in-pack, indexed
+      ( obj_index = 3 is_resolved = abap_false delta_base = mc_sha_b )      " already cached
+      ( obj_index = 4 is_resolved = abap_false delta_base = lv_stored_sha ) " stored
+      ( obj_index = 5 is_resolved = abap_false delta_base = lv_stored_sha ) " duplicate
+      ( obj_index = 6 is_resolved = abap_false delta_base = mc_sha_c ) ).   " missing
+
+    zcl_abapgit_ortec_pack_stream=>preload_external_bases(
+      iv_repo_key = mc_repo
+      it_meta     = mt_meta
+      it_sha_idx  = mt_sha_idx ).
+
+    cl_abap_unit_assert=>assert_true( act = lo_cache->has( lv_stored_sha )
+      msg = 'A locally stored external base must be preloaded into the cache' ).
+    cl_abap_unit_assert=>assert_false( act = lo_cache->has( mc_sha_c )
+      msg = 'A missing external base must not appear in the cache' ).
+    cl_abap_unit_assert=>assert_false( act = lo_cache->has( mc_sha_a )
+      msg = 'An in-pack base must not be preloaded' ).
+  ENDMETHOD.
+
+  METHOD preload_ext_no_candidates.
+    mt_meta = VALUE #( ( obj_index = 1 is_resolved = abap_true sha1 = mc_sha_a )
+                       ( obj_index = 2 is_resolved = abap_false base_offset = 12 ) ).
+    zcl_abapgit_ortec_pack_stream=>preload_external_bases(
+      iv_repo_key = mc_repo
+      it_meta     = mt_meta
+      it_sha_idx  = mt_sha_idx ).
+    cl_abap_unit_assert=>assert_false(
+      act = zcl_abapgit_ortec_base_cache=>get_instance( )->has( mc_sha_a )
+      msg = 'Nothing must be loaded when no row has an external base' ).
+  ENDMETHOD.
+
+  METHOD resolve_bad_tabix.
+    cl_abap_unit_assert=>assert_char_cp( act = resolve_fails( 3 )->get_text( ) exp = '*out of range*' ).
+  ENDMETHOD.
+
+  METHOD resolve_already_resolved.
+    mt_meta = VALUE #( ( obj_index = 1 is_resolved = abap_true sha1 = mc_sha_a ) ).
+    resolve( ).
+    cl_abap_unit_assert=>assert_initial( act = mt_write
+      msg = 'An already resolved row must be left alone' ).
+  ENDMETHOD.
+
+  METHOD resolve_depth_limit.
+    mt_meta = VALUE #( ( obj_index = 1 is_resolved = abap_false delta_base = mc_sha_a temp_key = mc_tmp_1 ) ).
+    cl_abap_unit_assert=>assert_char_cp(
+      act = resolve_fails( iv_depth = zcl_abapgit_ortec_delta=>c_max_chain_depth + 1 )->get_text( )
+      exp = '*maximum depth*' ).
+  ENDMETHOD.
+
+  METHOD resolve_ref_deferred.
+    mt_meta = VALUE #( ( obj_index = 1 is_resolved = abap_false delta_base = mc_sha_a temp_key = mc_tmp_1 ) ).
+    resolve( iv_allow = abap_false ).
+    cl_abap_unit_assert=>assert_false( act = mt_meta[ 1 ]-is_resolved
+      msg = 'An unknown REF base must be deferred while thin fetch is not allowed' ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_pack_stream=>gv_thin_fetch_calls exp = 0
+      msg = 'A deferred row must not reach the thin-fetch fallback' ).
+  ENDMETHOD.
+
+  METHOD resolve_ref_missing_raises.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_git.
+    mt_meta = VALUE #( ( obj_index = 1 is_resolved = abap_false delta_base = mc_sha_a temp_key = mc_tmp_1 ) ).
+    lx_error = resolve_fails( ).
+    cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( ) exp = '*Delta base not found*' ).
+    cl_abap_unit_assert=>assert_true( act = lx_error->mv_retry_without_haves
+      msg = 'A missing external base must request a retry without haves' ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_pack_stream=>gv_thin_fetch_calls exp = 1
+      msg = 'The thin-fetch fallback must have been entered once' ).
+  ENDMETHOD.
+
+  METHOD resolve_ref_external_store.
+    DATA lv_base_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lv_expected TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    lv_base_sha = store_object( iv_type = zif_abapgit_git_definitions=>c_type-blob iv_data = '41414141' ).
+    stage_delta( iv_key = mc_tmp_1 iv_data = '040590040121' ).
+    mt_meta = VALUE #( ( obj_index = 1 is_resolved = abap_false delta_base = lv_base_sha temp_key = mc_tmp_1 ) ).
+
+    resolve( ).
+
+    lv_expected = zcl_abapgit_hash=>sha1_blob( '4141414121' ).
+    cl_abap_unit_assert=>assert_true( act = mt_meta[ 1 ]-is_resolved ).
+    cl_abap_unit_assert=>assert_equals( act = mt_meta[ 1 ]-sha1 exp = lv_expected ).
+    cl_abap_unit_assert=>assert_equals( act = mt_meta[ 1 ]-obj_type exp = zif_abapgit_git_definitions=>c_type-blob ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mt_write ) exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = mt_delete[ 1 ] exp = mc_tmp_1 ).
+    cl_abap_unit_assert=>assert_true( act = xsdbool( line_exists( mt_sha_idx[ sha1 = lv_expected ] ) )
+      msg = 'The resolved row must be indexed by its final SHA1' ).
+  ENDMETHOD.
+
+  METHOD resolve_ofs_negative_offset.
+    mt_meta = VALUE #( ( obj_index = 1 is_resolved = abap_false base_offset = -1 temp_key = mc_tmp_1 ) ).
+    cl_abap_unit_assert=>assert_char_cp( act = resolve_fails( )->get_text( ) exp = '*is negative*' ).
+  ENDMETHOD.
+
+  METHOD resolve_ofs_unknown_offset.
+    mt_meta = VALUE #( ( obj_index = 1 is_resolved = abap_false base_offset = 99 temp_key = mc_tmp_1 ) ).
+    cl_abap_unit_assert=>assert_char_cp( act = resolve_fails( )->get_text( ) exp = '*no object at base offset*' ).
+  ENDMETHOD.
+
+  METHOD resolve_ofs_base_from_batch.
+    DATA lv_base TYPE xstring VALUE '41414141'.
+    DATA lv_base_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    " The base exists only in the unflushed write batch (neither cached nor
+    " stored) - resolve_one_meta must read it from there.
+    lv_base_sha = zcl_abapgit_hash=>sha1_blob( lv_base ).
+    APPEND VALUE #( sha1 = lv_base_sha type = zif_abapgit_git_definitions=>c_type-blob data = lv_base ) TO mt_write.
+    stage_delta( iv_key = mc_tmp_2 iv_data = '040590040121' ).
+    mt_meta = VALUE #(
+      ( obj_index = 1 pack_offset = 12 is_resolved = abap_true sha1 = lv_base_sha
+        obj_type = zif_abapgit_git_definitions=>c_type-blob )
+      ( obj_index = 2 pack_offset = 30 is_resolved = abap_false base_offset = 12 temp_key = mc_tmp_2 ) ).
+    mt_offsets = VALUE #( ( pack_offset = 12 tabix = 1 ) ( pack_offset = 30 tabix = 2 ) ).
+
+    resolve( 2 ).
+
+    cl_abap_unit_assert=>assert_true( act = mt_meta[ 2 ]-is_resolved ).
+    cl_abap_unit_assert=>assert_equals( act = mt_meta[ 2 ]-sha1 exp = zcl_abapgit_hash=>sha1_blob( '4141414121' ) ).
+  ENDMETHOD.
+
+  METHOD resolve_ofs_recursive_chain.
+    DATA lv_base_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    " row1 stored blob <- row2 OFS delta <- row3 OFS delta: resolving row3
+    " must recurse into row2 first; row3's base is then read from the batch.
+    lv_base_sha = store_object( iv_type = zif_abapgit_git_definitions=>c_type-blob iv_data = '41414141' ).
+    stage_delta( iv_key = mc_tmp_1 iv_data = '040590040121' ).
+    stage_delta( iv_key = mc_tmp_2 iv_data = '05069005013F' ).
+    mt_meta = VALUE #(
+      ( obj_index = 1 pack_offset = 12 is_resolved = abap_true sha1 = lv_base_sha
+        obj_type = zif_abapgit_git_definitions=>c_type-blob )
+      ( obj_index = 2 pack_offset = 30 is_resolved = abap_false base_offset = 12 temp_key = mc_tmp_1 )
+      ( obj_index = 3 pack_offset = 50 is_resolved = abap_false base_offset = 30 temp_key = mc_tmp_2 ) ).
+    mt_offsets = VALUE #( ( pack_offset = 12 tabix = 1 ) ( pack_offset = 30 tabix = 2 ) ( pack_offset = 50 tabix = 3 ) ).
+
+    resolve( 3 ).
+
+    cl_abap_unit_assert=>assert_true( act = mt_meta[ 2 ]-is_resolved
+      msg = 'The intermediate chain row must be resolved recursively' ).
+    cl_abap_unit_assert=>assert_equals( act = mt_meta[ 3 ]-sha1 exp = zcl_abapgit_hash=>sha1_blob( '41414141213F' ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( mt_write ) exp = 2 ).
+  ENDMETHOD.
+
+  METHOD resolve_ofs_recursion_defers.
+    " row2's OFS base (row1) is itself a REF delta onto an unknown base:
+    " with thin fetch disabled, both rows must stay unresolved.
+    mt_meta = VALUE #(
+      ( obj_index = 1 pack_offset = 12 is_resolved = abap_false delta_base = mc_sha_a temp_key = mc_tmp_1 )
+      ( obj_index = 2 pack_offset = 30 is_resolved = abap_false base_offset = 12 temp_key = mc_tmp_2 ) ).
+    mt_offsets = VALUE #( ( pack_offset = 12 tabix = 1 ) ( pack_offset = 30 tabix = 2 ) ).
+
+    resolve( iv_tabix = 2 iv_allow = abap_false ).
+
+    cl_abap_unit_assert=>assert_false( act = mt_meta[ 1 ]-is_resolved ).
+    cl_abap_unit_assert=>assert_false( act = mt_meta[ 2 ]-is_resolved ).
+    cl_abap_unit_assert=>assert_initial( act = mt_write ).
+  ENDMETHOD.
+
+  METHOD resolve_identity_mismatch.
+    " The SHA index points the declared base at a row with a different SHA1.
+    mt_meta = VALUE #(
+      ( obj_index = 1 is_resolved = abap_true sha1 = mc_sha_b obj_type = zif_abapgit_git_definitions=>c_type-blob )
+      ( obj_index = 2 is_resolved = abap_false delta_base = mc_sha_a temp_key = mc_tmp_1 ) ).
+    INSERT VALUE #( sha1 = mc_sha_a tabix = 1 ) INTO TABLE mt_sha_idx.
+    cl_abap_unit_assert=>assert_char_cp( act = resolve_fails( 2 )->get_text( ) exp = '*identity mismatch*' ).
+  ENDMETHOD.
+
+  METHOD resolve_temp_data_missing.
+    DATA lv_base TYPE xstring VALUE '41414141'.
+    DATA lv_base_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
+    lv_base_sha = zcl_abapgit_hash=>sha1_blob( lv_base ).
+    APPEND VALUE #( sha1 = lv_base_sha type = zif_abapgit_git_definitions=>c_type-blob data = lv_base ) TO mt_write.
+    " Temp key mc_tmp_2 is deliberately never staged.
+    mt_meta = VALUE #(
+      ( obj_index = 1 pack_offset = 12 is_resolved = abap_true sha1 = lv_base_sha
+        obj_type = zif_abapgit_git_definitions=>c_type-blob )
+      ( obj_index = 2 pack_offset = 30 is_resolved = abap_false base_offset = 12 temp_key = mc_tmp_2 ) ).
+    mt_offsets = VALUE #( ( pack_offset = 12 tabix = 1 ) ).
+    resolve_fails( 2 ).
+    cl_abap_unit_assert=>assert_false( act = mt_meta[ 2 ]-is_resolved ).
+  ENDMETHOD.
+
+  METHOD resolve_apply_error.
+    DATA lv_base TYPE xstring VALUE '41414141'.
+    DATA lv_base_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
+    lv_base_sha = zcl_abapgit_hash=>sha1_blob( lv_base ).
+    APPEND VALUE #( sha1 = lv_base_sha type = zif_abapgit_git_definitions=>c_type-blob data = lv_base ) TO mt_write.
+    " Copy of 8 bytes from a 4-byte base.
+    stage_delta( iv_key = mc_tmp_2 iv_data = '04089008' ).
+    mt_meta = VALUE #(
+      ( obj_index = 1 pack_offset = 12 is_resolved = abap_true sha1 = lv_base_sha
+        obj_type = zif_abapgit_git_definitions=>c_type-blob )
+      ( obj_index = 2 pack_offset = 30 is_resolved = abap_false base_offset = 12 temp_key = mc_tmp_2 ) ).
+    mt_offsets = VALUE #( ( pack_offset = 12 tabix = 1 ) ).
+    cl_abap_unit_assert=>assert_char_cp( act = resolve_fails( 2 )->get_text( ) exp = '*delta obj_index 2*' ).
+  ENDMETHOD.
+
+  METHOD resolve_flushes_full_batch.
+    DATA lv_base TYPE xstring VALUE '41414141'.
+    DATA lv_base_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lv_dummy TYPE xstring.
+    DATA lv_index TYPE x LENGTH 4.
+    DATA lv_count TYPE i.
+
+    lv_base_sha = zcl_abapgit_hash=>sha1_blob( lv_base ).
+    APPEND VALUE #( sha1 = lv_base_sha type = zif_abapgit_git_definitions=>c_type-blob data = lv_base ) TO mt_write.
+    " Pre-fill the write batch to one below the flush threshold (500).
+    DO 498 TIMES.
+      lv_index = sy-index.
+      lv_dummy = lv_index.
+      APPEND VALUE #( sha1 = zcl_abapgit_hash=>sha1_blob( lv_dummy )
+                      type = zif_abapgit_git_definitions=>c_type-blob
+                      data = lv_dummy ) TO mt_write.
+    ENDDO.
+    stage_delta( iv_key = mc_tmp_2 iv_data = '040590040121' ).
+    mt_meta = VALUE #(
+      ( obj_index = 1 pack_offset = 12 is_resolved = abap_true sha1 = lv_base_sha
+        obj_type = zif_abapgit_git_definitions=>c_type-blob )
+      ( obj_index = 2 pack_offset = 30 is_resolved = abap_false base_offset = 12 temp_key = mc_tmp_2 ) ).
+    mt_offsets = VALUE #( ( pack_offset = 12 tabix = 1 ) ).
+
+    resolve( 2 ).
+
+    cl_abap_unit_assert=>assert_initial( act = mt_write
+      msg = 'Reaching the batch size must flush the write batch' ).
+    cl_abap_unit_assert=>assert_initial( act = mt_delete
+      msg = 'Reaching the batch size must flush the delete batch' ).
+    SELECT COUNT(*) FROM zaog_obj_store INTO lv_count
+      WHERE repo_key = mc_repo AND obj_sha1 = mc_tmp_2.
+    cl_abap_unit_assert=>assert_equals( act = lv_count exp = 0
+      msg = 'The superseded temp row must be deleted by the flush' ).
+    cl_abap_unit_assert=>assert_true( act = mt_meta[ 2 ]-is_resolved ).
+  ENDMETHOD.
+
+  METHOD decode_header_errors.
+    DATA lv_data TYPE xstring.
+    DATA lv_tail TYPE xstring.
+
+    lv_data = '0102'.
+    cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*too short*' ).
+
+    lv_data = '000000000000000200000000'.
+    cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*header mismatch*' ).
+
+    lv_data = '5041434B0000000300000000'.
+    cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*version mismatch*' ).
+
+    " One blob object whose zlib header is neither 789C nor 7801.
+    lv_data = '5041434B0000000200000001340000000000000000'.
+    cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*unexpected zlib header*' ).
+
+    " OFS_DELTA whose base-offset varint is truncated: a zcx_abapgit_exception
+    " from the varint reader must be converted.
+    lv_data = '5041434B00000002000000016680'.
+    lv_tail = '0000000000000000'.
+    CONCATENATE lv_data lv_tail INTO lv_data IN BYTE MODE.
+    lv_data = lv_data(14).
+    cl_abap_unit_assert=>assert_char_cp( act = decode_fails( lv_data ) exp = '*truncated*' ).
+  ENDMETHOD.
+
+  METHOD decode_streaming_ofs_pack.
+    DATA lv_blob_hdr TYPE xstring.
+    DATA lv_ofs_hdr  TYPE xstring.
+    DATA lv_ofs_type TYPE x LENGTH 1 VALUE '66'.
+    DATA lv_dist     TYPE x LENGTH 1.
+    DATA lv_obj1     TYPE xstring.
+    DATA lv_obj2     TYPE xstring.
+    DATA lv_body     TYPE xstring.
+    DATA lt_objects  TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    lv_blob_hdr = '34'. " blob, size 4
+    lv_obj1 = pack_object( iv_header = lv_blob_hdr iv_raw = '41414141' ).
+    lv_dist = xstrlen( lv_obj1 ).
+    CONCATENATE lv_ofs_type lv_dist INTO lv_ofs_hdr IN BYTE MODE.
+    lv_obj2 = pack_object( iv_header = lv_ofs_hdr iv_raw = '040590040121' iv_zlib = '7801' ).
+    CONCATENATE lv_obj1 lv_obj2 INTO lv_body IN BYTE MODE.
+
+    lt_objects = zcl_abapgit_ortec_pack_stream=>decode_streaming(
+      iv_data     = build_pack( iv_count = '00000002' iv_body = lv_body )
+      iv_repo_key = mc_repo ).
+
+    cl_abap_unit_assert=>assert_initial( act = lt_objects
+      msg = 'A pack without commits returns no resident objects' ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+    cl_abap_unit_assert=>assert_true(
+      act = zcl_abapgit_ortec_obj_store=>exists( iv_repo_key = mc_repo
+                                                 iv_sha1     = zcl_abapgit_hash=>sha1_blob( '4141414121' ) )
+      msg = 'The OFS delta must be resolved and persisted' ).
+  ENDMETHOD.
+
+  METHOD decode_streaming_ext_commit.
+    DATA lv_base_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lv_expected TYPE zif_abapgit_git_definitions=>ty_sha1.
+    DATA lt_objects  TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    " The external base is a commit: phase 1.5 appends it as a merged row,
+    " which the commit extraction must skip (only the pack's own commit).
+    lv_base_sha = store_object( iv_type = zif_abapgit_git_definitions=>c_type-commit iv_data = '41414141' ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+
+    lt_objects = zcl_abapgit_ortec_pack_stream=>decode_streaming(
+      iv_data     = ref_delta_pack( lv_base_sha )
+      iv_repo_key = mc_repo ).
+
+    lv_expected = zcl_abapgit_hash=>sha1( iv_type = zif_abapgit_git_definitions=>c_type-commit iv_data = '4141414121' ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_objects ) exp = 1
+      msg = 'Only the pack''s own commit is returned, not the merged base' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_objects[ 1 ]-sha1 exp = lv_expected ).
+  ENDMETHOD.
+
+  METHOD decode_streaming_missing_base.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_git.
+    DATA lo_progress TYPE REF TO ltd_failing_progress.
+
+    CREATE OBJECT lo_progress.
+    TRY.
+        zcl_abapgit_ortec_pack_stream=>decode_streaming(
+          iv_data     = ref_delta_pack( mc_sha_c )
+          iv_repo_key = mc_repo
+          ii_progress = lo_progress ).
+        cl_abap_unit_assert=>fail( 'A missing external base must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+        cl_abap_unit_assert=>assert_true( act = lx_error->mv_retry_without_haves
+          msg = 'A missing external base must request a retry without haves' ).
+    ENDTRY.
   ENDMETHOD.
 ENDCLASS.

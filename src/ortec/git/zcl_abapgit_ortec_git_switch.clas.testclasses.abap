@@ -1,3 +1,52 @@
+"! Snapshot/restore of the live ORTEC persistence rows (ZABAPGIT type
+"! ORTEC: the shared #REPO_CONFIG row and the current user's row). The
+"! persisted switch setters rewrite these whole rows, which also hold real
+"! repository settings - every test class that calls a persisted setter
+"! must take a snapshot in setup and restore it exactly in teardown.
+CLASS ltc_ortec_config_guard DEFINITION FOR TESTING CREATE PUBLIC.
+  PUBLIC SECTION.
+    METHODS snapshot.
+    METHODS restore.
+  PRIVATE SECTION.
+    TYPES ty_rows TYPE STANDARD TABLE OF zabapgit WITH DEFAULT KEY.
+    DATA mt_rows TYPE ty_rows.
+    METHODS read_rows
+      RETURNING VALUE(rt_rows) TYPE ty_rows.
+ENDCLASS.
+
+CLASS ltc_ortec_config_guard IMPLEMENTATION.
+  METHOD read_rows.
+    SELECT * FROM zabapgit INTO TABLE rt_rows
+      WHERE type = zcl_abapgit_persistence_ortec=>c_type_ortec
+        AND ( value = zcl_abapgit_persistence_ortec=>c_shared_repo_config
+           OR value = sy-uname ).
+  ENDMETHOD.
+
+  METHOD snapshot.
+    mt_rows = read_rows( ).
+  ENDMETHOD.
+
+  METHOD restore.
+    DATA lt_current TYPE ty_rows.
+    FIELD-SYMBOLS <ls_row> TYPE zabapgit.
+
+    ROLLBACK WORK.
+    lt_current = read_rows( ).
+    " Rows that did not exist before the test are removed; pre-existing rows
+    " are written back unchanged (never deleted).
+    LOOP AT lt_current ASSIGNING <ls_row>.
+      READ TABLE mt_rows WITH KEY type = <ls_row>-type value = <ls_row>-value TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        DELETE zabapgit FROM <ls_row>.
+      ENDIF.
+    ENDLOOP.
+    IF mt_rows IS NOT INITIAL.
+      MODIFY zabapgit FROM TABLE mt_rows.
+    ENDIF.
+    COMMIT WORK AND WAIT.
+  ENDMETHOD.
+ENDCLASS.
+
 CLASS ltcl_serial_batch_switch DEFINITION FOR TESTING
   RISK LEVEL HARMLESS
   DURATION SHORT FINAL.
@@ -7,7 +56,10 @@ CLASS ltcl_serial_batch_switch DEFINITION FOR TESTING
       c_url_a TYPE string VALUE 'https://test-git-switch-batch-a.example.com/repo.git',
       c_url_b TYPE string VALUE 'https://test-git-switch-batch-b.example.com/repo.git'.
 
+    DATA mo_config_guard TYPE REF TO ltc_ortec_config_guard.
+
     METHODS:
+      setup,
       teardown,
       roundtrip_via_switch FOR TESTING RAISING cx_static_check,
       default_off_unconfigured_repo FOR TESTING RAISING cx_static_check,
@@ -19,11 +71,17 @@ ENDCLASS.
 
 CLASS ltcl_serial_batch_switch IMPLEMENTATION.
 
+  METHOD setup.
+    CREATE OBJECT mo_config_guard.
+    mo_config_guard->snapshot( ).
+  ENDMETHOD.
+
   METHOD teardown.
     " Restore the test-seam CLASS-DATA to its documented default so this
     " class does not leak state into other test classes sharing the
     " no-URL fallback path.
     zcl_abapgit_ortec_git_switch=>set_serial_batch_active( abap_false ).
+    mo_config_guard->restore( ).
   ENDMETHOD.
 
   METHOD roundtrip_via_switch.
@@ -157,6 +215,139 @@ CLASS ltcl_serial_prefetch_switch IMPLEMENTATION.
       act = zcl_abapgit_ortec_git_switch=>is_wapa_active( )
       exp = abap_false ).
 
+  ENDMETHOD.
+
+ENDCLASS.
+
+
+"! Session switches and per-repository flags not covered above. Every
+"! session switch is saved in setup and restored in teardown; persisted
+"! flags only use the dedicated test URL and are reset to OFF afterwards.
+CLASS ltcl_session_switches DEFINITION FOR TESTING
+  RISK LEVEL HARMLESS
+  DURATION SHORT FINAL.
+
+  PRIVATE SECTION.
+    CONSTANTS c_url TYPE string VALUE 'https://test-git-switch-batch-a.example.com/repo.git'.
+
+    DATA mv_bulk_exists TYPE abap_bool.
+    DATA mv_avoid_timeout TYPE abap_bool.
+    DATA mv_fdt0 TYPE abap_bool.
+    DATA mv_ssfo TYPE abap_bool.
+    DATA mo_config_guard TYPE REF TO ltc_ortec_config_guard.
+
+    METHODS:
+      setup,
+      teardown,
+      bulk_exists_roundtrip FOR TESTING RAISING cx_static_check,
+      avoid_timeout_roundtrip FOR TESTING RAISING cx_static_check,
+      avoid_timeout_inactive_noop FOR TESTING RAISING cx_static_check,
+      avoid_timeout_active_runs FOR TESTING RAISING cx_static_check,
+      fdt0_cache_roundtrip FOR TESTING RAISING cx_static_check,
+      ssfo_cache_roundtrip FOR TESTING RAISING cx_static_check,
+      repo_cache_roundtrip FOR TESTING RAISING cx_static_check,
+      repo_cache_default_off FOR TESTING RAISING cx_static_check,
+      serial_stats_roundtrip FOR TESTING RAISING cx_static_check,
+      serial_stats_no_url_is_off FOR TESTING RAISING cx_static_check.
+
+ENDCLASS.
+
+
+CLASS ltcl_session_switches IMPLEMENTATION.
+
+  METHOD setup.
+    mv_bulk_exists = zcl_abapgit_ortec_git_switch=>is_bulk_exists_active( ).
+    mv_avoid_timeout = zcl_abapgit_ortec_git_switch=>is_avoid_timeout_active( ).
+    mv_fdt0 = zcl_abapgit_ortec_git_switch=>is_fdt0_cache_active( ).
+    mv_ssfo = zcl_abapgit_ortec_git_switch=>is_ssfo_cache_active( ).
+    CREATE OBJECT mo_config_guard.
+    mo_config_guard->snapshot( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    zcl_abapgit_ortec_git_switch=>set_bulk_exists_active( mv_bulk_exists ).
+    zcl_abapgit_ortec_git_switch=>set_avoid_timeout_active( mv_avoid_timeout ).
+    zcl_abapgit_ortec_git_switch=>set_fdt0_cache_active( mv_fdt0 ).
+    zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( mv_ssfo ).
+    mo_config_guard->restore( ).
+  ENDMETHOD.
+
+  METHOD bulk_exists_roundtrip.
+    zcl_abapgit_ortec_git_switch=>set_bulk_exists_active( abap_false ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_bulk_exists_active( ) ).
+    zcl_abapgit_ortec_git_switch=>set_bulk_exists_active( abap_true ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_git_switch=>is_bulk_exists_active( ) ).
+  ENDMETHOD.
+
+  METHOD avoid_timeout_roundtrip.
+    zcl_abapgit_ortec_git_switch=>set_avoid_timeout_active( abap_false ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_avoid_timeout_active( ) ).
+    zcl_abapgit_ortec_git_switch=>set_avoid_timeout_active( abap_true ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_git_switch=>is_avoid_timeout_active( ) ).
+  ENDMETHOD.
+
+  METHOD avoid_timeout_inactive_noop.
+    zcl_abapgit_ortec_git_switch=>set_avoid_timeout_active( abap_false ).
+    " Must return without calling TH_REDISPATCH and leave the flag untouched.
+    zcl_abapgit_ortec_git_switch=>avoid_timeout( ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_avoid_timeout_active( ) ).
+  ENDMETHOD.
+
+  METHOD avoid_timeout_active_runs.
+    zcl_abapgit_ortec_git_switch=>set_avoid_timeout_active( abap_true ).
+    " TH_REDISPATCH failures are swallowed (EXCEPTIONS OTHERS); the call
+    " must never raise or change the switch.
+    zcl_abapgit_ortec_git_switch=>avoid_timeout( ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_git_switch=>is_avoid_timeout_active( ) ).
+  ENDMETHOD.
+
+  METHOD fdt0_cache_roundtrip.
+    zcl_abapgit_ortec_git_switch=>set_fdt0_cache_active( abap_true ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_git_switch=>is_fdt0_cache_active( ) ).
+    zcl_abapgit_ortec_git_switch=>set_fdt0_cache_active( abap_false ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_fdt0_cache_active( ) ).
+  ENDMETHOD.
+
+  METHOD ssfo_cache_roundtrip.
+    zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( abap_true ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_git_switch=>is_ssfo_cache_active( ) ).
+    zcl_abapgit_ortec_git_switch=>set_ssfo_cache_active( abap_false ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_ssfo_cache_active( ) ).
+  ENDMETHOD.
+
+  METHOD repo_cache_roundtrip.
+    zcl_abapgit_ortec_git_switch=>set_use_repo_cache(
+      iv_url     = c_url
+      iv_enabled = abap_true ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_git_switch=>get_use_repo_cache( c_url ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_git_switch=>is_active_for_repo( c_url ) ).
+
+    zcl_abapgit_ortec_git_switch=>set_use_repo_cache(
+      iv_url     = c_url
+      iv_enabled = abap_false ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_active_for_repo( c_url ) ).
+  ENDMETHOD.
+
+  METHOD repo_cache_default_off.
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_active_for_repo(
+      'https://never-configured-switch.example.com/repo.git' ) ).
+  ENDMETHOD.
+
+  METHOD serial_stats_roundtrip.
+    zcl_abapgit_ortec_git_switch=>set_repo_use_serial_stats(
+      iv_url     = c_url
+      iv_enabled = abap_true ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_git_switch=>get_repo_use_serial_stats( c_url ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_git_switch=>is_serial_stats_active( c_url ) ).
+
+    zcl_abapgit_ortec_git_switch=>set_repo_use_serial_stats(
+      iv_url     = c_url
+      iv_enabled = abap_false ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_serial_stats_active( c_url ) ).
+  ENDMETHOD.
+
+  METHOD serial_stats_no_url_is_off.
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_serial_stats_active( ) ).
   ENDMETHOD.
 
 ENDCLASS.

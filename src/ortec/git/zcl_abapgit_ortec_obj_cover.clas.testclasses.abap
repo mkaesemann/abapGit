@@ -26,6 +26,8 @@ CLASS ltcl_obj_cover DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
     METHODS coverage_write_chunk_boundary FOR TESTING RAISING cx_static_check.
     METHODS coverage_read_chunk_boundary FOR TESTING RAISING cx_static_check.
     METHODS write_coverage_diag_on_success FOR TESTING RAISING cx_static_check.
+    METHODS empty_input_is_noop FOR TESTING RAISING cx_static_check.
+    METHODS exact_chunk_size_no_remainder FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 
 
@@ -252,6 +254,60 @@ CLASS ltcl_obj_cover IMPLEMENTATION.
 
     cl_abap_unit_assert=>assert_equals( act = ls_after-failure_count exp = ls_before-failure_count
       msg = 'A successful write_coverage call must not increment the failure counter' ).
+  ENDMETHOD.
+
+  METHOD empty_input_is_noop.
+    DATA lt_results TYPE zcl_abapgit_ortec_obj_cover=>ty_coverage_tt.
+    DATA lt_filter  TYPE zif_abapgit_definitions=>ty_tadir_tt.
+
+    zcl_abapgit_ortec_obj_cover=>write_coverage(
+      iv_repo_key        = mc_repo
+      iv_commit          = mc_commit
+      iv_context_hash    = 'A'
+      iv_walk_hist_level = zcl_abapgit_ortec_mat_state=>cs_hist_level-unknown
+      it_results         = lt_results ).
+
+    SELECT COUNT(*) FROM zaog_obj_cover INTO @DATA(lv_count)
+      WHERE repo_key = @mc_repo.
+    cl_abap_unit_assert=>assert_equals( act = lv_count exp = 0
+      msg = 'Writing an empty result set must not persist anything' ).
+
+    cl_abap_unit_assert=>assert_initial(
+      act = zcl_abapgit_ortec_obj_cover=>get_coverage(
+              iv_repo_key     = mc_repo
+              iv_commit       = mc_commit
+              iv_context_hash = 'A'
+              it_filter       = lt_filter )
+      msg = 'An empty filter must return no coverage rows' ).
+  ENDMETHOD.
+
+  METHOD exact_chunk_size_no_remainder.
+    DATA lt_results TYPE zcl_abapgit_ortec_obj_cover=>ty_coverage_tt.
+    DATA lt_filter  TYPE zif_abapgit_definitions=>ty_tadir_tt.
+
+    " Exactly one full chunk: the trailing remainder write/read is skipped.
+    DO zcl_abapgit_ortec_obj_cover=>c_filter_chunk_size TIMES.
+      DATA(lv_name) = |ZEXACT{ sy-index WIDTH = 6 ALIGN = RIGHT PAD = '0' }|.
+      APPEND build_coverage( iv_obj_name = CONV #( lv_name ) ) TO lt_results.
+      APPEND VALUE #( object = 'PROG' obj_name = lv_name ) TO lt_filter.
+    ENDDO.
+
+    zcl_abapgit_ortec_obj_cover=>write_coverage(
+      iv_repo_key        = mc_repo
+      iv_commit          = mc_commit
+      iv_context_hash    = 'A'
+      iv_walk_hist_level = zcl_abapgit_ortec_mat_state=>cs_hist_level-unknown
+      it_results         = lt_results ).
+
+    DATA(lt_coverage) = zcl_abapgit_ortec_obj_cover=>get_coverage(
+      iv_repo_key     = mc_repo
+      iv_commit       = mc_commit
+      iv_context_hash = 'A'
+      it_filter       = lt_filter ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_coverage )
+      exp = zcl_abapgit_ortec_obj_cover=>c_filter_chunk_size
+      msg = 'Exactly one full chunk must be written and read back completely' ).
   ENDMETHOD.
 
 ENDCLASS.

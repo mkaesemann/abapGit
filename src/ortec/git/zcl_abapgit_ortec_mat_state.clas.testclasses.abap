@@ -922,3 +922,153 @@ CLASS ltcl_mat_publication IMPLEMENTATION.
   ENDMETHOD.
 
 ENDCLASS.
+
+"! Remaining guard paths: full completion without a row / idempotent,
+"! have-eligibility per level, invalidation of an unknown commit and a
+"! repeated publication. Uses its own repository key only.
+CLASS ltcl_mat_state_guards DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+  PRIVATE SECTION.
+    CONSTANTS c_repo TYPE zcl_abapgit_ortec_mat_state=>ty_repo_key VALUE 'ZAOGT_MATG01'.
+    CONSTANTS c_commit TYPE zif_abapgit_git_definitions=>ty_sha1
+      VALUE '3333333333333333333333333333333333333333'.
+    CONSTANTS c_branch TYPE string VALUE 'refs/heads/unit-mat-guards'.
+
+    METHODS setup.
+    METHODS teardown.
+    METHODS cleanup.
+    METHODS reach_graph
+      RETURNING VALUE(rv_attempt) TYPE zcl_abapgit_ortec_mat_state=>ty_attempt_id
+      RAISING   zcx_abapgit_ortec_git.
+    METHODS mark_full_without_row FOR TESTING RAISING cx_static_check.
+    METHODS mark_full_idempotent FOR TESTING RAISING cx_static_check.
+    METHODS eligibility_by_level FOR TESTING RAISING cx_static_check.
+    METHODS invalidate_unknown_commit FOR TESTING RAISING cx_static_check.
+    METHODS publish_twice_keeps_branch FOR TESTING RAISING cx_static_check.
+ENDCLASS.
+
+CLASS ltcl_mat_state_guards IMPLEMENTATION.
+  METHOD setup.
+    cleanup( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    cleanup( ).
+  ENDMETHOD.
+
+  METHOD cleanup.
+    ROLLBACK WORK.
+    DELETE FROM zaog_commit_hist WHERE repo_key = c_repo.
+    DELETE FROM zaog_repo_state WHERE repo_key = c_repo.
+    COMMIT WORK.
+  ENDMETHOD.
+
+  METHOD reach_graph.
+    rv_attempt = zcl_abapgit_ortec_mat_state=>begin_attempt( iv_repo_key = c_repo iv_commit = c_commit ).
+    zcl_abapgit_ortec_mat_state=>mark_graph_complete(
+      iv_repo_key   = c_repo
+      iv_commit     = c_commit
+      iv_attempt_id = rv_attempt ).
+  ENDMETHOD.
+
+  METHOD mark_full_without_row.
+    TRY.
+        zcl_abapgit_ortec_mat_state=>mark_full_complete(
+          iv_repo_key   = c_repo
+          iv_commit     = c_commit
+          iv_attempt_id = 'NOATTEMPT' ).
+        cl_abap_unit_assert=>fail( 'Full completion without an attempt row must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( ) exp = '*no attempt in progress*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD mark_full_idempotent.
+    DATA(lv_attempt) = reach_graph( ).
+    zcl_abapgit_ortec_mat_state=>mark_full_complete(
+      iv_repo_key   = c_repo
+      iv_commit     = c_commit
+      iv_attempt_id = lv_attempt ).
+    " Second call - even with another attempt ID - is a no-op.
+    zcl_abapgit_ortec_mat_state=>mark_full_complete(
+      iv_repo_key   = c_repo
+      iv_commit     = c_commit
+      iv_attempt_id = 'OTHERATTEMPT' ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_mat_state=>get_state( iv_repo_key = c_repo iv_commit = c_commit )-hist_level
+      exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-full_complete ).
+  ENDMETHOD.
+
+  METHOD eligibility_by_level.
+    " No row at all.
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_mat_state=>is_graph_have_eligible( iv_repo_key = c_repo iv_commit = c_commit ) ).
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_mat_state=>is_full_have_eligible( iv_repo_key = c_repo iv_commit = c_commit ) ).
+
+    " UNKNOWN level: row exists but is not eligible.
+    DATA(lv_attempt) = zcl_abapgit_ortec_mat_state=>begin_attempt( iv_repo_key = c_repo iv_commit = c_commit ).
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_mat_state=>is_graph_have_eligible( iv_repo_key = c_repo iv_commit = c_commit ) ).
+
+    " GRAPH level: graph-eligible only.
+    zcl_abapgit_ortec_mat_state=>mark_graph_complete(
+      iv_repo_key   = c_repo
+      iv_commit     = c_commit
+      iv_attempt_id = lv_attempt ).
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_mat_state=>is_graph_have_eligible( iv_repo_key = c_repo iv_commit = c_commit ) ).
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_mat_state=>is_full_have_eligible( iv_repo_key = c_repo iv_commit = c_commit ) ).
+
+    " FULL level: both.
+    zcl_abapgit_ortec_mat_state=>mark_full_complete(
+      iv_repo_key   = c_repo
+      iv_commit     = c_commit
+      iv_attempt_id = lv_attempt ).
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_mat_state=>is_graph_have_eligible( iv_repo_key = c_repo iv_commit = c_commit ) ).
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_mat_state=>is_full_have_eligible( iv_repo_key = c_repo iv_commit = c_commit ) ).
+  ENDMETHOD.
+
+  METHOD invalidate_unknown_commit.
+    zcl_abapgit_ortec_mat_state=>invalidate_commit( iv_repo_key = c_repo iv_commit = c_commit ).
+    DATA(ls_state) = zcl_abapgit_ortec_mat_state=>get_state( iv_repo_key = c_repo iv_commit = c_commit ).
+    cl_abap_unit_assert=>assert_equals( act = ls_state-hist_level
+      exp = zcl_abapgit_ortec_mat_state=>cs_hist_level-unknown
+      msg = 'Invalidating an unknown commit must create an UNKNOWN row' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_state-snap_state
+      exp = zcl_abapgit_ortec_mat_state=>cs_snap_state-invalid ).
+  ENDMETHOD.
+
+  METHOD publish_twice_keeps_branch.
+    DATA(lv_attempt) = reach_graph( ).
+    zcl_abapgit_ortec_mat_state=>mark_full_complete(
+      iv_repo_key   = c_repo
+      iv_commit     = c_commit
+      iv_attempt_id = lv_attempt ).
+    zcl_abapgit_ortec_mat_state=>publish_snapshot_complete(
+      iv_repo_key    = c_repo
+      iv_branch_name = c_branch
+      iv_commit      = c_commit
+      iv_attempt_id  = lv_attempt ).
+    " A second branch publishing the same commit must not overwrite the
+    " diagnostic branch name already recorded on the certificate.
+    zcl_abapgit_ortec_mat_state=>publish_snapshot_complete(
+      iv_repo_key    = c_repo
+      iv_branch_name = 'refs/heads/unit-mat-guards-2'
+      iv_commit      = c_commit
+      iv_attempt_id  = lv_attempt ).
+
+    SELECT SINGLE branch_name FROM zaog_commit_hist INTO @DATA(lv_branch)
+      WHERE repo_key = @c_repo AND commit_sha1 = @c_commit.
+    cl_abap_unit_assert=>assert_equals( act = lv_branch exp = c_branch ).
+
+    SELECT COUNT(*) FROM zaog_repo_state INTO @DATA(lv_rows)
+      WHERE repo_key = @c_repo
+        AND fetch_commit = @c_commit
+        AND snap_state = @zcl_abapgit_ortec_mat_state=>cs_snap_state-complete.
+    cl_abap_unit_assert=>assert_equals( act = lv_rows exp = 2
+      msg = 'Both branches must point at the published snapshot' ).
+  ENDMETHOD.
+ENDCLASS.

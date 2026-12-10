@@ -1,3 +1,6 @@
+CLASS ltcl_base_cache_internals DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_base_cache DEFINITION LOCAL FRIENDS ltcl_base_cache_internals.
+
 CLASS ltcl_base_cache DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     METHODS setup.
@@ -136,5 +139,56 @@ CLASS ltcl_base_cache IMPLEMENTATION.
     lo_cache->put( iv_sha1 = lc_sha1 iv_data = '48656C6C6F' ).
     cl_abap_unit_assert=>assert_equals( act = lo_cache->get( iv_sha1 = lc_sha1 ) exp = '48656C6C6F'
       msg = 'Repeated put( ) for the same SHA1 must overwrite, not dump or duplicate' ).
+  ENDMETHOD.
+ENDCLASS.
+
+"! Defensive paths that need access to private members.
+CLASS ltcl_base_cache_internals DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    CONSTANTS c_sha_a TYPE c LENGTH 40 VALUE 'A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1'.
+    CONSTANTS c_sha_b TYPE c LENGTH 40 VALUE 'B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2'.
+    DATA mo_cache TYPE REF TO zcl_abapgit_ortec_base_cache.
+    METHODS setup.
+    METHODS teardown.
+    METHODS touch_unknown_is_noop FOR TESTING.
+    METHODS remove_oldest_on_empty FOR TESTING.
+    METHODS duplicate_seq_is_swallowed FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_base_cache_internals IMPLEMENTATION.
+  METHOD setup.
+    mo_cache = zcl_abapgit_ortec_base_cache=>get_instance( ).
+    mo_cache->clear( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    mo_cache->clear( ).
+  ENDMETHOD.
+
+  METHOD touch_unknown_is_noop.
+    mo_cache->put( iv_sha1 = c_sha_a iv_data = '01' ).
+    mo_cache->touch( c_sha_b ).
+    cl_abap_unit_assert=>assert_equals( act = mo_cache->mv_next_seq exp = 1
+      msg = 'Touching an unknown SHA1 must not advance the LRU sequence' ).
+    cl_abap_unit_assert=>assert_false( act = mo_cache->has( c_sha_b ) ).
+  ENDMETHOD.
+
+  METHOD remove_oldest_on_empty.
+    mo_cache->remove_oldest( ).
+    cl_abap_unit_assert=>assert_equals( act = mo_cache->mv_total_bytes exp = 0
+      msg = 'Evicting from an empty cache must be a no-op' ).
+  ENDMETHOD.
+
+  METHOD duplicate_seq_is_swallowed.
+    " Force the next sequence number to collide with an existing entry's
+    " unique by_seq key: the INSERT safety net must swallow the error.
+    mo_cache->put( iv_sha1 = c_sha_a iv_data = '0102' ).
+    mo_cache->mv_next_seq = 0.
+    mo_cache->put( iv_sha1 = c_sha_b iv_data = '03' ).
+    cl_abap_unit_assert=>assert_true( act = mo_cache->has( c_sha_a ) ).
+    cl_abap_unit_assert=>assert_false( act = mo_cache->has( c_sha_b )
+      msg = 'An entry rejected by the safety net must not be cached' ).
+    cl_abap_unit_assert=>assert_equals( act = mo_cache->mv_total_bytes exp = 2
+      msg = 'The byte total must only count the stored entry' ).
   ENDMETHOD.
 ENDCLASS.

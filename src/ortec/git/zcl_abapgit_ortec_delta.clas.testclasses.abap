@@ -1,4 +1,6 @@
 CLASS zcl_abapgit_ortec_delta DEFINITION LOCAL FRIENDS ltcl_delta.
+CLASS ltcl_delta_units DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_delta DEFINITION LOCAL FRIENDS ltcl_delta_units.
 
 CLASS ltcl_delta DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
@@ -523,6 +525,487 @@ CLASS ltcl_delta IMPLEMENTATION.
 
     cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_delta=>gv_bulk_load_calls exp = 1
       msg = 'The single external base X must be loaded via exactly one bulk call' ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+
+"! Byte-level units (get_offset, apply, skip_size_header) and the error
+"! paths of resolve_all/resolve_one. Object-store rows only under the
+"! dedicated test repo key, removed in setup/teardown.
+CLASS ltcl_delta_units DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+  PRIVATE SECTION.
+    CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_D1DLU'.
+    "! "Hello"
+    CONSTANTS mc_hello TYPE xstring VALUE '48656C6C6F'.
+
+    METHODS setup.
+    METHODS teardown.
+
+    METHODS assert_apply_raises
+      IMPORTING iv_delta TYPE xstring
+                iv_msg   TYPE csequence.
+    METHODS assert_resolve_raises
+      IMPORTING it_objects    TYPE zif_abapgit_definitions=>ty_objects_tt
+                it_offset_map TYPE zcl_abapgit_ortec_delta=>ty_offset_map_tt
+                it_ofs_meta   TYPE zcl_abapgit_ortec_delta=>ty_ofs_meta_tt
+                iv_pattern    TYPE csequence.
+    METHODS blob_and_ofs
+      IMPORTING iv_delta      TYPE xstring
+      EXPORTING et_objects    TYPE zif_abapgit_definitions=>ty_objects_tt
+                et_offset_map TYPE zcl_abapgit_ortec_delta=>ty_offset_map_tt
+      RAISING   zcx_abapgit_exception.
+
+    METHODS offset_single_byte FOR TESTING RAISING cx_static_check.
+    METHODS offset_multi_byte FOR TESTING RAISING cx_static_check.
+    METHODS offset_empty_raises FOR TESTING RAISING cx_static_check.
+    METHODS offset_truncated_raises FOR TESTING RAISING cx_static_check.
+    "! Copy instruction with every offset (4) and length (3) byte present.
+    METHODS apply_copy_all_flags FOR TESTING RAISING cx_static_check.
+    METHODS apply_multibyte_header FOR TESTING RAISING cx_static_check.
+    "! A decoded copy length of 0 means 65536 (git delta format quirk).
+    METHODS apply_zero_length_is_64k FOR TESTING RAISING cx_static_check.
+    METHODS apply_copy_exceeds_base FOR TESTING RAISING cx_static_check.
+    METHODS apply_truncated_copy_args FOR TESTING RAISING cx_static_check.
+    METHODS apply_reserved_instruction FOR TESTING RAISING cx_static_check.
+    METHODS apply_insert_exceeds_stream FOR TESTING RAISING cx_static_check.
+    METHODS apply_truncated_header FOR TESTING RAISING cx_static_check.
+    METHODS bulk_blank_sha1s_no_call FOR TESTING RAISING cx_static_check.
+    METHODS ofs_missing_meta_raises FOR TESTING RAISING cx_static_check.
+    METHODS ofs_negative_offset_raises FOR TESTING RAISING cx_static_check.
+    METHODS ofs_unknown_offset_raises FOR TESTING RAISING cx_static_check.
+    METHODS ofs_unknown_index_raises FOR TESTING RAISING cx_static_check.
+    "! A chain longer than c_max_chain_depth raises instead of recursing on.
+    METHODS chain_too_deep_raises FOR TESTING RAISING cx_static_check.
+    "! An apply failure is re-raised with base/delta/depth diagnostics.
+    METHODS apply_error_adds_context FOR TESTING RAISING cx_static_check.
+    METHODS resolve_one_bad_tabix FOR TESTING RAISING cx_static_check.
+    "! The defensive per-object thin fetch (dead in resolve_all's normal
+    "! path) loads the base from the object store and resolves the delta.
+    METHODS thin_fetch_resolves FOR TESTING RAISING cx_static_check.
+    METHODS thin_fetch_missing_raises FOR TESTING RAISING cx_static_check.
+    METHODS apply_header_only_is_empty FOR TESTING RAISING cx_static_check.
+    METHODS resolve_all_empty_noop FOR TESTING RAISING cx_static_check.
+    "! In an in-pack-only sweep, a base row that is not registered in the
+    "! index side table is treated as "not yet resolvable" (no fetch, no raise).
+    METHODS sweep_unindexed_base_waits FOR TESTING RAISING cx_static_check.
+    "! A REF_DELTA without a declared base SHA1 skips the bulk load (blank
+    "! SHA1s are ignored) and fails in the final pass instead.
+    METHODS blank_base_sha1_raises FOR TESTING RAISING cx_static_check.
+ENDCLASS.
+
+CLASS ltcl_delta_units IMPLEMENTATION.
+
+  METHOD setup.
+    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+    zcl_abapgit_ortec_delta=>gv_bulk_load_calls = 0.
+    zcl_abapgit_ortec_delta=>gv_thin_fetch_calls = 0.
+  ENDMETHOD.
+
+  METHOD teardown.
+    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+    ROLLBACK WORK.
+  ENDMETHOD.
+
+  METHOD assert_apply_raises.
+    TRY.
+        zcl_abapgit_ortec_delta=>apply( iv_base = mc_hello iv_delta = iv_delta ).
+        cl_abap_unit_assert=>fail( |Must raise: { iv_msg }| ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD assert_resolve_raises.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    lt_objects = it_objects.
+    TRY.
+        zcl_abapgit_ortec_delta=>resolve_all(
+          EXPORTING
+            it_offset_map = it_offset_map
+            it_ofs_meta   = it_ofs_meta
+            iv_repo_key   = mc_repo
+          CHANGING
+            ct_objects    = lt_objects ).
+        cl_abap_unit_assert=>fail( |Must raise { iv_pattern }| ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp(
+          act = lx_error->get_text( )
+          exp = iv_pattern ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD blob_and_ofs.
+    " Object 1: plain blob "Hello" at offset 0; object 2: OFS delta at offset 10.
+    CLEAR: et_objects, et_offset_map.
+    APPEND VALUE #( type  = zif_abapgit_git_definitions=>c_type-blob
+                    sha1  = zcl_abapgit_hash=>sha1_blob( mc_hello )
+                    data  = mc_hello
+                    index = 1 ) TO et_objects.
+    APPEND VALUE #( type  = zcl_abapgit_ortec_delta=>c_type_ofs_d
+                    data  = iv_delta
+                    index = 2 ) TO et_objects.
+    INSERT VALUE #( pack_offset = 0 obj_index = 1 ) INTO TABLE et_offset_map.
+    INSERT VALUE #( pack_offset = 10 obj_index = 2 ) INTO TABLE et_offset_map.
+  ENDMETHOD.
+
+  METHOD offset_single_byte.
+    DATA lv_data TYPE xstring VALUE '0507'.
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_delta=>get_offset( CHANGING cv_data = lv_data )
+      exp = 5 ).
+    cl_abap_unit_assert=>assert_equals( act = lv_data exp = '07'
+      msg = 'Only the varint byte must be consumed' ).
+  ENDMETHOD.
+
+  METHOD offset_multi_byte.
+    DATA lv_data TYPE xstring.
+
+    " ((0x01 + 1) << 7) | 0x00 = 256
+    lv_data = '8100'.
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_delta=>get_offset( CHANGING cv_data = lv_data )
+      exp = 256 ).
+    cl_abap_unit_assert=>assert_initial( lv_data ).
+
+    " ((0x7F + 1) << 7) | 0x7F = 16511
+    lv_data = 'FF7F'.
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_delta=>get_offset( CHANGING cv_data = lv_data )
+      exp = 16511 ).
+  ENDMETHOD.
+
+  METHOD offset_empty_raises.
+    DATA lv_data TYPE xstring.
+    TRY.
+        zcl_abapgit_ortec_delta=>get_offset( CHANGING cv_data = lv_data ).
+        cl_abap_unit_assert=>fail( 'Empty input must raise' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD offset_truncated_raises.
+    DATA lv_data TYPE xstring VALUE '81'.
+    TRY.
+        zcl_abapgit_ortec_delta=>get_offset( CHANGING cv_data = lv_data ).
+        cl_abap_unit_assert=>fail( 'A continuation byte without follow-up must raise' ).
+      CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD apply_copy_all_flags.
+    " Header 05/03, copy 0xFF: offset 01 00 00 00 = 1, length 03 00 00 = 3 -> "ell"
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_delta=>apply( iv_base = mc_hello iv_delta = '0503FF01000000030000' )
+      exp = '656C6C' ).
+  ENDMETHOD.
+
+  METHOD apply_multibyte_header.
+    " Base size as two-byte varint (85 01), then copy all + insert "!"
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_delta=>apply( iv_base = mc_hello iv_delta = '85010690050121' )
+      exp = '48656C6C6F21' ).
+  ENDMETHOD.
+
+  METHOD apply_zero_length_is_64k.
+    TRY.
+        zcl_abapgit_ortec_delta=>apply( iv_base = mc_hello iv_delta = '050580' ).
+        cl_abap_unit_assert=>fail( 'Length 0 = 65536 must exceed a 5 byte base' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp(
+          act = lx_error->get_text( )
+          exp = '*length 65536*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD apply_copy_exceeds_base.
+    " offset 4 + length 5 > 5
+    assert_apply_raises( iv_delta = '0505910405'
+                         iv_msg   = 'copy beyond base' ).
+  ENDMETHOD.
+
+  METHOD apply_truncated_copy_args.
+    DATA lv_delta TYPE xstring.
+    DATA lv_instr TYPE x LENGTH 1.
+
+    " Each copy flag bit announces one more argument byte that is missing.
+    DATA(lt_instr) = VALUE string_table( ( `81` ) ( `82` ) ( `84` ) ( `88` ) ( `90` ) ( `A0` ) ( `C0` ) ).
+    LOOP AT lt_instr INTO DATA(lv_hex).
+      lv_instr = lv_hex.
+      lv_delta = '0505'.
+      CONCATENATE lv_delta lv_instr INTO lv_delta IN BYTE MODE.
+      assert_apply_raises( iv_delta = lv_delta
+                           iv_msg   = |truncated copy { lv_hex }| ).
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD apply_reserved_instruction.
+    assert_apply_raises( iv_delta = '050500'
+                         iv_msg   = 'reserved 0x00' ).
+  ENDMETHOD.
+
+  METHOD apply_insert_exceeds_stream.
+    assert_apply_raises( iv_delta = '05050541'
+                         iv_msg   = 'insert of 5 bytes with 1 left' ).
+  ENDMETHOD.
+
+  METHOD apply_truncated_header.
+    assert_apply_raises( iv_delta = VALUE #( )
+                         iv_msg   = 'empty delta' ).
+    assert_apply_raises( iv_delta = '85'
+                         iv_msg   = 'base size varint cut' ).
+    assert_apply_raises( iv_delta = '05'
+                         iv_msg   = 'result size missing' ).
+  ENDMETHOD.
+
+  METHOD bulk_blank_sha1s_no_call.
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    APPEND INITIAL LINE TO lt_sha1s.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_delta=>bulk_resolve_external_bases(
+      iv_repo_key = mc_repo
+      it_sha1s    = lt_sha1s ) ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_delta=>gv_bulk_load_calls exp = 0 ).
+  ENDMETHOD.
+
+  METHOD ofs_missing_meta_raises.
+    blob_and_ofs( EXPORTING iv_delta      = '050690050121'
+                  IMPORTING et_objects    = DATA(lt_objects)
+                            et_offset_map = DATA(lt_offset_map) ).
+    assert_resolve_raises( it_objects    = lt_objects
+                           it_offset_map = lt_offset_map
+                           it_ofs_meta   = VALUE #( )
+                           iv_pattern    = '*no recorded base offset*' ).
+  ENDMETHOD.
+
+  METHOD ofs_negative_offset_raises.
+    blob_and_ofs( EXPORTING iv_delta      = '050690050121'
+                  IMPORTING et_objects    = DATA(lt_objects)
+                            et_offset_map = DATA(lt_offset_map) ).
+    assert_resolve_raises( it_objects    = lt_objects
+                           it_offset_map = lt_offset_map
+                           it_ofs_meta   = VALUE #( ( obj_index = 2 base_offset = -1 ) )
+                           iv_pattern    = '*is negative*' ).
+  ENDMETHOD.
+
+  METHOD ofs_unknown_offset_raises.
+    blob_and_ofs( EXPORTING iv_delta      = '050690050121'
+                  IMPORTING et_objects    = DATA(lt_objects)
+                            et_offset_map = DATA(lt_offset_map) ).
+    assert_resolve_raises( it_objects    = lt_objects
+                           it_offset_map = lt_offset_map
+                           it_ofs_meta   = VALUE #( ( obj_index = 2 base_offset = 99 ) )
+                           iv_pattern    = '*no object found at base offset 99*' ).
+  ENDMETHOD.
+
+  METHOD ofs_unknown_index_raises.
+    blob_and_ofs( EXPORTING iv_delta      = '050690050121'
+                  IMPORTING et_objects    = DATA(lt_objects)
+                            et_offset_map = DATA(lt_offset_map) ).
+    " Offset 30 maps to an object index that is not part of ct_objects.
+    INSERT VALUE #( pack_offset = 30 obj_index = 7 ) INTO TABLE lt_offset_map.
+    assert_resolve_raises( it_objects    = lt_objects
+                           it_offset_map = lt_offset_map
+                           it_ofs_meta   = VALUE #( ( obj_index = 2 base_offset = 30 ) )
+                           iv_pattern    = '*object index 7 not found*' ).
+  ENDMETHOD.
+
+  METHOD chain_too_deep_raises.
+    DATA lt_objects    TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lt_offset_map TYPE zcl_abapgit_ortec_delta=>ty_offset_map_tt.
+    DATA lt_ofs_meta   TYPE zcl_abapgit_ortec_delta=>ty_ofs_meta_tt.
+    DATA lv_count      TYPE i.
+
+    " Objects 1..65 are OFS deltas, each based on the NEXT object, so the
+    " first ascending sweep has to recurse 65 levels deep to reach the blob.
+    lv_count = zcl_abapgit_ortec_delta=>c_max_chain_depth + 1.
+    DO lv_count TIMES.
+      APPEND VALUE #( type  = zcl_abapgit_ortec_delta=>c_type_ofs_d
+                      data  = '050690050121'
+                      index = sy-index ) TO lt_objects.
+      INSERT VALUE #( pack_offset = ( sy-index - 1 ) * 10 obj_index = sy-index ) INTO TABLE lt_offset_map.
+      INSERT VALUE #( obj_index = sy-index base_offset = sy-index * 10 ) INTO TABLE lt_ofs_meta.
+    ENDDO.
+    APPEND VALUE #( type  = zif_abapgit_git_definitions=>c_type-blob
+                    sha1  = zcl_abapgit_hash=>sha1_blob( mc_hello )
+                    data  = mc_hello
+                    index = lv_count + 1 ) TO lt_objects.
+    INSERT VALUE #( pack_offset = lv_count * 10 obj_index = lv_count + 1 ) INTO TABLE lt_offset_map.
+
+    assert_resolve_raises( it_objects    = lt_objects
+                           it_offset_map = lt_offset_map
+                           it_ofs_meta   = lt_ofs_meta
+                           iv_pattern    = '*exceeds maximum depth 64*' ).
+  ENDMETHOD.
+
+  METHOD apply_error_adds_context.
+    blob_and_ofs( EXPORTING iv_delta      = '050500'
+                  IMPORTING et_objects    = DATA(lt_objects)
+                            et_offset_map = DATA(lt_offset_map) ).
+    assert_resolve_raises( it_objects    = lt_objects
+                           it_offset_map = lt_offset_map
+                           it_ofs_meta   = VALUE #( ( obj_index = 2 base_offset = 0 ) )
+                           iv_pattern    = 'Reserved delta instruction*depth 1' ).
+  ENDMETHOD.
+
+  METHOD resolve_one_bad_tabix.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lt_by_index TYPE zcl_abapgit_ortec_delta=>ty_tabix_by_index_tt.
+
+    TRY.
+        zcl_abapgit_ortec_delta=>resolve_one(
+          EXPORTING
+            iv_tabix      = 1
+            iv_depth      = 1
+            it_offset_map = VALUE #( )
+            it_ofs_meta   = VALUE #( )
+            iv_repo_key   = mc_repo
+          CHANGING
+            ct_objects        = lt_objects
+            ct_tabix_by_index = lt_by_index ).
+        cl_abap_unit_assert=>fail( 'Index out of range must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp(
+          act = lx_error->get_text( )
+          exp = '*out of range*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD thin_fetch_resolves.
+    DATA lt_objects  TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lt_by_index TYPE zcl_abapgit_ortec_delta=>ty_tabix_by_index_tt.
+    DATA lv_base_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    lv_base_sha = zcl_abapgit_hash=>sha1_blob( mc_hello ).
+    zcl_abapgit_ortec_obj_store=>store_object(
+      iv_repo_key = mc_repo iv_sha1 = lv_base_sha iv_type = 'blob' iv_data = mc_hello ).
+
+    APPEND VALUE #( type  = zif_abapgit_git_definitions=>c_type-ref_d
+                    sha1  = lv_base_sha
+                    data  = '050690050121'
+                    index = 1 ) TO lt_objects.
+    INSERT VALUE #( obj_index = 1 tabix = 1 ) INTO TABLE lt_by_index.
+
+    zcl_abapgit_ortec_delta=>resolve_one(
+      EXPORTING
+        iv_tabix      = 1
+        iv_depth      = 1
+        it_offset_map = VALUE #( )
+        it_ofs_meta   = VALUE #( )
+        iv_repo_key   = mc_repo
+      CHANGING
+        ct_objects        = lt_objects
+        ct_tabix_by_index = lt_by_index ).
+
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_delta=>gv_thin_fetch_calls exp = 1 ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_objects ) exp = 2
+      msg = 'The thin-fetched base is appended to ct_objects' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_objects[ 2 ]-index exp = 2
+      msg = 'The thin-fetched base gets a fresh unique index' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_objects[ 1 ]-data exp = '48656C6C6F21' ).
+    cl_abap_unit_assert=>assert_equals( act = lt_objects[ 1 ]-type exp = zif_abapgit_git_definitions=>c_type-blob ).
+    cl_abap_unit_assert=>assert_true( xsdbool( line_exists( lt_by_index[ obj_index = 2 ] ) ) ).
+  ENDMETHOD.
+
+  METHOD thin_fetch_missing_raises.
+    DATA lt_objects  TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lt_by_index TYPE zcl_abapgit_ortec_delta=>ty_tabix_by_index_tt.
+
+    APPEND VALUE #( type  = zif_abapgit_git_definitions=>c_type-ref_d
+                    sha1  = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+                    data  = '050690050121'
+                    index = 1 ) TO lt_objects.
+    INSERT VALUE #( obj_index = 1 tabix = 1 ) INTO TABLE lt_by_index.
+
+    TRY.
+        zcl_abapgit_ortec_delta=>resolve_one(
+          EXPORTING
+            iv_tabix      = 1
+            iv_depth      = 1
+            it_offset_map = VALUE #( )
+            it_ofs_meta   = VALUE #( )
+            iv_repo_key   = mc_repo
+          CHANGING
+            ct_objects        = lt_objects
+            ct_tabix_by_index = lt_by_index ).
+        cl_abap_unit_assert=>fail( 'A base missing in pack and store must raise' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp(
+          act = lx_error->get_text( )
+          exp = 'Delta base not found*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD apply_header_only_is_empty.
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_delta=>apply( iv_base = mc_hello iv_delta = '0500' ) ).
+    " Multi-byte result size varint, still no instructions.
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_ortec_delta=>apply( iv_base = mc_hello iv_delta = '058501' ) ).
+  ENDMETHOD.
+
+  METHOD resolve_all_empty_noop.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    zcl_abapgit_ortec_delta=>resolve_all(
+      EXPORTING
+        it_offset_map = VALUE #( )
+        it_ofs_meta   = VALUE #( )
+        iv_repo_key   = mc_repo
+      CHANGING
+        ct_objects    = lt_objects ).
+
+    cl_abap_unit_assert=>assert_initial( lt_objects ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_delta=>gv_bulk_load_calls exp = 0 ).
+  ENDMETHOD.
+
+  METHOD sweep_unindexed_base_waits.
+    DATA lt_objects  TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lt_by_index TYPE zcl_abapgit_ortec_delta=>ty_tabix_by_index_tt.
+    DATA lv_base_sha TYPE zif_abapgit_git_definitions=>ty_sha1.
+
+    lv_base_sha = zcl_abapgit_hash=>sha1_blob( mc_hello ).
+    APPEND VALUE #( type  = zif_abapgit_git_definitions=>c_type-ref_d
+                    sha1  = lv_base_sha
+                    data  = '050690050121'
+                    index = 1 ) TO lt_objects.
+    APPEND VALUE #( type  = zif_abapgit_git_definitions=>c_type-blob
+                    sha1  = lv_base_sha
+                    data  = mc_hello
+                    index = 2 ) TO lt_objects.
+    " Side index deliberately left without an entry for object 2.
+    INSERT VALUE #( obj_index = 1 tabix = 1 ) INTO TABLE lt_by_index.
+
+    zcl_abapgit_ortec_delta=>resolve_one(
+      EXPORTING
+        iv_tabix            = 1
+        iv_depth            = 1
+        it_offset_map       = VALUE #( )
+        it_ofs_meta         = VALUE #( )
+        iv_repo_key         = mc_repo
+        iv_allow_thin_fetch = abap_false
+      CHANGING
+        ct_objects        = lt_objects
+        ct_tabix_by_index = lt_by_index ).
+
+    cl_abap_unit_assert=>assert_equals( act = lt_objects[ 1 ]-type exp = zif_abapgit_git_definitions=>c_type-ref_d
+      msg = 'Entry must stay unresolved for a later sweep' ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_delta=>gv_thin_fetch_calls exp = 0 ).
+  ENDMETHOD.
+
+  METHOD blank_base_sha1_raises.
+    DATA lt_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    APPEND VALUE #( type  = zif_abapgit_git_definitions=>c_type-ref_d
+                    data  = '050690050121'
+                    index = 1 ) TO lt_objects.
+
+    assert_resolve_raises( it_objects    = lt_objects
+                           it_offset_map = VALUE #( ( pack_offset = 0 obj_index = 1 ) )
+                           it_ofs_meta   = VALUE #( )
+                           iv_pattern    = 'Delta base not found*' ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_delta=>gv_bulk_load_calls exp = 0 ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_delta=>gv_thin_fetch_calls exp = 1 ).
   ENDMETHOD.
 
 ENDCLASS.
