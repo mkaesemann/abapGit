@@ -1,3 +1,6 @@
+"! All ORTEC git cache tables are replaced by ABAP SQL test doubles: the
+"! certificates, objects and repository states below exist only in the
+"! doubles, also across the COMMIT WORK issued by TRY_BACKFILL_TARGET.
 CLASS ltcl_have_policy DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
 
   PRIVATE SECTION.
@@ -5,11 +8,12 @@ CLASS ltcl_have_policy DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT
                c_repo2  TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key VALUE 'ZAOG_HVP_02',
                c_branch TYPE string VALUE 'refs/heads/main'.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
-
-    METHODS cleanup_repo
-      IMPORTING iv_repo TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key.
 
     METHODS certify_commit
       IMPORTING iv_repo       TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
@@ -52,29 +56,26 @@ ENDCLASS.
 
 CLASS ltcl_have_policy IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' ) ( 'ZAOG_OBJ_PIDX' ) ( 'ZAOG_PACK_IDX' ) ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_PACK_META' ) ( 'ZAOG_FETCH_SESS' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    cleanup_repo( c_repo1 ).
-    cleanup_repo( c_repo2 ).
+    gi_environment->clear_doubles( ).
+    " Clearing the doubles bypasses the object store's static session read
+    " cache - drop it so objects read by an earlier test method cannot
+    " survive into the next one (build_complete_commit is deterministic).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD teardown.
-    cleanup_repo( c_repo1 ).
-    cleanup_repo( c_repo2 ).
-  ENDMETHOD.
-
-  METHOD cleanup_repo.
-    " try_backfill_target issues its own COMMIT WORK, so a bare ROLLBACK
-    " WORK cannot be trusted to undo prior test data - explicitly delete
-    " and commit the deletion itself (see repo memory: DELETE + ROLLBACK
-    " WORK only cleans up correctly when the SUT never commits).
-    ROLLBACK WORK.
-    DELETE FROM zaog_commit_hist WHERE repo_key = iv_repo.
-    DELETE FROM zaog_obj_store WHERE repo_key = iv_repo.
-    DELETE FROM zaog_repo_state WHERE repo_key = iv_repo.
-    COMMIT WORK.
-    " The direct DELETE bypasses the object store's static session read
-    " cache - drop it so objects read by an earlier test method cannot
-    " survive into the next one (build_complete_commit is deterministic).
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
@@ -179,14 +180,15 @@ CLASS ltcl_have_policy IMPLEMENTATION.
   METHOD uncertified_have_ineligible.
     " Mimics today's live defect (design §0): persist_pull_result's raw
     " INSERT leaves HIST_LEVEL space.
+    DATA lt_rows TYPE STANDARD TABLE OF zaog_commit_hist WITH DEFAULT KEY.
     DATA ls_row TYPE zaog_commit_hist.
 
     ls_row-repo_key    = c_repo1.
     ls_row-commit_sha1 = 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC'.
     ls_row-branch_name = c_branch.
     GET TIME STAMP FIELD ls_row-fetched_at.
-    MODIFY zaog_commit_hist FROM ls_row.
-    COMMIT WORK.
+    APPEND ls_row TO lt_rows.
+    gi_environment->insert_test_data( lt_rows ).
 
     DATA(lt_haves) = zcl_abapgit_ortec_have_policy=>get_certified_haves( iv_repo_key = c_repo1 ).
 
