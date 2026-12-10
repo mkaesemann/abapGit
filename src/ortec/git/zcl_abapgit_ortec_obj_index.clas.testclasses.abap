@@ -5,8 +5,11 @@ CLASS zcl_abapgit_ortec_obj_index DEFINITION LOCAL FRIENDS ltcl_obj_index ltcl_o
 CLASS ltcl_obj_index DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_OBJIDX'.
+    "! ABAP SQL test doubles: all ZAOG reads and writes go to the doubles, never to the live DB
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
     METHODS marker_required_for_ready FOR TESTING RAISING cx_static_check.
 
     " Package E E1-TEST (design doc §1, INV-E1-T-1/2): CONFIRMED_CURRENT
@@ -91,20 +94,25 @@ CLASS ltcl_obj_index DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
                 zcx_abapgit_ortec_git.
 ENDCLASS.
 CLASS ltcl_obj_index IMPLEMENTATION.
-  METHOD setup.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_index WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_pidx WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_cover WHERE repo_key = mc_repo.
-    DELETE FROM zaog_commit_hist WHERE repo_key = mc_repo.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' ) ) ).
   ENDMETHOD.
-  METHOD teardown.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_index WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_pidx WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_cover WHERE repo_key = mc_repo.
-    DELETE FROM zaog_commit_hist WHERE repo_key = mc_repo.
-    ROLLBACK WORK.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+  METHOD setup.
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
   METHOD marker_required_for_ready.
     DATA lt_nodes TYPE zcl_abapgit_git_pack=>ty_nodes_tt.
@@ -1426,8 +1434,8 @@ CLASS ltcl_obj_index IMPLEMENTATION.
     DATA(lv_context) = zcl_abapgit_ortec_obj_cover=>compute_context_hash( iv_devclass = '$PACK' io_dot = lo_dot ).
 
     DATA(ls_modify) = VALUE zaog_commit_hist(
-	  repo_key = mc_repo commit_sha1 = lv_commit_sha
-	  hist_level = zcl_abapgit_ortec_mat_state=>cs_hist_level-graph_complete ).
+      repo_key = mc_repo commit_sha1 = lv_commit_sha
+      hist_level = zcl_abapgit_ortec_mat_state=>cs_hist_level-graph_complete ).
     MODIFY zaog_commit_hist FROM @ls_modify.
 
     " Positive control: matching current-remote DOES yield the strong state.
@@ -1468,8 +1476,8 @@ CLASS ltcl_obj_index IMPLEMENTATION.
     DATA(lv_context) = zcl_abapgit_ortec_obj_cover=>compute_context_hash( iv_devclass = '$PACK' io_dot = lo_dot ).
 
     DATA(ls_modify) = VALUE zaog_commit_hist(
-    	  repo_key = mc_repo commit_sha1 = lv_commit_sha
-    	  hist_level = zcl_abapgit_ortec_mat_state=>cs_hist_level-graph_complete ).
+      repo_key = mc_repo commit_sha1 = lv_commit_sha
+      hist_level = zcl_abapgit_ortec_mat_state=>cs_hist_level-graph_complete ).
     MODIFY zaog_commit_hist FROM @ls_modify.
 
     zcl_abapgit_ortec_obj_index=>walk_filtered(
@@ -1534,7 +1542,9 @@ ENDCLASS.
 "! trees (executable, unmapped, submodule and overlong entries, a subtree
 "! shared by two directories), rebuild/walk failure paths, the DEVC path
 "! filter and the stale-row rebuild retry of get_files_for_filter.
-"! Uses its own repository key and removes all of its rows in setup/teardown.
+"! Runs on ABAP SQL test doubles (cleared before every test). ZABAPGIT is
+"! doubled too: the targeted fetch checks the ORTEC repository settings of
+"! the unregistered test URL, which must not come from live config rows.
 CLASS ltcl_obj_index_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_OIXCOV'.
@@ -1546,9 +1556,10 @@ CLASS ltcl_obj_index_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHO
     DATA mo_dot TYPE REF TO zcl_abapgit_dot_abapgit.
     DATA mv_context TYPE zif_abapgit_git_definitions=>ty_sha1.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup RAISING cx_static_check.
-    METHODS teardown.
-    METHODS cleanup.
 
     METHODS put
       IMPORTING iv_type        TYPE zif_abapgit_git_definitions=>ty_type
@@ -1600,26 +1611,32 @@ ENDCLASS.
 
 CLASS ltcl_obj_index_cov IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' )
+      ( 'ZABAPGIT' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    cleanup( ).
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
     mo_dot = zcl_abapgit_dot_abapgit=>build_default( ).
     mv_context = zcl_abapgit_ortec_obj_cover=>compute_context_hash(
       iv_devclass = mc_devclass
       io_dot      = mo_dot ).
-  ENDMETHOD.
-
-  METHOD teardown.
-    cleanup( ).
-  ENDMETHOD.
-
-  METHOD cleanup.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_index WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_pidx WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_cover WHERE repo_key = mc_repo.
-    DELETE FROM zaog_commit_hist WHERE repo_key = mc_repo.
-    COMMIT WORK.
-    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD put.
@@ -2071,7 +2088,7 @@ ENDCLASS.
 "! without a tree or with a malformed header, in-loop write flushes via the
 "! chunk-size seams, RELAXED strictness, coverage write failures, empty
 "! filters and the DEVC path filter on the rebuild retry path.
-"! Uses its own repository key and removes all of its rows in setup/teardown.
+"! Runs on ABAP SQL test doubles (cleared before every test).
 CLASS ltcl_obj_index_r2 DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_OIXR2'.
@@ -2082,9 +2099,11 @@ CLASS ltcl_obj_index_r2 DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHOR
     DATA mo_dot TYPE REF TO zcl_abapgit_dot_abapgit.
     DATA mv_context TYPE zif_abapgit_git_definitions=>ty_sha1.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup RAISING cx_static_check.
     METHODS teardown.
-    METHODS cleanup.
     METHODS reset_seams.
 
     METHODS put
@@ -2156,9 +2175,28 @@ ENDCLASS.
 
 CLASS ltcl_obj_index_r2 IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
     reset_seams( ).
-    cleanup( ).
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
     mo_dot = zcl_abapgit_dot_abapgit=>build_default( ).
     mv_context = zcl_abapgit_ortec_obj_cover=>compute_context_hash(
       iv_devclass = mc_devclass
@@ -2167,7 +2205,6 @@ CLASS ltcl_obj_index_r2 IMPLEMENTATION.
 
   METHOD teardown.
     reset_seams( ).
-    cleanup( ).
   ENDMETHOD.
 
   METHOD reset_seams.
@@ -2175,16 +2212,6 @@ CLASS ltcl_obj_index_r2 IMPLEMENTATION.
     zcl_abapgit_ortec_obj_index=>gv_index_write_chunk_size = zcl_abapgit_ortec_obj_index=>c_index_write_chunk_size.
     zcl_abapgit_ortec_obj_index=>gv_filter_chunk_size = zcl_abapgit_ortec_obj_cover=>c_filter_chunk_size.
     zcl_abapgit_ortec_obj_index=>gv_test_fail_cov_write = abap_false.
-  ENDMETHOD.
-
-  METHOD cleanup.
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_index WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_pidx WHERE repo_key = mc_repo.
-    DELETE FROM zaog_obj_cover WHERE repo_key = mc_repo.
-    DELETE FROM zaog_commit_hist WHERE repo_key = mc_repo.
-    COMMIT WORK.
-    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD put.
