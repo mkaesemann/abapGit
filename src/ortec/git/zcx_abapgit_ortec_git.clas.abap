@@ -229,3 +229,4 @@ CLASS zcx_abapgit_ortec_git IMPLEMENTATION.
   ENDMETHOD.
 
 ENDCLASS.
+

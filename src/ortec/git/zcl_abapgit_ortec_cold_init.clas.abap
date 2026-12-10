@@ -1101,3 +1101,4 @@ CLASS zcl_abapgit_ortec_cold_init IMPLEMENTATION.
   ENDMETHOD.
 
 ENDCLASS.
+
