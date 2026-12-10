@@ -158,6 +158,9 @@ CLASS zcl_abapgit_ortec_branch_list DEFINITION
     DATA mv_cancelled       TYPE abap_bool.
     " Set by CREATE_FOR_SWITCH; drives automatic branch switching in on_event
     DATA mv_key             TYPE zif_abapgit_persistence=>ty_repo-key.
+    " Test seam (unit tests only): treat the URL as ORTEC fastpath repository
+    " without a persisted repository configuration
+    DATA mv_force_fastpath  TYPE abap_bool.
 
     " ── Private helpers ────────────────────────────────────────────────────
     METHODS fetch_and_group
@@ -237,6 +240,9 @@ CLASS zcl_abapgit_ortec_branch_list IMPLEMENTATION.
 
       lv_is_fastpath =
         zcl_abapgit_ortec_git_switch=>is_active_for_repo( mv_url ).
+      IF mv_force_fastpath = abap_true.
+        lv_is_fastpath = abap_true.
+      ENDIF.
 
       " Fast path: retrieve all branch-tip commit objects in one protocol-v2 request.
       IF lt_sha1 IS NOT INITIAL.

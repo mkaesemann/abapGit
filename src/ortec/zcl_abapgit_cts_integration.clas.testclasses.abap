@@ -1,0 +1,788 @@
+CLASS ltcl_cts_integration DEFINITION DEFERRED.
+CLASS zcl_abapgit_cts_integration DEFINITION LOCAL FRIENDS ltcl_cts_integration.
+
+"! CTS API double: returns a configured lock list instead of reading the lock tables.
+CLASS ltd_cts_api DEFINITION FOR TESTING FINAL.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_cts_api PARTIALLY IMPLEMENTED.
+    DATA mv_raise TYPE abap_bool.
+    DATA mt_transports TYPE zif_abapgit_cts_api=>ty_transport_list.
+    "! Items requested by the last get_transports_for_list call
+    DATA mt_items TYPE zif_abapgit_definitions=>ty_items_tt.
+ENDCLASS.
+
+CLASS ltd_cts_api IMPLEMENTATION.
+  METHOD zif_abapgit_cts_api~get_transports_for_list.
+    mt_items = it_items.
+    IF mv_raise = abap_true.
+      zcx_abapgit_exception=>raise( 'CTS failure' ).
+    ENDIF.
+    rt_transports = mt_transports.
+  ENDMETHOD.
+
+  METHOD zif_abapgit_cts_api~get_transport_for_object.
+    " Objects of the fallback lookup are never locked in a transport
+    zcx_abapgit_exception=>raise( 'Object is not in a transport' ).
+  ENDMETHOD.
+ENDCLASS.
+
+"! Repository double with a configurable package and the default .abapgit.xml.
+CLASS ltd_repo DEFINITION FOR TESTING FINAL.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_repo PARTIALLY IMPLEMENTED.
+    METHODS constructor
+      IMPORTING
+        iv_package TYPE devclass.
+ENDCLASS.
+
+CLASS ltd_repo IMPLEMENTATION.
+  METHOD constructor.
+    zif_abapgit_repo~ms_data-package = iv_package.
+  ENDMETHOD.
+
+  METHOD zif_abapgit_repo~get_dot_abapgit.
+    ro_dot_abapgit = zcl_abapgit_dot_abapgit=>build_default( ).
+  ENDMETHOD.
+ENDCLASS.
+
+"! Repository service double: returns the configured repository or fails when none is set.
+CLASS ltd_repo_srv DEFINITION FOR TESTING FINAL.
+  PUBLIC SECTION.
+    INTERFACES zif_abapgit_repo_srv PARTIALLY IMPLEMENTED.
+    DATA mo_repo TYPE REF TO ltd_repo.
+ENDCLASS.
+
+CLASS ltd_repo_srv IMPLEMENTATION.
+  METHOD zif_abapgit_repo_srv~get.
+    IF mo_repo IS NOT BOUND.
+      zcx_abapgit_exception=>raise( 'Repository not found' ).
+    ENDIF.
+    ri_repo = mo_repo.
+  ENDMETHOD.
+ENDCLASS.
+
+"! Tests for the ORTEC CTS integration. Transport tables (E070, E071, E07T, DOKTL) are only read;
+"! test data is looked up at runtime and a test is skipped when the system has no suitable data.
+CLASS ltcl_cts_integration DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+  PRIVATE SECTION.
+    TYPES:
+      BEGIN OF ty_limu_task,
+        transport TYPE trkorr,
+        task      TYPE trkorr,
+        obj_name  TYPE trobj_name,
+      END OF ty_limu_task.
+
+    CONSTANTS c_missing_prog TYPE trobj_name VALUE 'ZZZ_CTS_INT_NOT_IN_TASK'.
+    CONSTANTS c_missing_task TYPE trkorr VALUE 'ZZZK9ZZZZ1'.
+
+    DATA mo_cts TYPE REF TO ltd_cts_api.
+
+    METHODS setup.
+    METHODS teardown.
+
+    "! Task (with its transport) that contains a LIMU METH entry; the class owning the method is returned
+    METHODS find_limu_task
+      RETURNING
+        VALUE(rs_task) TYPE ty_limu_task.
+    "! Class name of the LIMU METH entry of the task
+    METHODS limu_class
+      IMPORTING
+        is_task        TYPE ty_limu_task
+      RETURNING
+        VALUE(rv_name) TYPE trobj_name.
+    "! True when every task of the lock info has a header text (E07T), so reading the task
+    "! documentation cannot create an E07T entry
+    METHODS tasks_have_texts
+      IMPORTING
+        it_lock_info  TYPE zcl_abapgit_cts_integration=>tty_lock_info
+      RETURNING
+        VALUE(rv_yes) TYPE abap_bool.
+    METHODS stage_entry
+      IMPORTING
+        iv_type         TYPE trobjtype
+        iv_name         TYPE trobj_name
+      RETURNING
+        VALUE(rs_stage) TYPE zif_abapgit_definitions=>ty_stage.
+    METHODS create_repo
+      RETURNING
+        VALUE(ri_repo) TYPE REF TO zif_abapgit_repo_online.
+    METHODS assert_range_format
+      IMPORTING
+        it_requests TYPE trsel_trt_trkorr.
+
+    METHODS lock_text_fallback FOR TESTING.
+    METHODS default_comment_priority FOR TESTING.
+    METHODS default_body_without_docu FOR TESTING.
+    METHODS default_body_with_docu FOR TESTING.
+    METHODS lock_info_empty_or_failed FOR TESTING.
+    METHODS lock_info_resolves_limu FOR TESTING.
+    METHODS supplement_task_info FOR TESTING.
+    METHODS default_texts_without_locks FOR TESTING.
+    METHODS default_texts_unmatched_lock FOR TESTING.
+    METHODS default_texts_matched_lock FOR TESTING.
+    METHODS open_requests_no_types FOR TESTING.
+    METHODS open_requests_variants FOR TESTING.
+    METHODS open_requests_os4_filter FOR TESTING.
+    METHODS on_event_stores_repo_key FOR TESTING.
+    METHODS changed_by_bulk_types FOR TESTING.
+    METHODS find_changed_by_remote FOR TESTING.
+    METHODS transportable_transports FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_cts_integration IMPLEMENTATION.
+
+  METHOD setup.
+    CREATE OBJECT mo_cts.
+    zcl_abapgit_injector=>set_cts_api( mo_cts ).
+    CLEAR zcl_abapgit_cts_integration=>m_current_repo_key.
+  ENDMETHOD.
+
+
+  METHOD teardown.
+    DATA li_cts TYPE REF TO zif_abapgit_cts_api.
+
+    zcl_abapgit_injector=>set_cts_api( li_cts ).
+    zcl_abapgit_repo_srv=>inject_instance( ).
+    CLEAR zcl_abapgit_cts_integration=>m_current_repo_key.
+  ENDMETHOD.
+
+
+  METHOD find_limu_task.
+    " The transport also needs an R3TR entry in one of its tasks
+    SELECT a~strkorr AS transport, a~trkorr AS task, b~obj_name
+      FROM e070 AS a INNER JOIN e071 AS b ON b~trkorr = a~trkorr
+      WHERE a~trfunction = 'S'
+        AND a~strkorr   <> ' '
+        AND b~pgmid      = 'LIMU'
+        AND b~object     = 'METH'
+        AND EXISTS ( SELECT c~trkorr FROM e070 AS c INNER JOIN e071 AS d ON d~trkorr = c~trkorr
+                       WHERE c~strkorr = a~strkorr
+                         AND d~pgmid   = 'R3TR' )
+      ORDER BY a~strkorr DESCENDING, a~trkorr, b~obj_name
+      INTO CORRESPONDING FIELDS OF @rs_task
+      UP TO 1 ROWS.
+    ENDSELECT.
+    IF sy-subrc <> 0.
+      cl_abap_unit_assert=>skip( 'No task with a LIMU METH entry in this system' ).
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD limu_class.
+    rv_name = is_task-obj_name(30).
+  ENDMETHOD.
+
+
+  METHOD tasks_have_texts.
+    DATA lv_count TYPE i.
+
+    rv_yes = abap_true.
+    LOOP AT it_lock_info INTO DATA(ls_lock_info) WHERE task IS NOT INITIAL.
+      SELECT COUNT(*) FROM e07t WHERE trkorr = @ls_lock_info-task INTO @lv_count.
+      IF lv_count = 0.
+        rv_yes = abap_false.
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+
+  METHOD stage_entry.
+    DATA lv_file TYPE string.
+
+    lv_file = to_lower( iv_name ).
+    REPLACE ALL OCCURRENCES OF '/' IN lv_file WITH '#'.
+    rs_stage-file-path       = '/src/'.
+    rs_stage-file-filename   = |{ lv_file }.{ to_lower( iv_type ) }.abap|.
+    rs_stage-status-obj_type = iv_type.
+    rs_stage-status-obj_name = iv_name.
+    rs_stage-status-package  = '$ZTEST_CTS'.
+  ENDMETHOD.
+
+
+  METHOD create_repo.
+    DATA ls_data TYPE zif_abapgit_persistence=>ty_repo.
+    DATA lo_repo TYPE REF TO zcl_abapgit_repo_online.
+
+    ls_data-key         = '000000000099'.
+    ls_data-package     = '$ZTEST_CTS'.
+    ls_data-dot_abapgit = zcl_abapgit_dot_abapgit=>build_default( )->get_data( ).
+    CREATE OBJECT lo_repo
+      EXPORTING
+        is_data = ls_data.
+    ri_repo = lo_repo.
+  ENDMETHOD.
+
+
+  METHOD assert_range_format.
+    LOOP AT it_requests INTO DATA(ls_request).
+      cl_abap_unit_assert=>assert_equals( act = ls_request-sign
+                                          exp = 'I' ).
+      cl_abap_unit_assert=>assert_equals( act = ls_request-option
+                                          exp = 'EQ' ).
+      cl_abap_unit_assert=>assert_not_initial( ls_request-low ).
+    ENDLOOP.
+  ENDMETHOD.
+
+
+  METHOD lock_text_fallback.
+    DATA ls_lock_info TYPE zcl_abapgit_cts_integration=>ty_lock_info.
+
+    ls_lock_info-task_text      = 'Task text'.
+    ls_lock_info-transport_text = 'Transport text'.
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>get_lock_text( ls_lock_info )
+                                        exp = 'Task text' ).
+
+    CLEAR ls_lock_info-task_text.
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>get_lock_text( ls_lock_info )
+                                        exp = 'Transport text' ).
+  ENDMETHOD.
+
+
+  METHOD default_comment_priority.
+    DATA lt_lock_info TYPE zcl_abapgit_cts_integration=>tty_lock_info.
+
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZA' task = 'ZZZK900001' status = 'R'
+                    task_text = 'Foreign' ) INTO TABLE lt_lock_info.
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>propose_default_comment( lt_lock_info )
+                                        exp = 'Foreign' ).
+
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZB' task = 'ZZZK900002' status = 'R' current_user = abap_true
+                    transport_text = 'Own released' ) INTO TABLE lt_lock_info.
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>propose_default_comment( lt_lock_info )
+                                        exp = 'Own released' ).
+
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZC' task = 'ZZZK900003' status = 'D' current_user = abap_true
+                    task_text = 'Own open' ) INTO TABLE lt_lock_info.
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>propose_default_comment( lt_lock_info )
+                                        exp = 'Own open' ).
+  ENDMETHOD.
+
+
+  METHOD default_body_without_docu.
+    DATA lt_lock_info TYPE zcl_abapgit_cts_integration=>tty_lock_info.
+    DATA lv_count TYPE i.
+
+    SELECT COUNT(*) FROM e070 WHERE trkorr = @c_missing_task INTO @lv_count.
+    IF lv_count > 0.
+      cl_abap_unit_assert=>skip( 'Test task number exists in this system' ).
+    ENDIF.
+
+    " Unknown task: the documentation read fails without touching any table
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZA' task = c_missing_task status = 'D' )
+           INTO TABLE lt_lock_info.
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZB' task = c_missing_task status = 'D' )
+           INTO TABLE lt_lock_info.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_cts_integration=>propose_default_body( lt_lock_info ) ).
+  ENDMETHOD.
+
+
+  METHOD default_body_with_docu.
+    TYPES:
+      BEGIN OF ty_docu,
+        object TYPE doktl-object,
+        langu  TYPE doktl-langu,
+      END OF ty_docu.
+    DATA lt_docu TYPE STANDARD TABLE OF ty_docu WITH EMPTY KEY.
+    DATA lt_langu TYPE STANDARD TABLE OF e07t-langu WITH EMPTY KEY.
+    DATA lv_task TYPE trkorr.
+    DATA lv_count TYPE i.
+    DATA lt_lock_info TYPE zcl_abapgit_cts_integration=>tty_lock_info.
+
+    " Task whose documentation has a continuation line, stored in the language of its only E07T text
+    SELECT DISTINCT object, langu FROM doktl
+      WHERE id = 'TA'
+        AND dokformat = '='
+      ORDER BY object, langu
+      INTO TABLE @lt_docu
+      UP TO 50 ROWS.
+    LOOP AT lt_docu INTO DATA(ls_docu).
+      DATA(lv_candidate) = CONV trkorr( ls_docu-object ).
+      SELECT langu FROM e07t WHERE trkorr = @lv_candidate INTO TABLE @lt_langu.
+      IF lines( lt_langu ) = 1 AND lt_langu[ 1 ] = ls_docu-langu.
+        lv_task = lv_candidate.
+        EXIT.
+      ENDIF.
+    ENDLOOP.
+    IF lv_task IS INITIAL.
+      cl_abap_unit_assert=>skip( 'No documented task in this system' ).
+    ENDIF.
+    SELECT COUNT(*) FROM e070 WHERE trkorr = @c_missing_task INTO @lv_count.
+    IF lv_count > 0.
+      cl_abap_unit_assert=>skip( 'Test task number exists in this system' ).
+    ENDIF.
+
+    DATA(lv_docu) = zcl_abapgit_cts_integration=>get_task_docu( lv_task ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_docu
+                                         exp = |{ lv_task }:*| ).
+
+    " Own open, own released (same task, kept twice) and a foreign undocumented task
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZA' task = lv_task status = 'D' current_user = abap_true )
+           INTO TABLE lt_lock_info.
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZB' task = lv_task status = 'R' current_user = abap_true )
+           INTO TABLE lt_lock_info.
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZC' task = c_missing_task status = 'D' )
+           INTO TABLE lt_lock_info.
+
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>propose_default_body( lt_lock_info )
+                                        exp = lv_docu && cl_abap_char_utilities=>cr_lf && lv_docu ).
+  ENDMETHOD.
+
+
+  METHOD lock_info_empty_or_failed.
+    DATA lt_staged TYPE zif_abapgit_definitions=>ty_stage_tt.
+
+    INSERT stage_entry( iv_type = 'PROG'
+                        iv_name = c_missing_prog ) INTO TABLE lt_staged.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_cts_integration=>get_lock_info( lt_staged ) ).
+    cl_abap_unit_assert=>assert_equals( act = mo_cts->mt_items[ 1 ]-obj_name
+                                        exp = c_missing_prog ).
+    cl_abap_unit_assert=>assert_equals( act = mo_cts->mt_items[ 1 ]-devclass
+                                        exp = '$ZTEST_CTS' ).
+
+    mo_cts->mv_raise = abap_true.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_cts_integration=>get_lock_info( lt_staged ) ).
+  ENDMETHOD.
+
+
+  METHOD lock_info_resolves_limu.
+    DATA lt_staged TYPE zif_abapgit_definitions=>ty_stage_tt.
+
+    DATA(ls_task) = find_limu_task( ).
+    DATA(lv_class) = limu_class( ls_task ).
+
+    " The class is locked via the task, the unknown program via the transport itself
+    INSERT VALUE #( obj_type = 'CLAS' obj_name = lv_class trkorr = ls_task-task ) INTO TABLE mo_cts->mt_transports.
+    INSERT VALUE #( obj_type = 'PROG' obj_name = c_missing_prog trkorr = ls_task-transport )
+           INTO TABLE mo_cts->mt_transports.
+    INSERT stage_entry( iv_type = 'CLAS'
+                        iv_name = lv_class ) INTO TABLE lt_staged.
+    INSERT stage_entry( iv_type = 'PROG'
+                        iv_name = c_missing_prog ) INTO TABLE lt_staged.
+
+    DATA(lt_lock_info) = zcl_abapgit_cts_integration=>get_lock_info( lt_staged ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( mo_cts->mt_items )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_lock_info )
+                                        exp = 2 ).
+
+    " The METH entry was resolved to its class and supplemented with task data of the transport
+    DATA(ls_class) = lt_lock_info[ obj_type = 'CLAS' obj_name = lv_class ].
+    cl_abap_unit_assert=>assert_equals( act = ls_class-transport
+                                        exp = ls_task-transport ).
+    cl_abap_unit_assert=>assert_not_initial( ls_class-task ).
+    cl_abap_unit_assert=>assert_equals( act = ls_class-function
+                                        exp = 'S' ).
+
+    " An object without a task entry keeps only its lock
+    DATA(ls_prog) = lt_lock_info[ obj_type = 'PROG' obj_name = c_missing_prog ].
+    cl_abap_unit_assert=>assert_initial( ls_prog-task ).
+    cl_abap_unit_assert=>assert_equals( act = ls_prog-trkorr
+                                        exp = ls_task-transport ).
+  ENDMETHOD.
+
+
+  METHOD supplement_task_info.
+    DATA lt_staged TYPE zif_abapgit_definitions=>ty_stage_tt.
+    DATA ls_commit TYPE zif_abapgit_services_git=>ty_commit_fields.
+
+    ls_commit-comment = 'Fix'.
+    zcl_abapgit_cts_integration=>supplement_task_info( EXPORTING it_staged = lt_staged
+                                                       CHANGING  cs_commit = ls_commit ).
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                        exp = 'Fix' ).
+
+    DATA(ls_task) = find_limu_task( ).
+    DATA(lv_class) = limu_class( ls_task ).
+    INSERT VALUE #( obj_type = 'CLAS' obj_name = lv_class trkorr = ls_task-task ) INTO TABLE mo_cts->mt_transports.
+    INSERT VALUE #( obj_type = 'PROG' obj_name = c_missing_prog trkorr = ls_task-transport )
+           INTO TABLE mo_cts->mt_transports.
+    DATA(lt_lock_info) = zcl_abapgit_cts_integration=>get_lock_info( lt_staged ).
+    DATA(ls_class) = lt_lock_info[ obj_type = 'CLAS' obj_name = lv_class ].
+
+    zcl_abapgit_cts_integration=>supplement_task_info( EXPORTING it_staged = lt_staged
+                                                       CHANGING  cs_commit = ls_commit ).
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                        exp = |Fix ({ ls_class-transport } // { ls_class-task } )| ).
+  ENDMETHOD.
+
+
+  METHOD default_texts_without_locks.
+    DATA lt_staged TYPE zif_abapgit_definitions=>ty_stage_tt.
+    DATA ls_commit TYPE zif_abapgit_services_git=>ty_commit_fields.
+
+    DATA(lo_form) = zcl_abapgit_string_map=>create( ).
+    INSERT stage_entry( iv_type = 'CLAS'
+                        iv_name = 'ZCL_ABAPGIT_CTS_INTEGRATION' ) INTO TABLE lt_staged.
+    ls_commit-comment = 'Keep'.
+
+    zcl_abapgit_cts_integration=>propose_default_texts( EXPORTING it_staged = lt_staged
+                                                                  io_form   = lo_form
+                                                                  io_repo   = create_repo( )
+                                                        CHANGING  cs_commit = ls_commit ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                        exp = 'Keep' ).
+    cl_abap_unit_assert=>assert_equals( act = lo_form->size( )
+                                        exp = 0 ).
+    " The object was derived from the file name
+    cl_abap_unit_assert=>assert_equals( act = mo_cts->mt_items[ 1 ]-obj_type
+                                        exp = 'CLAS' ).
+    cl_abap_unit_assert=>assert_equals( act = mo_cts->mt_items[ 1 ]-obj_name
+                                        exp = 'ZCL_ABAPGIT_CTS_INTEGRATION' ).
+  ENDMETHOD.
+
+
+  METHOD default_texts_unmatched_lock.
+    DATA lt_staged TYPE zif_abapgit_definitions=>ty_stage_tt.
+    DATA ls_commit TYPE zif_abapgit_services_git=>ty_commit_fields.
+
+    DATA(ls_task) = find_limu_task( ).
+    " Locked in a real transport, but in none of its tasks: no comment and no body is proposed
+    INSERT VALUE #( obj_type = 'PROG' obj_name = c_missing_prog trkorr = ls_task-transport )
+           INTO TABLE mo_cts->mt_transports.
+    INSERT stage_entry( iv_type = 'PROG'
+                        iv_name = c_missing_prog ) INTO TABLE lt_staged.
+
+    DATA(lo_form) = zcl_abapgit_string_map=>create( ).
+    ls_commit-comment        = 'Mine'.
+    ls_commit-body           = 'Body'.
+    ls_commit-committer_name = sy-uname.
+
+    zcl_abapgit_cts_integration=>propose_default_texts( EXPORTING it_staged = lt_staged
+                                                                  io_form   = lo_form
+                                                                  io_repo   = create_repo( )
+                                                        CHANGING  cs_commit = ls_commit ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                        exp = 'Mine' ).
+    cl_abap_unit_assert=>assert_char_cp( act = ls_commit-body
+                                         exp = 'Body*----------*' ).
+    cl_abap_unit_assert=>assert_equals( act = lo_form->get( 'comment' )
+                                        exp = 'Mine' ).
+    cl_abap_unit_assert=>assert_equals( act = lo_form->get( 'body' )
+                                        exp = ls_commit-body ).
+    cl_abap_unit_assert=>assert_equals( act = lo_form->get( 'committer_name' )
+                                        exp = ls_commit-committer_name ).
+    cl_abap_unit_assert=>assert_equals( act = lo_form->get( 'committer_email' )
+                                        exp = ls_commit-committer_email ).
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-committer_email
+                                        exp = to_lower( ls_commit-committer_email ) ).
+
+    " A frozen form is not updated, the commit fields still are
+    CLEAR ls_commit.
+    ls_commit-comment = 'Mine'.
+    lo_form = zcl_abapgit_string_map=>create( ).
+    lo_form->freeze( ).
+    zcl_abapgit_cts_integration=>propose_default_texts( EXPORTING it_staged = lt_staged
+                                                                  io_form   = lo_form
+                                                                  io_repo   = create_repo( )
+                                                        CHANGING  cs_commit = ls_commit ).
+    cl_abap_unit_assert=>assert_equals( act = lo_form->size( )
+                                        exp = 0 ).
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                        exp = 'Mine' ).
+  ENDMETHOD.
+
+
+  METHOD default_texts_matched_lock.
+    DATA lt_staged TYPE zif_abapgit_definitions=>ty_stage_tt.
+    DATA ls_commit TYPE zif_abapgit_services_git=>ty_commit_fields.
+
+    DATA(ls_task) = find_limu_task( ).
+    DATA(lv_class) = limu_class( ls_task ).
+    INSERT VALUE #( obj_type = 'CLAS' obj_name = lv_class trkorr = ls_task-task ) INTO TABLE mo_cts->mt_transports.
+    INSERT stage_entry( iv_type = 'CLAS'
+                        iv_name = lv_class ) INTO TABLE lt_staged.
+
+    DATA(lt_lock_info) = zcl_abapgit_cts_integration=>get_lock_info( lt_staged ).
+    IF tasks_have_texts( lt_lock_info ) = abap_false.
+      cl_abap_unit_assert=>skip( 'Task without header text: reading its documentation would create one' ).
+    ENDIF.
+    DATA(lv_default) = zcl_abapgit_cts_integration=>propose_default_comment( lt_lock_info ).
+
+    DATA(lo_form) = zcl_abapgit_string_map=>create( ).
+    ls_commit-committer_name  = 'Someone Else'.
+    ls_commit-committer_email = 'someone@example.com'.
+
+    zcl_abapgit_cts_integration=>propose_default_texts( EXPORTING it_staged = lt_staged
+                                                                  io_form   = lo_form
+                                                                  io_repo   = create_repo( )
+                                                        CHANGING  cs_commit = ls_commit ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                        exp = lv_default ).
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-body
+                                        exp = zcl_abapgit_cts_integration=>propose_default_body( lt_lock_info ) ).
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-committer_name
+                                        exp = 'Someone Else' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-committer_email
+                                        exp = 'someone@example.com' ).
+    cl_abap_unit_assert=>assert_false( lo_form->has( 'committer_name' ) ).
+
+    " An entered comment is kept behind the proposal
+    CLEAR ls_commit.
+    ls_commit-comment         = 'Extra'.
+    ls_commit-committer_name  = 'Someone Else'.
+    ls_commit-committer_email = 'someone@example.com'.
+    zcl_abapgit_cts_integration=>propose_default_texts( EXPORTING it_staged = lt_staged
+                                                                  io_form   = lo_form
+                                                                  io_repo   = create_repo( )
+                                                        CHANGING  cs_commit = ls_commit ).
+    IF lv_default IS INITIAL.
+      cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                          exp = 'Extra' ).
+    ELSE.
+      cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                          exp = |{ lv_default } - Extra| ).
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD open_requests_no_types.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_cts_integration=>get_open_user_requests(
+                                             i_tasks    = abap_false
+                                             i_requests = abap_false ) ).
+  ENDMETHOD.
+
+
+  METHOD open_requests_variants.
+    DATA lt_with_parent TYPE trsel_trt_trkorr.
+    DATA lt_without_parent TYPE trsel_trt_trkorr.
+
+    lt_with_parent = zcl_abapgit_cts_integration=>get_open_user_requests( ).
+    assert_range_format( lt_with_parent ).
+
+    " Tasks only, without parents and without recently released ones
+    lt_without_parent = zcl_abapgit_cts_integration=>get_open_user_requests( i_requests       = abap_false
+                                                                             i_parent_request = abap_false
+                                                                             i_recent_days    = 0 ).
+    assert_range_format( lt_without_parent ).
+
+    " A day count whose seconds overflow falls back to "now"
+    assert_range_format( zcl_abapgit_cts_integration=>get_open_user_requests( i_tasks       = abap_false
+                                                                              i_recent_days = 30000 ) ).
+  ENDMETHOD.
+
+
+  METHOD open_requests_os4_filter.
+    DATA lo_srv TYPE REF TO ltd_repo_srv.
+
+    CREATE OBJECT lo_srv.
+    zcl_abapgit_repo_srv=>inject_instance( lo_srv ).
+    zcl_abapgit_cts_integration=>m_current_repo_key = '000000000099'.
+
+    " OS4 repository: only OS4 requests
+    CREATE OBJECT lo_srv->mo_repo EXPORTING iv_package = '/LOT/OS'.
+    assert_range_format( zcl_abapgit_cts_integration=>get_open_user_requests( ) ).
+
+    " Other repository: no OS4 requests
+    CREATE OBJECT lo_srv->mo_repo EXPORTING iv_package = '$ZTEST_CTS'.
+    assert_range_format( zcl_abapgit_cts_integration=>get_open_user_requests( ) ).
+
+    " Unknown repository: no filter
+    CLEAR lo_srv->mo_repo.
+    assert_range_format( zcl_abapgit_cts_integration=>get_open_user_requests( ) ).
+
+    " Filter switched off
+    assert_range_format( zcl_abapgit_cts_integration=>get_open_user_requests( i_eval_os4 = abap_false ) ).
+  ENDMETHOD.
+
+
+  METHOD on_event_stores_repo_key.
+    DATA lt_postdata TYPE zif_abapgit_html_viewer=>ty_post_data.
+
+    zcl_abapgit_cts_integration=>on_event( action   = zif_abapgit_definitions=>c_action-go_stage_transport
+                                           getdata  = 'KEY=000000000042'
+                                           postdata = lt_postdata ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>m_current_repo_key
+                                        exp = '000000000042' ).
+
+    " Other events leave the key alone
+    zcl_abapgit_cts_integration=>on_event( action   = 'go_somewhere_else'
+                                           getdata  = 'KEY=000000000043'
+                                           postdata = lt_postdata ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>m_current_repo_key
+                                        exp = '000000000042' ).
+  ENDMETHOD.
+
+
+  METHOD changed_by_bulk_types.
+    TYPES:
+      BEGIN OF ty_object,
+        obj_type TYPE tadir-object,
+        obj_name TYPE tadir-obj_name,
+      END OF ty_object.
+    DATA lt_objects TYPE STANDARD TABLE OF ty_object WITH EMPTY KEY.
+    DATA lt_files TYPE zif_abapgit_definitions=>ty_files_item_tt.
+    DATA lv_changedby TYPE vseoclass-changedby.
+
+    " One existing object per type read in bulk, one other type and one missing object
+    lt_objects = VALUE #( ( obj_type = 'PROG' obj_name = 'SAPMSSY0' )
+                          ( obj_type = 'CLAS' obj_name = 'CL_ABAP_TYPEDESCR' )
+                          ( obj_type = 'INTF' obj_name = 'IF_SERIALIZABLE_OBJECT' )
+                          ( obj_type = 'TABL' obj_name = 'T000' )
+                          ( obj_type = 'VIEW' obj_name = 'V_USR_NAME' )
+                          ( obj_type = 'DTEL' obj_name = 'TRKORR' )
+                          ( obj_type = 'DOMA' obj_name = 'TRKORR' )
+                          ( obj_type = 'MSAG' obj_name = '00' )
+                          ( obj_type = 'TRAN' obj_name = 'SE38' )
+                          ( obj_type = 'PROG' obj_name = 'ZZZ_CTS_INT_MISSING' ) ).
+    LOOP AT lt_objects INTO DATA(ls_object).
+      INSERT VALUE #( item-obj_type   = ls_object-obj_type
+                      item-obj_name   = ls_object-obj_name
+                      file-path       = '/src/'
+                      file-filename   = to_lower( |{ ls_object-obj_name }.{ ls_object-obj_type }.xml| ) )
+             INTO TABLE lt_files.
+    ENDLOOP.
+    " Files without an object (e.g. .abapgit.xml) are skipped
+    INSERT VALUE #( file-path = '/' file-filename = '.abapgit.xml' ) INTO TABLE lt_files.
+
+    DATA(lt_changed_by) = zcl_abapgit_cts_integration=>changed_by_bulk( lt_files ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_changed_by )
+                                        exp = 10 ).
+    LOOP AT lt_changed_by INTO DATA(ls_changed_by).
+      cl_abap_unit_assert=>assert_not_initial( act = ls_changed_by-name
+                                               msg = |{ ls_changed_by-item-obj_type } { ls_changed_by-item-obj_name }| ).
+    ENDLOOP.
+
+    cl_abap_unit_assert=>assert_equals(
+      act = lt_changed_by[ item-obj_type = 'PROG' item-obj_name = 'ZZZ_CTS_INT_MISSING' ]-name
+      exp = zcl_abapgit_objects_super=>c_user_unknown ).
+
+    SELECT SINGLE changedby FROM vseoclass WHERE clsname = 'CL_ABAP_TYPEDESCR' INTO @lv_changedby.
+    IF lv_changedby IS NOT INITIAL.
+      cl_abap_unit_assert=>assert_equals(
+        act = lt_changed_by[ item-obj_type = 'CLAS' item-obj_name = 'CL_ABAP_TYPEDESCR' ]-name
+        exp = lv_changedby ).
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD find_changed_by_remote.
+    DATA ls_files TYPE zif_abapgit_definitions=>ty_stage_files.
+    DATA lt_transports TYPE zif_abapgit_cts_api=>ty_transport_list.
+    DATA lv_trkorr TYPE trkorr.
+    DATA lv_user TYPE e070-as4user.
+    DATA lv_count TYPE i.
+
+    SELECT trkorr, as4user FROM e070
+      WHERE as4user <> ' '
+      ORDER BY trkorr DESCENDING
+      INTO (@lv_trkorr, @lv_user)
+      UP TO 1 ROWS.
+    ENDSELECT.
+    IF sy-subrc <> 0.
+      cl_abap_unit_assert=>skip( 'No transport in this system' ).
+    ENDIF.
+    SELECT COUNT(*) FROM e070 WHERE trkorr = @c_missing_task INTO @lv_count.
+    IF lv_count > 0.
+      cl_abap_unit_assert=>skip( 'Test task number exists in this system' ).
+    ENDIF.
+
+    INSERT VALUE #( item-obj_type = 'CLAS' item-obj_name = 'CL_ABAP_TYPEDESCR'
+                    file-path = '/src/' file-filename = 'cl_abap_typedescr.clas.abap' ) INTO TABLE ls_files-local.
+    INSERT VALUE #( path = '/src/' filename = 'zcl_cts_int_remote_a.clas.abap' ) INTO TABLE ls_files-remote.
+    INSERT VALUE #( path = '/src/' filename = 'ztest_cts_int_b.prog.abap' ) INTO TABLE ls_files-remote.
+    INSERT VALUE #( path = '/src/' filename = 'ztest_cts_int_c.prog.xml' ) INTO TABLE ls_files-remote.
+    INSERT VALUE #( path = '/src/' ) INTO TABLE ls_files-remote.
+
+    INSERT VALUE #( obj_type = 'CLAS' obj_name = 'ZCL_CTS_INT_REMOTE_A' trkorr = lv_trkorr ) INTO TABLE lt_transports.
+    INSERT VALUE #( obj_type = 'CLAS' obj_name = 'ZCL_CTS_INT_OTHER' trkorr = lv_trkorr ) INTO TABLE lt_transports.
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZTEST_CTS_INT_B' trkorr = c_missing_task ) INTO TABLE lt_transports.
+    INSERT VALUE #( obj_type = 'PROG' obj_name = 'ZTEST_CTS_INT_OTHER' ) INTO TABLE lt_transports.
+
+    DATA(lt_changed_by) = zcl_abapgit_cts_integration=>find_changed_by( ii_repo       = NEW ltd_repo( '$ZTEST_CTS' )
+                                                                       it_files      = ls_files
+                                                                       it_transports = lt_transports ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_changed_by )
+                                        exp = 4 ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lt_changed_by[ item-obj_type = 'CLAS' item-obj_name = 'ZCL_CTS_INT_REMOTE_A' ]-name
+      exp = lv_user ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lt_changed_by[ item-obj_type = 'PROG' item-obj_name = 'ZTEST_CTS_INT_B' ]-name
+      exp = zcl_abapgit_objects_super=>c_user_unknown ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lt_changed_by[ item-obj_type = 'PROG' item-obj_name = 'ZTEST_CTS_INT_C' ]-name
+      exp = zcl_abapgit_objects_super=>c_user_unknown ).
+
+    " Without transports every remote file is unknown
+    CLEAR lt_transports.
+    lt_changed_by = zcl_abapgit_cts_integration=>find_changed_by( ii_repo       = NEW ltd_repo( '$ZTEST_CTS' )
+                                                                 it_files      = ls_files
+                                                                 it_transports = lt_transports ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lt_changed_by[ item-obj_type = 'CLAS' item-obj_name = 'ZCL_CTS_INT_REMOTE_A' ]-name
+      exp = zcl_abapgit_objects_super=>c_user_unknown ).
+  ENDMETHOD.
+
+
+  METHOD transportable_transports.
+    TYPES:
+      BEGIN OF ty_candidate,
+        obj_type TYPE e071-object,
+        obj_name TYPE e071-obj_name,
+        cnt      TYPE i,
+      END OF ty_candidate.
+    DATA ls_multiple TYPE ty_candidate.
+    DATA ls_single TYPE ty_candidate.
+    DATA lt_items TYPE zif_abapgit_definitions=>ty_items_tt.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_cts_integration=>get_transportable_transports( lt_items ) ).
+
+    " Same selection as the method under test, limited to classes
+    SELECT b~object AS obj_type, b~obj_name, COUNT( DISTINCT a~trkorr ) AS cnt
+      FROM e070 AS a INNER JOIN e071 AS b ON a~trkorr = b~trkorr
+      WHERE ( a~trstatus = 'D' OR a~trstatus = 'L' )
+        AND a~trfunction <> 'G'
+        AND NOT ( a~trfunction = 'F' AND ( a~tarsystem = ' ' OR a~tarsystem = 'SAP' ) )
+        AND b~pgmid  = 'R3TR'
+        AND b~object = 'CLAS'
+      GROUP BY b~object, b~obj_name
+      HAVING COUNT( DISTINCT a~trkorr ) > 1
+      ORDER BY b~obj_name
+      INTO CORRESPONDING FIELDS OF @ls_multiple
+      UP TO 1 ROWS.
+    ENDSELECT.
+    SELECT b~object AS obj_type, b~obj_name, COUNT( DISTINCT a~trkorr ) AS cnt
+      FROM e070 AS a INNER JOIN e071 AS b ON a~trkorr = b~trkorr
+      WHERE ( a~trstatus = 'D' OR a~trstatus = 'L' )
+        AND a~trfunction <> 'G'
+        AND NOT ( a~trfunction = 'F' AND ( a~tarsystem = ' ' OR a~tarsystem = 'SAP' ) )
+        AND b~pgmid  = 'R3TR'
+        AND b~object = 'CLAS'
+      GROUP BY b~object, b~obj_name
+      HAVING COUNT( DISTINCT a~trkorr ) = 1
+      ORDER BY b~obj_name
+      INTO CORRESPONDING FIELDS OF @ls_single
+      UP TO 1 ROWS.
+    ENDSELECT.
+    IF ls_multiple IS INITIAL OR ls_single IS INITIAL.
+      cl_abap_unit_assert=>skip( 'No suitable modifiable transports in this system' ).
+    ENDIF.
+
+    INSERT VALUE #( obj_type = 'CLAS' obj_name = ls_multiple-obj_name ) INTO TABLE lt_items.
+    INSERT VALUE #( obj_type = 'CLAS' obj_name = ls_single-obj_name ) INTO TABLE lt_items.
+    INSERT VALUE #( obj_type = 'CLAS' obj_name = 'ZCL_CTS_INT_NOT_TRANSPORTED' ) INTO TABLE lt_items.
+    INSERT VALUE #( obj_type = 'CLAS' ) INTO TABLE lt_items.
+
+    DATA(lt_transports) = zcl_abapgit_cts_integration=>get_transportable_transports( lt_items ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_transports )
+                                        exp = 2 ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lt_transports[ obj_type = 'CLAS' obj_name = ls_multiple-obj_name ]-trkorr
+      exp = zif_abapgit_definitions=>c_multiple_transports ).
+    cl_abap_unit_assert=>assert_differs(
+      act = lt_transports[ obj_type = 'CLAS' obj_name = ls_single-obj_name ]-trkorr
+      exp = zif_abapgit_definitions=>c_multiple_transports ).
+    cl_abap_unit_assert=>assert_not_initial( lt_transports[ obj_type = 'CLAS' obj_name = ls_single-obj_name ]-trkorr ).
+  ENDMETHOD.
+
+ENDCLASS.

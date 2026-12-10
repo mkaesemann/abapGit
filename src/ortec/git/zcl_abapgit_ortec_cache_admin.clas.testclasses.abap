@@ -115,6 +115,26 @@ CLASS ltcl_cache_admin DEFINITION
       FOR TESTING
       RAISING cx_static_check.
 
+    "! A held repository admin lock (non-cumulative mode X) makes clear_repo
+    "! refuse before deleting anything.
+    METHODS clear_repo_admin_locked
+      FOR TESTING
+      RAISING cx_static_check.
+
+    "! Purge removes the oldest Smart Form cache rows in batches until the
+    "! row limit holds; a second purge below the limit deletes nothing.
+    "! Test rows use the oldest possible LAST_USED_AT, so only they are purged.
+    METHODS purge_ssfo_removes_oldest
+      FOR TESTING
+      RAISING cx_static_check.
+
+    "! clear_serialization_cache wipes both application-wide caches. The test
+    "! snapshots the existing rows and restores them afterwards; it is skipped
+    "! when the live caches are too large to snapshot cheaply.
+    METHODS clear_serial_cache_all
+      FOR TESTING
+      RAISING cx_static_check.
+
 ENDCLASS.
 
 
@@ -173,6 +193,9 @@ CLASS ltcl_cache_admin IMPLEMENTATION.
     DELETE FROM zaog_repo_state
       WHERE repo_key = c_repo
          OR repo_key = c_other_repo.
+
+    DELETE FROM zaog_ssfo_cache
+      WHERE formname LIKE 'ZAOGT_SSFO_%'.
 
     COMMIT WORK AND WAIT.
 
@@ -1188,6 +1211,160 @@ CLASS ltcl_cache_admin IMPLEMENTATION.
       act = lv_cover_count
       exp = 1
       msg = 'A blocked clear_repo must not have deleted the coverage row' ).
+
+  ENDMETHOD.
+
+
+  METHOD clear_repo_admin_locked.
+
+    DATA lv_session_id TYPE zaog_fetch_sess-session_id.
+    DATA lx_caught TYPE REF TO zcx_abapgit_ortec_git.
+
+    seed_repo( iv_repo_key = c_repo ).
+
+    lv_session_id = c_repo.
+    CALL FUNCTION 'ENQUEUE_EZAOG_REPO_LOCK'
+      EXPORTING
+        mode_zaog_fetch_sess = 'X'
+        session_id           = lv_session_id
+      EXCEPTIONS
+        OTHERS               = 1.
+    cl_abap_unit_assert=>assert_subrc( msg = 'Test lock could not be set' ).
+
+    TRY.
+        zcl_abapgit_ortec_cache_admin=>clear_repo( c_repo ).
+      CATCH zcx_abapgit_ortec_git INTO lx_caught.
+    ENDTRY.
+
+    CALL FUNCTION 'DEQUEUE_EZAOG_REPO_LOCK'
+      EXPORTING
+        mode_zaog_fetch_sess = 'X'
+        session_id           = lv_session_id.
+
+    cl_abap_unit_assert=>assert_bound(
+      act = lx_caught
+      msg = 'clear_repo must raise while the admin lock is held' ).
+    cl_abap_unit_assert=>assert_char_cp(
+      act = lx_caught->get_text( )
+      exp = '*locked by a concurrent operation*' ).
+
+    SELECT COUNT(*) FROM zaog_repo_state
+      WHERE repo_key = @c_repo
+      INTO @DATA(lv_state_count).
+    cl_abap_unit_assert=>assert_differs(
+      act = lv_state_count
+      exp = 0
+      msg = 'A locked clear_repo must not delete repository state' ).
+
+  ENDMETHOD.
+
+
+  METHOD purge_ssfo_removes_oldest.
+
+    CONSTANTS lc_test_rows TYPE i VALUE 5001.
+    DATA lt_rows TYPE STANDARD TABLE OF zaog_ssfo_cache WITH EMPTY KEY.
+    DATA ls_row TYPE zaog_ssfo_cache.
+    DATA lv_deleted TYPE i.
+
+    SELECT COUNT(*) FROM zaog_ssfo_cache
+      WHERE formname NOT LIKE 'ZAOGT_SSFO_%'
+      INTO @DATA(lv_real_before).
+
+    DO lc_test_rows TIMES.
+      CLEAR ls_row.
+      ls_row-formname     = |ZAOGT_SSFO_{ sy-index WIDTH = 5 ALIGN = RIGHT PAD = '0' }|.
+      ls_row-payload_size = 1.
+      APPEND ls_row TO lt_rows.
+    ENDDO.
+    INSERT zaog_ssfo_cache FROM TABLE @lt_rows.
+    COMMIT WORK AND WAIT.
+
+    TRY.
+        lv_deleted = zcl_abapgit_ortec_cache_admin=>purge_ssfo_cache( ).
+
+        SELECT COUNT(*) FROM zaog_ssfo_cache
+          WHERE formname NOT LIKE 'ZAOGT_SSFO_%'
+          INTO @DATA(lv_real_after).
+        SELECT COUNT(*) FROM zaog_ssfo_cache
+          WHERE formname LIKE 'ZAOGT_SSFO_%'
+          INTO @DATA(lv_test_after).
+
+        cl_abap_unit_assert=>assert_number_between(
+          lower  = 500
+          upper  = 5000
+          number = lv_deleted
+          msg    = 'Purge must delete whole batches of the oldest rows' ).
+        cl_abap_unit_assert=>assert_equals(
+          act = lv_test_after
+          exp = lc_test_rows - lv_deleted
+          msg = 'Only the oldest (test) rows may be purged' ).
+        cl_abap_unit_assert=>assert_equals(
+          act = lv_real_after
+          exp = lv_real_before
+          msg = 'Newer cache rows must survive the purge' ).
+
+        " Now below the row limit: nothing more to purge
+        cl_abap_unit_assert=>assert_equals(
+          act = zcl_abapgit_ortec_cache_admin=>purge_ssfo_cache( )
+          exp = 0 ).
+
+      CLEANUP.
+        DELETE FROM zaog_ssfo_cache WHERE formname LIKE 'ZAOGT_SSFO_%'.
+        COMMIT WORK AND WAIT.
+    ENDTRY.
+
+    DELETE FROM zaog_ssfo_cache WHERE formname LIKE 'ZAOGT_SSFO_%'.
+    COMMIT WORK AND WAIT.
+
+  ENDMETHOD.
+
+
+  METHOD clear_serial_cache_all.
+
+    CONSTANTS lc_max_snapshot TYPE i VALUE 100.
+    DATA lt_fdt_backup TYPE STANDARD TABLE OF zaog_fdt_cache WITH EMPTY KEY.
+    DATA lt_ssfo_backup TYPE STANDARD TABLE OF zaog_ssfo_cache WITH EMPTY KEY.
+    DATA ls_fdt TYPE zaog_fdt_cache.
+    DATA ls_ssfo TYPE zaog_ssfo_cache.
+    DATA lv_deleted TYPE i.
+
+    SELECT COUNT(*) FROM zaog_fdt_cache INTO @DATA(lv_fdt_count).
+    SELECT COUNT(*) FROM zaog_ssfo_cache INTO @DATA(lv_ssfo_count).
+    IF lv_fdt_count + lv_ssfo_count > lc_max_snapshot.
+      cl_abap_unit_assert=>skip( 'Live serialization caches too large to snapshot' ).
+    ENDIF.
+
+    SELECT * FROM zaog_fdt_cache INTO TABLE @lt_fdt_backup.
+    SELECT * FROM zaog_ssfo_cache INTO TABLE @lt_ssfo_backup.
+
+    ls_fdt-application_id = 'ZAOGT_FDT_APP'.
+    ls_fdt-signature      = c_context_hash.
+    INSERT zaog_fdt_cache FROM @ls_fdt.
+    ls_ssfo-formname = 'ZAOGT_SSFO_CLEAR'.
+    INSERT zaog_ssfo_cache FROM @ls_ssfo.
+    COMMIT WORK AND WAIT.
+
+    TRY.
+        lv_deleted = zcl_abapgit_ortec_cache_admin=>clear_serialization_cache( ).
+
+        SELECT COUNT(*) FROM zaog_fdt_cache INTO @DATA(lv_fdt_after).
+        SELECT COUNT(*) FROM zaog_ssfo_cache INTO @DATA(lv_ssfo_after).
+      CLEANUP.
+        INSERT zaog_fdt_cache FROM TABLE @lt_fdt_backup ACCEPTING DUPLICATE KEYS.
+        INSERT zaog_ssfo_cache FROM TABLE @lt_ssfo_backup ACCEPTING DUPLICATE KEYS.
+        COMMIT WORK AND WAIT.
+    ENDTRY.
+
+    " Restore the live cache content
+    INSERT zaog_fdt_cache FROM TABLE @lt_fdt_backup ACCEPTING DUPLICATE KEYS.
+    INSERT zaog_ssfo_cache FROM TABLE @lt_ssfo_backup ACCEPTING DUPLICATE KEYS.
+    COMMIT WORK AND WAIT.
+
+    cl_abap_unit_assert=>assert_equals(
+      act = lv_deleted
+      exp = lines( lt_fdt_backup ) + lines( lt_ssfo_backup ) + 2 ).
+    cl_abap_unit_assert=>assert_equals( act = lv_fdt_after exp = 0 ).
+    cl_abap_unit_assert=>assert_equals( act = lv_ssfo_after exp = 0 ).
 
   ENDMETHOD.
 ENDCLASS.
