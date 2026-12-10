@@ -25,14 +25,17 @@ ENDCLASS.
 
 "! Tests for {@link ZCL_ABAPGIT_ORTEC_PACK_DEC}.
 "! Verifies the full decode_and_persist and crash-resume flow.
-"! All data is isolated by MC_REPO. Tests access real DB tables
-"! (no SQL test doubles needed; cleanup is done in setup/teardown).
+"! All DB access goes to ABAP SQL test doubles of the ZAOG git tables,
+"! never to the live DB; the doubles are cleared before every test.
 CLASS ltcl_pack_decoder DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
-    "! Repo key used to isolate all test DB writes
+    "! Repo key of all test rows
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOG_TEST_PD'.
     "! Fixed pack ID used when simulating a crashed session
     CONSTANTS mc_pack TYPE c LENGTH 32 VALUE 'TESTPACK00000000000000000000001A'.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
     "! decode_and_persist with pre-decoded objects: verifies fast path writes
@@ -74,20 +77,32 @@ CLASS ltcl_pack_decoder DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHOR
     METHODS partial_recovery_resumes FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_pack_decoder IMPLEMENTATION.
-  METHOD setup.
-    DELETE FROM zaog_obj_store  WHERE repo_key = mc_repo.
-    DELETE FROM zaog_pack_meta  WHERE repo_key = mc_repo.
-    DELETE FROM zaog_pack_idx   WHERE repo_key = mc_repo.
-    DELETE FROM zaog_fetch_sess WHERE repo_key = mc_repo.
-    DELETE FROM zaog_raw_pack   WHERE repo_key = mc_repo.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' ) ) ).
   ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+  METHOD setup.
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+  ENDMETHOD.
+
   METHOD teardown.
-    DELETE FROM zaog_obj_store  WHERE repo_key = mc_repo.
-    DELETE FROM zaog_pack_meta  WHERE repo_key = mc_repo.
-    DELETE FROM zaog_pack_idx   WHERE repo_key = mc_repo.
-    DELETE FROM zaog_fetch_sess WHERE repo_key = mc_repo.
-    DELETE FROM zaog_raw_pack   WHERE repo_key = mc_repo.
-    ROLLBACK WORK.
+    " releases a repo enqueue lock (scope 2) a failed test may still hold
+    ROLLBACK WORK. "#EC CI_ROLLBACK
   ENDMETHOD.
 
   METHOD decode_populates_all.
@@ -778,9 +793,12 @@ CLASS ltcl_pack_dec_cov DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHOR
 
     DATA mv_avoid_timeout TYPE abap_bool.
 
+    "! ABAP SQL test doubles of the ZAOG git tables: no test reads or writes live rows
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
-    METHODS cleanup.
     "! Resets the decoder's test seams to their production defaults
     METHODS reset_seams.
     "! Appends one pack entry: object header, optional prefix (delta base), zlib stream, Adler-32.
@@ -874,17 +892,37 @@ ENDCLASS.
 
 CLASS ltcl_pack_dec_cov IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
     mv_avoid_timeout = zcl_abapgit_ortec_git_switch=>is_avoid_timeout_active( ).
     reset_seams( ).
-    cleanup( ).
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+    zcl_abapgit_ortec_pack_dec=>release_repo_lock( CONV #( mc_repo ) ).
   ENDMETHOD.
 
   METHOD teardown.
     ROLLBACK WORK. "#EC CI_ROLLBACK
     reset_seams( ).
     zcl_abapgit_ortec_git_switch=>set_avoid_timeout_active( mv_avoid_timeout ).
-    cleanup( ).
+    zcl_abapgit_ortec_pack_dec=>release_repo_lock( CONV #( mc_repo ) ).
   ENDMETHOD.
 
   METHOD reset_seams.
@@ -893,16 +931,6 @@ CLASS ltcl_pack_dec_cov IMPLEMENTATION.
     zcl_abapgit_ortec_pack_dec=>gv_redispatch_interval_s  = zcl_abapgit_ortec_pack_dec=>c_redispatch_interval.
     zcl_abapgit_ortec_pack_dec=>gv_test_fail_uuid         = abap_false.
     zcl_abapgit_ortec_pack_dec=>gv_test_fail_store_idx    = abap_false.
-  ENDMETHOD.
-
-  METHOD cleanup.
-    DELETE FROM zaog_obj_store  WHERE repo_key = mc_repo.
-    DELETE FROM zaog_pack_meta  WHERE repo_key = mc_repo.
-    DELETE FROM zaog_pack_idx   WHERE repo_key = mc_repo.
-    DELETE FROM zaog_fetch_sess WHERE repo_key = mc_repo.
-    DELETE FROM zaog_raw_pack   WHERE repo_key = mc_repo.
-    COMMIT WORK.
-    zcl_abapgit_ortec_pack_dec=>release_repo_lock( CONV #( mc_repo ) ).
   ENDMETHOD.
 
   METHOD add_entry.
