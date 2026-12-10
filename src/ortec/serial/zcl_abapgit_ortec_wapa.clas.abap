@@ -781,47 +781,55 @@ CLASS zcl_abapgit_ortec_wapa IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
 
-    LOOP AT lt_buffers ASSIGNING <ls_buffer>.
-      CASE <ls_buffer>-objtype.
-        WHEN so2_objtype_page.
-          CLEAR ls_content.
-          ls_content-pagekey = <ls_buffer>-pagekey.
-          IMPORT content    TO ls_content-content
-                 xml_source TO ls_content-xml_source
-                 FROM DATA BUFFER <ls_buffer>-buffer
-                 ACCEPTING PADDING
-                 IGNORING CONVERSION ERRORS.
-          IF sy-subrc <> 0.
-            zcx_abapgit_exception=>raise(
-              |WAPA raw prefetch: decode failed for { <ls_buffer>-pagekey }/PAGE| ).
-          ENDIF.
-          INSERT ls_content INTO TABLE et_content.
+    TRY.
+        LOOP AT lt_buffers ASSIGNING <ls_buffer>.
+          CASE <ls_buffer>-objtype.
+            WHEN so2_objtype_page.
+              CLEAR ls_content.
+              ls_content-pagekey = <ls_buffer>-pagekey.
+              IMPORT content    TO ls_content-content
+                     xml_source TO ls_content-xml_source
+                     FROM DATA BUFFER <ls_buffer>-buffer
+                     ACCEPTING PADDING
+                     IGNORING CONVERSION ERRORS.
+              IF sy-subrc <> 0.
+                zcx_abapgit_exception=>raise(
+                  |WAPA raw prefetch: decode failed for { <ls_buffer>-pagekey }/PAGE| ).
+              ENDIF.
+              INSERT ls_content INTO TABLE et_content.
 
-        WHEN so2_objtype_evhndl.
-          CLEAR ls_evhandler.
-          ls_evhandler-pagekey = <ls_buffer>-pagekey.
-          IMPORT evhandler TO ls_evhandler-evhandler
-                 FROM DATA BUFFER <ls_buffer>-buffer
-                 ACCEPTING PADDING
-                 IGNORING CONVERSION ERRORS.
-          " no subrc check - the reference path (ADD_FULL_PAGE_DETAILS)
-          " does not check it either; an empty result is tolerated there.
-          INSERT ls_evhandler INTO TABLE et_evhandler.
+            WHEN so2_objtype_evhndl.
+              CLEAR ls_evhandler.
+              ls_evhandler-pagekey = <ls_buffer>-pagekey.
+              IMPORT evhandler TO ls_evhandler-evhandler
+                     FROM DATA BUFFER <ls_buffer>-buffer
+                     ACCEPTING PADDING
+                     IGNORING CONVERSION ERRORS.
+              " no subrc check - the reference path (ADD_FULL_PAGE_DETAILS)
+              " does not check it either; an empty result is tolerated there.
+              INSERT ls_evhandler INTO TABLE et_evhandler.
 
-        WHEN so2_objtype_types.
-          CLEAR ls_typesource.
-          ls_typesource-pagekey = <ls_buffer>-pagekey.
-          IMPORT typesource TO ls_typesource-typesource
-                 FROM DATA BUFFER <ls_buffer>-buffer
-                 ACCEPTING PADDING
-                 IGNORING CONVERSION ERRORS.
-          " no subrc check - matches the reference path exactly.
-          INSERT ls_typesource INTO TABLE et_typesource.
+            WHEN so2_objtype_types.
+              CLEAR ls_typesource.
+              ls_typesource-pagekey = <ls_buffer>-pagekey.
+              IMPORT typesource TO ls_typesource-typesource
+                     FROM DATA BUFFER <ls_buffer>-buffer
+                     ACCEPTING PADDING
+                     IGNORING CONVERSION ERRORS.
+              " no subrc check - matches the reference path exactly.
+              INSERT ls_typesource INTO TABLE et_typesource.
 
-        WHEN OTHERS.
-          zcx_abapgit_exception=>raise( |WAPA raw prefetch: unexpected OBJTYPE { <ls_buffer>-objtype }| ).
-      ENDCASE.
-    ENDLOOP.
+            WHEN OTHERS.
+              zcx_abapgit_exception=>raise( |WAPA raw prefetch: unexpected OBJTYPE { <ls_buffer>-objtype }| ).
+          ENDCASE.
+        ENDLOOP.
+      CATCH cx_sy_import_format_error cx_sy_import_mismatch_error INTO DATA(lx_import).
+        " A corrupt or incompatible cluster buffer must not dump: report it
+        " like any other anomaly so the caller falls back to the reference path
+        zcx_abapgit_exception=>raise(
+          iv_text     = |WAPA raw prefetch: decode failed for { <ls_buffer>-pagekey }: { lx_import->get_text( ) }|
+          ix_previous = lx_import ).
+    ENDTRY.
 
     " Every REQUESTED key must end up with a (possibly empty, for the
     " optional EVHNDL/TYPES sub-keys) map entry - a requested PAGE-content
@@ -949,12 +957,58 @@ CLASS zcl_abapgit_ortec_wapa IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    LOOP AT ct_rows ASSIGNING <ls_row> USING KEY by_page
-      WHERE pagekey = iv_pagekey.
-      IF lv_objtype IS INITIAL.
-        lv_objtype = <ls_row>-objtype.
-      ENDIF.
-      IF <ls_row>-objtype <> lv_objtype.
+    TRY.
+        LOOP AT ct_rows ASSIGNING <ls_row> USING KEY by_page
+          WHERE pagekey = iv_pagekey.
+          IF lv_objtype IS INITIAL.
+            lv_objtype = <ls_row>-objtype.
+          ENDIF.
+          IF <ls_row>-objtype <> lv_objtype.
+            CONCATENATE LINES OF lt_fragments INTO lv_buffer IN BYTE MODE.
+            CASE lv_objtype.
+              WHEN so2_objtype_page.
+                es_content-pagekey = iv_pagekey.
+                IMPORT content TO es_content-content
+                       xml_source TO es_content-xml_source
+                       FROM DATA BUFFER lv_buffer
+                       ACCEPTING PADDING
+                       IGNORING CONVERSION ERRORS.
+                IF sy-subrc <> 0.
+                  zcx_abapgit_exception=>raise( |WAPA raw prefetch: decode failed for { iv_pagekey }/PAGE| ).
+                ENDIF.
+              WHEN so2_objtype_evhndl.
+                es_evhandler-pagekey = iv_pagekey.
+                IMPORT evhandler TO es_evhandler-evhandler
+                       FROM DATA BUFFER lv_buffer
+                       ACCEPTING PADDING
+                       IGNORING CONVERSION ERRORS.
+              WHEN so2_objtype_types.
+                es_typesource-pagekey = iv_pagekey.
+                IMPORT typesource TO es_typesource-typesource
+                       FROM DATA BUFFER lv_buffer
+                       ACCEPTING PADDING
+                       IGNORING CONVERSION ERRORS.
+            ENDCASE.
+            FREE: lt_fragments, lv_buffer.
+            CLEAR lv_expected_srtf2.
+            lv_objtype = <ls_row>-objtype.
+          ENDIF.
+
+          IF <ls_row>-srtf2 <> lv_expected_srtf2
+            OR <ls_row>-clustr < 0 OR <ls_row>-clustr > xstrlen( <ls_row>-clustd ).
+            zcx_abapgit_exception=>raise( |WAPA raw prefetch: malformed row for { iv_pagekey }/{ <ls_row>-objtype }| ).
+          ENDIF.
+          lv_expected_srtf2 = lv_expected_srtf2 + 1.
+          IF <ls_row>-clustr > 0.
+            lv_fragment = <ls_row>-clustd(<ls_row>-clustr).
+            APPEND lv_fragment TO lt_fragments.
+          ENDIF.
+          DELETE TABLE ct_rows FROM <ls_row>.
+        ENDLOOP.
+
+        IF lv_objtype IS INITIAL.
+          zcx_abapgit_exception=>raise( |WAPA raw prefetch: no rows for { iv_pagekey }| ).
+        ENDIF.
         CONCATENATE LINES OF lt_fragments INTO lv_buffer IN BYTE MODE.
         CASE lv_objtype.
           WHEN so2_objtype_page.
@@ -980,51 +1034,13 @@ CLASS zcl_abapgit_ortec_wapa IMPLEMENTATION.
                    ACCEPTING PADDING
                    IGNORING CONVERSION ERRORS.
         ENDCASE.
-        FREE: lt_fragments, lv_buffer.
-        CLEAR lv_expected_srtf2.
-        lv_objtype = <ls_row>-objtype.
-      ENDIF.
-
-      IF <ls_row>-srtf2 <> lv_expected_srtf2
-        OR <ls_row>-clustr < 0 OR <ls_row>-clustr > xstrlen( <ls_row>-clustd ).
-        zcx_abapgit_exception=>raise( |WAPA raw prefetch: malformed row for { iv_pagekey }/{ <ls_row>-objtype }| ).
-      ENDIF.
-      lv_expected_srtf2 = lv_expected_srtf2 + 1.
-      IF <ls_row>-clustr > 0.
-        lv_fragment = <ls_row>-clustd(<ls_row>-clustr).
-        APPEND lv_fragment TO lt_fragments.
-      ENDIF.
-      DELETE TABLE ct_rows FROM <ls_row>.
-    ENDLOOP.
-
-    IF lv_objtype IS INITIAL.
-      zcx_abapgit_exception=>raise( |WAPA raw prefetch: no rows for { iv_pagekey }| ).
-    ENDIF.
-    CONCATENATE LINES OF lt_fragments INTO lv_buffer IN BYTE MODE.
-    CASE lv_objtype.
-      WHEN so2_objtype_page.
-        es_content-pagekey = iv_pagekey.
-        IMPORT content TO es_content-content
-               xml_source TO es_content-xml_source
-               FROM DATA BUFFER lv_buffer
-               ACCEPTING PADDING
-               IGNORING CONVERSION ERRORS.
-        IF sy-subrc <> 0.
-          zcx_abapgit_exception=>raise( |WAPA raw prefetch: decode failed for { iv_pagekey }/PAGE| ).
-        ENDIF.
-      WHEN so2_objtype_evhndl.
-        es_evhandler-pagekey = iv_pagekey.
-        IMPORT evhandler TO es_evhandler-evhandler
-               FROM DATA BUFFER lv_buffer
-               ACCEPTING PADDING
-               IGNORING CONVERSION ERRORS.
-      WHEN so2_objtype_types.
-        es_typesource-pagekey = iv_pagekey.
-        IMPORT typesource TO es_typesource-typesource
-               FROM DATA BUFFER lv_buffer
-               ACCEPTING PADDING
-               IGNORING CONVERSION ERRORS.
-    ENDCASE.
+      CATCH cx_sy_import_format_error cx_sy_import_mismatch_error INTO DATA(lx_import).
+        " A corrupt or incompatible cluster buffer must not dump: report it
+        " like any other anomaly so the caller falls back to the reference path
+        zcx_abapgit_exception=>raise(
+          iv_text     = |WAPA raw prefetch: decode failed for { iv_pagekey }: { lx_import->get_text( ) }|
+          ix_previous = lx_import ).
+    ENDTRY.
 
     IF es_content-pagekey IS INITIAL.
       zcx_abapgit_exception=>raise( |WAPA raw prefetch: no decoded content for { iv_pagekey }| ).

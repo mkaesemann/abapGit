@@ -639,6 +639,9 @@ CLASS ltcl_wapa IMPLEMENTATION.
     DATA lt_content    TYPE zcl_abapgit_ortec_wapa=>ty_raw_content_tt.
     DATA lt_evhandler  TYPE zcl_abapgit_ortec_wapa=>ty_raw_evhandler_tt.
     DATA lt_typesource TYPE zcl_abapgit_ortec_wapa=>ty_raw_typesource_tt.
+    DATA lv_wrong_content TYPE i VALUE 42.
+    DATA lv_xml_source    TYPE xstring.
+    DATA lv_buffer        TYPE xstring.
 
     INSERT VALUE #( pagekey = 'PAGE1' ) INTO TABLE lt_keys.
     " CLUSTR claims 5 valid bytes but CLUSTD only has 1
@@ -655,6 +658,29 @@ CLASS ltcl_wapa IMPLEMENTATION.
             et_typesource = lt_typesource ).
         cl_abap_unit_assert=>fail( 'expected ZCX_ABAPGIT_EXCEPTION for malformed CLUSTR' ).
       CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+
+    " Well-formed rows whose cluster holds CONTENT with an incompatible type:
+    " the IMPORT mismatch must surface as ZCX_ABAPGIT_EXCEPTION, not as a dump
+    EXPORT content    = lv_wrong_content
+           xml_source = lv_xml_source
+           TO DATA BUFFER lv_buffer.
+    lt_rows = split_buffer( iv_pagekey = 'PAGE1' iv_objtype = so2_objtype_page iv_buffer = lv_buffer ).
+
+    TRY.
+        zcl_abapgit_ortec_wapa=>assemble_and_decode(
+          EXPORTING
+            it_keys       = lt_keys
+            it_rows       = lt_rows
+          IMPORTING
+            et_content    = lt_content
+            et_evhandler  = lt_evhandler
+            et_typesource = lt_typesource ).
+        cl_abap_unit_assert=>fail( 'expected ZCX_ABAPGIT_EXCEPTION for an incompatible cluster' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true(
+          act = xsdbool( lx_error->previous IS INSTANCE OF cx_sy_import_mismatch_error )
+          msg = 'IMPORT mismatch is the previous exception' ).
     ENDTRY.
   ENDMETHOD.
 
@@ -1260,6 +1286,9 @@ CLASS ltcl_wapa IMPLEMENTATION.
     DATA ls_typesource TYPE zcl_abapgit_ortec_wapa=>ty_raw_typesource.
     DATA lv_bytes      TYPE int8.
     DATA lt_rows       TYPE zcl_abapgit_ortec_wapa=>ty_raw_row_tt.
+    DATA lv_wrong_content TYPE i VALUE 42.
+    DATA lv_xml_source    TYPE xstring.
+    DATA lv_buffer        TYPE xstring.
 
     INSERT VALUE #( pagekey = 'PAGE1' ) INTO TABLE lt_keys.
     " sequence starts at 1 instead of 0
@@ -1279,6 +1308,32 @@ CLASS ltcl_wapa IMPLEMENTATION.
             ct_rows           = lt_rows ).
         cl_abap_unit_assert=>fail( 'expected ZCX_ABAPGIT_EXCEPTION for a malformed row' ).
       CATCH zcx_abapgit_exception ##NO_HANDLER.
+    ENDTRY.
+
+    " Well-formed rows, but the cluster holds CONTENT with an incompatible
+    " type: the IMPORT error must surface as ZCX_ABAPGIT_EXCEPTION, not as a dump
+    EXPORT content    = lv_wrong_content
+           xml_source = lv_xml_source
+           TO DATA BUFFER lv_buffer.
+    lt_rows = split_buffer( iv_pagekey = 'PAGE1' iv_objtype = so2_objtype_page iv_buffer = lv_buffer ).
+
+    TRY.
+        zcl_abapgit_ortec_wapa=>decode_raw_page(
+          EXPORTING
+            it_keys           = lt_keys
+            iv_pagekey        = 'PAGE1'
+          IMPORTING
+            es_content        = ls_content
+            es_evhandler      = ls_evhandler
+            es_typesource     = ls_typesource
+            ev_decoded_bytes  = lv_bytes
+          CHANGING
+            ct_rows           = lt_rows ).
+        cl_abap_unit_assert=>fail( 'expected ZCX_ABAPGIT_EXCEPTION for an incompatible cluster' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_true(
+          act = xsdbool( lx_error->previous IS INSTANCE OF cx_sy_import_mismatch_error )
+          msg = 'IMPORT mismatch is the previous exception' ).
     ENDTRY.
   ENDMETHOD.
 
