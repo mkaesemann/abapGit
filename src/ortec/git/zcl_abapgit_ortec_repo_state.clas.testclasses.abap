@@ -4,7 +4,11 @@ CLASS zcl_abapgit_ortec_repo_state DEFINITION LOCAL FRIENDS ltcl_repo_state_faul
 CLASS ltcl_repo_state DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_url TYPE string VALUE 'https://test.example.com/repo.git'.
-    METHODS setup. METHODS teardown.
+    "! ABAP SQL test doubles: every read and write of the ZAOG tables goes to the doubles, never to the live DB
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+    METHODS setup.
     METHODS get_or_create_key        FOR TESTING RAISING cx_static_check.
     METHODS get_or_create_idempotent FOR TESTING RAISING cx_static_check.
     METHODS state_roundtrip          FOR TESTING RAISING cx_static_check.
@@ -16,22 +20,24 @@ CLASS ltcl_repo_state DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
     METHODS commits_union_repo_state FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 CLASS ltcl_repo_state IMPLEMENTATION.
-  METHOD setup.
-    DATA lv_key TYPE c LENGTH 12.
-    lv_key = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( mc_url ).
-    IF lv_key IS NOT INITIAL.
-      zcl_abapgit_ortec_repo_state=>clear_state( lv_key ).
-      DELETE FROM zaog_commit_hist WHERE repo_key = lv_key.
-    ENDIF.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' ) ) ).
   ENDMETHOD.
-  METHOD teardown.
-    DATA lv_key TYPE c LENGTH 12.
-    lv_key = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( mc_url ).
-    IF lv_key IS NOT INITIAL.
-      zcl_abapgit_ortec_repo_state=>clear_state( lv_key ).
-      DELETE FROM zaog_obj_store WHERE repo_key = lv_key.
-      DELETE FROM zaog_commit_hist WHERE repo_key = lv_key.
-    ENDIF. ROLLBACK WORK.
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+  METHOD setup.
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
   METHOD get_or_create_key.
     DATA lv_key TYPE c LENGTH 12.
@@ -217,9 +223,11 @@ CLASS ltcl_repo_full_snapshot DEFINITION
     CONSTANTS c_commit TYPE zif_abapgit_git_definitions=>ty_sha1
       VALUE 'dddddddddddddddddddddddddddddddddddddddd'.
 
+    "! ABAP SQL test doubles: every read and write of the ZAOG tables goes to the doubles, never to the live DB
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
-    METHODS cleanup.
 
     METHODS prepare_full_new_row
       FOR TESTING
@@ -234,28 +242,28 @@ ENDCLASS.
 
 CLASS ltcl_repo_full_snapshot IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' ) ) ).
+  ENDMETHOD.
+
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
+
   METHOD setup.
-    cleanup( ).
-  ENDMETHOD.
-
-
-  METHOD teardown.
-    cleanup( ).
-  ENDMETHOD.
-
-
-  METHOD cleanup.
-
-    ROLLBACK WORK.
-
-    DELETE FROM zaog_repo_state
-      WHERE repo_key = c_repo.
-
-    DELETE FROM zaog_commit_hist
-      WHERE repo_key = c_repo.
-
-    COMMIT WORK.
-
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
 
 
@@ -429,27 +437,36 @@ CLASS ltcl_repo_state_branches DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATI
     CONSTANTS c_commit_other TYPE zif_abapgit_git_definitions=>ty_sha1
       VALUE '2222222222222222222222222222222222222222'.
 
+    "! ABAP SQL test doubles: every read and write of the ZAOG tables goes to the doubles, never to the live DB
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
-    METHODS teardown.
-    METHODS cleanup.
     METHODS has_state_and_reset_fetch FOR TESTING RAISING cx_static_check.
     METHODS invalidate_tip_all_branches FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 
 CLASS ltcl_repo_state_branches IMPLEMENTATION.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    cleanup( ).
-  ENDMETHOD.
-
-  METHOD teardown.
-    cleanup( ).
-  ENDMETHOD.
-
-  METHOD cleanup.
-    ROLLBACK WORK.
-    DELETE FROM zaog_repo_state WHERE repo_key = c_repo.
-    DELETE FROM zaog_commit_hist WHERE repo_key = c_repo.
-    COMMIT WORK.
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
 
   METHOD has_state_and_reset_fetch.
@@ -522,9 +539,13 @@ CLASS ltcl_repo_state_faults DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION
     CONSTANTS c_commit TYPE zif_abapgit_git_definitions=>ty_sha1
       VALUE '3333333333333333333333333333333333333333'.
 
+    "! ABAP SQL test doubles: every read and write of the ZAOG tables goes to the doubles, never to the live DB
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
-    METHODS cleanup.
+    METHODS reset_seams.
     METHODS hash_fail_key_lookup FOR TESTING RAISING cx_static_check.
     METHODS hash_fail_update_blank_hash FOR TESTING RAISING cx_static_check.
     METHODS hash_fail_prepare_raises FOR TESTING RAISING cx_static_check.
@@ -533,20 +554,36 @@ CLASS ltcl_repo_state_faults DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION
 ENDCLASS.
 
 CLASS ltcl_repo_state_faults IMPLEMENTATION.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' )
+      ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' )
+      ( 'ZAOG_OBJ_PIDX' )
+      ( 'ZAOG_COMMIT_HIST' )
+      ( 'ZAOG_REPO_STATE' )
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_PACK_IDX' )
+      ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_FETCH_SESS' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    cleanup( ).
+    reset_seams( ).
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
 
   METHOD teardown.
-    cleanup( ).
+    reset_seams( ).
   ENDMETHOD.
 
-  METHOD cleanup.
+  METHOD reset_seams.
     zcl_abapgit_ortec_repo_state=>gv_test_fail_hash = abap_false.
     zcl_abapgit_ortec_repo_state=>gv_test_fail_modify = abap_false.
-    ROLLBACK WORK.
-    DELETE FROM zaog_repo_state WHERE repo_key = c_repo.
-    COMMIT WORK.
   ENDMETHOD.
 
   METHOD hash_fail_key_lookup.
