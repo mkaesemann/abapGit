@@ -4,6 +4,10 @@ CLASS zcl_abapgit_ortec_pack_store DEFINITION LOCAL FRIENDS ltcl_pack_store.
 CLASS ltcl_pack_store DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE zcl_abapgit_ortec_pack_store=>ty_repo_key VALUE 'ZAOGT_PSTORE'.
+    "! ABAP SQL test doubles: every read and write of the pack tables goes to the doubles, never to the live DB
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
     METHODS reset_seams.
@@ -22,17 +26,23 @@ CLASS ltcl_pack_store DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
 ENDCLASS.
 
 CLASS ltcl_pack_store IMPLEMENTATION.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_PACK_META' )
+      ( 'ZAOG_RAW_PACK' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
     reset_seams( ).
-    zcl_abapgit_ortec_pack_store=>cleanup_repo( mc_repo ).
-    COMMIT WORK.
+    gi_environment->clear_doubles( ).
   ENDMETHOD.
 
   METHOD teardown.
     reset_seams( ).
-    ROLLBACK WORK.
-    zcl_abapgit_ortec_pack_store=>cleanup_repo( mc_repo ).
-    COMMIT WORK.
   ENDMETHOD.
 
   METHOD reset_seams.
