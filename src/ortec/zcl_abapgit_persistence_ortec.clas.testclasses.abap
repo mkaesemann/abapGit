@@ -43,7 +43,7 @@ CLASS ltcl_user IMPLEMENTATION.
   METHOD teardown.
     " Delete test user settings
     zcl_abapgit_persistence_db=>get_instance( )->delete(
-      iv_type  = zcl_abapgit_persistence_db=>c_type_user
+      iv_type  = zcl_abapgit_persistence_ortec=>c_type_ortec
       iv_value = c_abap_user ).
     CALL FUNCTION 'DB_COMMIT'.
   ENDMETHOD.
