@@ -146,6 +146,10 @@ CLASS zcl_abapgit_diff_std IMPLEMENTATION.
         IF sy-subrc <> 0.
           EXIT.
         ENDIF.
+        " Only shift a change into unchanged context.
+        IF <ls_diff_end>-result <> zif_abapgit_definitions=>c_diff-unchanged.
+          EXIT.
+        ENDIF.
         CASE <ls_diff_begin>-result.
           WHEN zif_abapgit_definitions=>c_diff-insert.
             IF <ls_diff_begin>-new = <ls_diff_end>-new.
