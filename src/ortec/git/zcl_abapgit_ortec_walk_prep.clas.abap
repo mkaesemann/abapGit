@@ -45,6 +45,24 @@ CLASS zcl_abapgit_ortec_walk_prep DEFINITION
       IMPORTING iv_root_tree       TYPE zif_abapgit_git_definitions=>ty_sha1
                 it_objects         TYPE zif_abapgit_definitions=>ty_objects_tt
       RETURNING VALUE(rv_complete) TYPE abap_bool.
+
+    " Unit-test seams (set only by the local test class, initial/unbound in
+    " production): GV_TEST_FAIL_SQL simulates a failing metadata SELECT,
+    " GR_TEST_OBJECTS replaces the object-store read result to simulate an
+    " inconsistent store.
+    CLASS-DATA gv_test_fail_sql TYPE abap_bool.
+    CLASS-DATA gr_test_objects TYPE REF TO zif_abapgit_definitions=>ty_objects_tt.
+
+    CLASS-METHODS raise_if_test_fail_sql
+      RAISING cx_sy_open_sql_db.
+
+    "! ZCL_ABAPGIT_ORTEC_OBJ_STORE=>GET_OBJECTS (test seam)
+    CLASS-METHODS get_store_objects
+      IMPORTING iv_repo_key       TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
+                it_sha1s          TYPE zif_abapgit_git_definitions=>ty_sha1_tt
+                iv_bulk_fetch     TYPE abap_bool
+      RETURNING VALUE(rt_objects) TYPE zif_abapgit_definitions=>ty_objects_tt
+      RAISING   zcx_abapgit_ortec_git.
 ENDCLASS.
 
 
@@ -157,6 +175,7 @@ CLASS zcl_abapgit_ortec_walk_prep IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_if_test_fail_sql( ).
 
         " Database-side join with the bounded internal key table.
         "
@@ -242,19 +261,15 @@ CLASS zcl_abapgit_ortec_walk_prep IMPLEMENTATION.
 
     ENDLOOP.
 
-    IF lt_candidates IS INITIAL.
-
-      " This should be unreachable for valid nonnegative OBJ_SIZE values.
-      " Raise instead of returning without progress.
-      zcx_abapgit_ortec_git=>raise(
-        'Bulk blob reconstruction produced no candidate window' ).
-
-    ENDIF.
+    " LT_CANDIDATES is never initial here: LT_REQUESTED is not initial and
+    " its first entry either raises above or is appended (the oversized
+    " branch and the byte-budget EXIT both require a non-initial list
+    " before they can skip an entry).
 
     " The candidate list is limited both by key count and declared payload.
     " GET_OBJECTS may therefore load only the active reconstruction window.
     DATA(lt_objects) =
-      zcl_abapgit_ortec_obj_store=>get_objects(
+      get_store_objects(
         iv_repo_key   = iv_repo_key
         it_sha1s      = lt_candidates
         iv_bulk_fetch = abap_true ).
@@ -486,7 +501,7 @@ CLASS zcl_abapgit_ortec_walk_prep IMPLEMENTATION.
       ENDLOOP.
 
       IF lt_missing_frontier_sha1s IS NOT INITIAL.
-        DATA(lt_db_frontier_objs) = zcl_abapgit_ortec_obj_store=>get_objects(
+        DATA(lt_db_frontier_objs) = get_store_objects(
                                      iv_repo_key   = iv_repo_key
                                      it_sha1s      = lt_missing_frontier_sha1s
                                      iv_bulk_fetch = abap_false ).
@@ -536,6 +551,23 @@ CLASS zcl_abapgit_ortec_walk_prep IMPLEMENTATION.
     ENDWHILE.
 
     rt_tree_objects = lt_tree_objects.
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_sql.
+    IF gv_test_fail_sql = abap_true.
+      RAISE EXCEPTION TYPE cx_sy_open_sql_db.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD get_store_objects.
+    IF gr_test_objects IS BOUND.
+      rt_objects = gr_test_objects->*.
+      RETURN.
+    ENDIF.
+    rt_objects = zcl_abapgit_ortec_obj_store=>get_objects(
+                   iv_repo_key   = iv_repo_key
+                   it_sha1s      = it_sha1s
+                   iv_bulk_fetch = iv_bulk_fetch ).
   ENDMETHOD.
 ENDCLASS.
 

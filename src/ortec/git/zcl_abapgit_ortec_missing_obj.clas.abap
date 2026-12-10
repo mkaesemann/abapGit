@@ -66,6 +66,29 @@ CLASS zcl_abapgit_ortec_missing_obj DEFINITION
 
   PROTECTED SECTION.
   PRIVATE SECTION.
+    " Unit-test seams (set only by the local test class; unbound/initial in
+    " production): GR_TEST_ACTIVE replaces the ORTEC switch lookup,
+    " GV_TEST_REMOTE replaces the negotiated remote fetch by storing
+    " GT_TEST_FETCHED (or raising GX_TEST_FETCH_ERROR) and recording the
+    " requested SHA1s in GT_TEST_REQUESTED.
+    CLASS-DATA gr_test_active TYPE REF TO abap_bool.
+    CLASS-DATA gv_test_remote TYPE abap_bool.
+    CLASS-DATA gt_test_fetched TYPE zif_abapgit_definitions=>ty_objects_tt.
+    CLASS-DATA gx_test_fetch_error TYPE REF TO zcx_abapgit_ortec_git.
+    CLASS-DATA gt_test_requested TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    CLASS-DATA gv_test_fetch_calls TYPE i.
+
+    "! ZCL_ABAPGIT_ORTEC_GIT_SWITCH=>IS_ACTIVE_FOR_REPO (test seam)
+    CLASS-METHODS is_active
+      IMPORTING iv_url           TYPE string
+      RETURNING VALUE(rv_active) TYPE abap_bool.
+
+    "! ZCL_ABAPGIT_ORTEC_COLD_INIT=>MATERIALIZE_MISSING_BATCHES (test seam)
+    CLASS-METHODS materialize_missing
+      IMPORTING iv_url      TYPE string
+                iv_repo_key TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key
+                it_sha1s    TYPE zif_abapgit_git_definitions=>ty_sha1_tt
+      RAISING   zcx_abapgit_ortec_git.
 ENDCLASS.
 
 
@@ -88,7 +111,7 @@ CLASS zcl_abapgit_ortec_missing_obj IMPLEMENTATION.
     " write/protocol behavior. Without that opt-in, the transport layer has no
     " incremental have/want negotiation available and a fetch here could turn a
     " read-only Stage/Diff resolution into a full, non-negotiated pull.
-    IF iv_url IS INITIAL OR zcl_abapgit_ortec_git_switch=>is_active_for_repo( iv_url ) = abap_false.
+    IF iv_url IS INITIAL OR is_active( iv_url ) = abap_false.
       zcx_abapgit_ortec_git=>raise(
         |{ lines( lt_missing ) } object(s) not buffered and remote fetch is not available| ).
     ENDIF.
@@ -104,7 +127,7 @@ CLASS zcl_abapgit_ortec_missing_obj IMPLEMENTATION.
     " with a new message) so mv_unsupported_capability - and any other
     " structured detail zcx_abapgit_ortec_git carries - survives intact to
     " this method's own caller.
-    zcl_abapgit_ortec_cold_init=>materialize_missing_batches(
+    materialize_missing(
       iv_url      = iv_url
       iv_repo_key = iv_repo_key
       it_sha1s    = lt_missing ).
@@ -119,6 +142,41 @@ CLASS zcl_abapgit_ortec_missing_obj IMPLEMENTATION.
         |{ lines( lt_missing ) } object(s) still missing after negotiated fetch| ).
     ENDIF.
 
+  ENDMETHOD.
+
+
+  METHOD is_active.
+    IF gr_test_active IS BOUND.
+      rv_active = gr_test_active->*.
+      RETURN.
+    ENDIF.
+    rv_active = zcl_abapgit_ortec_git_switch=>is_active_for_repo( iv_url ).
+  ENDMETHOD.
+
+
+  METHOD materialize_missing.
+    DATA ls_object TYPE zif_abapgit_definitions=>ty_object.
+
+    IF gv_test_remote = abap_true.
+      gv_test_fetch_calls = gv_test_fetch_calls + 1.
+      gt_test_requested = it_sha1s.
+      IF gx_test_fetch_error IS BOUND.
+        RAISE EXCEPTION gx_test_fetch_error.
+      ENDIF.
+      LOOP AT gt_test_fetched INTO ls_object.
+        zcl_abapgit_ortec_obj_store=>store_object(
+          iv_repo_key = iv_repo_key
+          iv_sha1     = ls_object-sha1
+          iv_type     = ls_object-type
+          iv_data     = ls_object-data ).
+      ENDLOOP.
+      RETURN.
+    ENDIF.
+
+    zcl_abapgit_ortec_cold_init=>materialize_missing_batches(
+      iv_url      = iv_url
+      iv_repo_key = iv_repo_key
+      it_sha1s    = it_sha1s ).
   ENDMETHOD.
 
 ENDCLASS.

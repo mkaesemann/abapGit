@@ -1,3 +1,6 @@
+CLASS ltcl_persist_failures DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_git_switch DEFINITION LOCAL FRIENDS ltcl_persist_failures.
+
 "! Snapshot/restore of the live ORTEC persistence rows (ZABAPGIT type
 "! ORTEC: the shared #REPO_CONFIG row and the current user's row). The
 "! persisted switch setters rewrite these whole rows, which also hold real
@@ -348,6 +351,85 @@ CLASS ltcl_session_switches IMPLEMENTATION.
 
   METHOD serial_stats_no_url_is_off.
     cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_serial_stats_active( ) ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+
+"! Persistence failures inside the switch wrappers (fault injected via
+"! gv_test_fail_persist): getters must degrade to OFF, setters must
+"! swallow the error. The fault is raised before any persistence access,
+"! so no live ZABAPGIT row is read or written; the config guard is kept
+"! as a safety net anyway.
+CLASS ltcl_persist_failures DEFINITION FOR TESTING
+  RISK LEVEL HARMLESS
+  DURATION SHORT FINAL.
+
+  PRIVATE SECTION.
+    CONSTANTS c_url TYPE string VALUE 'https://test-git-switch-batch-a.example.com/repo.git'.
+
+    DATA mo_config_guard TYPE REF TO ltc_ortec_config_guard.
+
+    METHODS:
+      setup,
+      teardown,
+      getters_degrade_to_off FOR TESTING RAISING cx_static_check,
+      setters_swallow_errors FOR TESTING RAISING cx_static_check.
+
+ENDCLASS.
+
+
+CLASS ltcl_persist_failures IMPLEMENTATION.
+
+  METHOD setup.
+    CREATE OBJECT mo_config_guard.
+    mo_config_guard->snapshot( ).
+    zcl_abapgit_ortec_git_switch=>gv_test_fail_persist = abap_true.
+  ENDMETHOD.
+
+  METHOD teardown.
+    zcl_abapgit_ortec_git_switch=>gv_test_fail_persist = abap_false.
+    mo_config_guard->restore( ).
+  ENDMETHOD.
+
+  METHOD getters_degrade_to_off.
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>get_use_repo_cache( c_url ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_active_for_repo( c_url ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>get_repo_use_serial_batch( c_url ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_serial_batch_active( c_url ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>get_repo_use_serial_stats( c_url ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_git_switch=>is_serial_stats_active( c_url ) ).
+  ENDMETHOD.
+
+  METHOD setters_swallow_errors.
+    " None of these may raise; with the fault active nothing is persisted,
+    " so every flag keeps the value it had before (whatever that is).
+    zcl_abapgit_ortec_git_switch=>gv_test_fail_persist = abap_false.
+    DATA(lv_cache) = zcl_abapgit_ortec_git_switch=>get_use_repo_cache( c_url ).
+    DATA(lv_batch) = zcl_abapgit_ortec_git_switch=>get_repo_use_serial_batch( c_url ).
+    DATA(lv_stats) = zcl_abapgit_ortec_git_switch=>get_repo_use_serial_stats( c_url ).
+
+    zcl_abapgit_ortec_git_switch=>gv_test_fail_persist = abap_true.
+    zcl_abapgit_ortec_git_switch=>set_use_repo_cache(
+      iv_url     = c_url
+      iv_enabled = xsdbool( lv_cache = abap_false ) ).
+    zcl_abapgit_ortec_git_switch=>set_repo_use_serial_batch(
+      iv_url     = c_url
+      iv_enabled = xsdbool( lv_batch = abap_false ) ).
+    zcl_abapgit_ortec_git_switch=>set_repo_use_serial_stats(
+      iv_url     = c_url
+      iv_enabled = xsdbool( lv_stats = abap_false ) ).
+
+    zcl_abapgit_ortec_git_switch=>gv_test_fail_persist = abap_false.
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_switch=>get_use_repo_cache( c_url )
+      exp = lv_cache
+      msg = 'A failed setter must not have changed the cache flag' ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_switch=>get_repo_use_serial_batch( c_url )
+      exp = lv_batch
+      msg = 'A failed setter must not have changed the batch flag' ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_switch=>get_repo_use_serial_stats( c_url )
+      exp = lv_stats
+      msg = 'A failed setter must not have changed the stats flag' ).
   ENDMETHOD.
 
 ENDCLASS.

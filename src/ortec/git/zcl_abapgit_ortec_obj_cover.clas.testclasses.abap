@@ -28,16 +28,20 @@ CLASS ltcl_obj_cover DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
     METHODS write_coverage_diag_on_success FOR TESTING RAISING cx_static_check.
     METHODS empty_input_is_noop FOR TESTING RAISING cx_static_check.
     METHODS exact_chunk_size_no_remainder FOR TESTING RAISING cx_static_check.
+    METHODS write_fail_remainder_counts FOR TESTING RAISING cx_static_check.
+    METHODS write_fail_full_chunk_counts FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 
 
 CLASS ltcl_obj_cover IMPLEMENTATION.
 
   METHOD setup.
+    zcl_abapgit_ortec_obj_cover=>gv_test_fail_modify = abap_false.
     DELETE FROM zaog_obj_cover WHERE repo_key = mc_repo.
   ENDMETHOD.
 
   METHOD teardown.
+    zcl_abapgit_ortec_obj_cover=>gv_test_fail_modify = abap_false.
     DELETE FROM zaog_obj_cover WHERE repo_key = mc_repo.
     ROLLBACK WORK.
   ENDMETHOD.
@@ -308,6 +312,64 @@ CLASS ltcl_obj_cover IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = lines( lt_coverage )
       exp = zcl_abapgit_ortec_obj_cover=>c_filter_chunk_size
       msg = 'Exactly one full chunk must be written and read back completely' ).
+  ENDMETHOD.
+
+  METHOD write_fail_remainder_counts.
+    " A failing remainder MODIFY must bump the diagnostics counter, record
+    " the error text and raise zcx_abapgit_ortec_git (fault injected).
+    DATA(ls_before) = zcl_abapgit_ortec_obj_cover=>get_diagnostics( ).
+    zcl_abapgit_ortec_obj_cover=>gv_test_fail_modify = abap_true.
+
+    TRY.
+        zcl_abapgit_ortec_obj_cover=>write_coverage(
+          iv_repo_key        = mc_repo
+          iv_commit          = mc_commit
+          iv_context_hash    = 'A'
+          iv_walk_hist_level = zcl_abapgit_ortec_mat_state=>cs_hist_level-unknown
+          it_results         = VALUE #( ( build_coverage( iv_obj_name = 'ZFOUND' ) ) ) ).
+        cl_abap_unit_assert=>fail( 'A failed MODIFY must raise zcx_abapgit_ortec_git' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( )
+          exp = '*MODIFY zaog_obj_cover failed*' ).
+    ENDTRY.
+
+    DATA(ls_after) = zcl_abapgit_ortec_obj_cover=>get_diagnostics( ).
+    cl_abap_unit_assert=>assert_equals( act = ls_after-failure_count exp = ls_before-failure_count + 1
+      msg = 'A failed write must increment the failure counter' ).
+    cl_abap_unit_assert=>assert_char_cp( act = ls_after-last_error exp = |*{ mc_repo }*| ).
+  ENDMETHOD.
+
+  METHOD write_fail_full_chunk_counts.
+    " A failing full-chunk MODIFY inside the loop must raise before the
+    " remainder is written (fault injected, nothing reaches the DB).
+    DATA lt_results TYPE zcl_abapgit_ortec_obj_cover=>ty_coverage_tt.
+
+    DO zcl_abapgit_ortec_obj_cover=>c_filter_chunk_size + 1 TIMES.
+      APPEND build_coverage( iv_obj_name = CONV #( |ZFAIL{ sy-index WIDTH = 6 ALIGN = RIGHT PAD = '0' }| ) )
+        TO lt_results.
+    ENDDO.
+
+    DATA(ls_before) = zcl_abapgit_ortec_obj_cover=>get_diagnostics( ).
+    zcl_abapgit_ortec_obj_cover=>gv_test_fail_modify = abap_true.
+
+    TRY.
+        zcl_abapgit_ortec_obj_cover=>write_coverage(
+          iv_repo_key        = mc_repo
+          iv_commit          = mc_commit
+          iv_context_hash    = 'A'
+          iv_walk_hist_level = zcl_abapgit_ortec_mat_state=>cs_hist_level-unknown
+          it_results         = lt_results ).
+        cl_abap_unit_assert=>fail( 'A failed chunk MODIFY must raise zcx_abapgit_ortec_git' ).
+      CATCH zcx_abapgit_ortec_git.
+        " expected
+    ENDTRY.
+
+    DATA(ls_after) = zcl_abapgit_ortec_obj_cover=>get_diagnostics( ).
+    cl_abap_unit_assert=>assert_equals( act = ls_after-failure_count exp = ls_before-failure_count + 1
+      msg = 'Only the first failing chunk may be counted; the remainder is never attempted' ).
+
+    SELECT COUNT(*) FROM zaog_obj_cover INTO @DATA(lv_count) WHERE repo_key = @mc_repo.
+    cl_abap_unit_assert=>assert_equals( act = lv_count exp = 0 ).
   ENDMETHOD.
 
 ENDCLASS.

@@ -254,6 +254,13 @@ CLASS zcl_abapgit_ortec_git_switch DEFINITION
     CLASS-DATA mv_serial_batch_active TYPE abap_bool VALUE abap_false.
     CLASS-DATA mv_fdt0_cache_active TYPE abap_bool VALUE abap_false.
     CLASS-DATA mv_ssfo_cache_active TYPE abap_bool VALUE abap_false.
+    " Unit-test fault injection only; never set by production code.
+    CLASS-DATA gv_test_fail_persist TYPE abap_bool.
+
+    "! Raises when the unit-test persistence fault is injected
+    "! @raising zcx_abapgit_exception | Simulated persistence failure
+    CLASS-METHODS raise_if_test_fail_persist
+      RAISING zcx_abapgit_exception.
 
 ENDCLASS.
 
@@ -275,6 +282,7 @@ CLASS zcl_abapgit_ortec_git_switch IMPLEMENTATION.
 
     METHOD get_use_repo_cache.
     TRY.
+        raise_if_test_fail_persist( ).
         rv_enabled = zcl_abapgit_persistence_ortec=>get_instance( )->get_repo_use_cache( iv_url ).
       CATCH cx_root.
         rv_enabled = abap_false.
@@ -323,6 +331,7 @@ CLASS zcl_abapgit_ortec_git_switch IMPLEMENTATION.
 
   METHOD set_use_repo_cache.
     TRY.
+        raise_if_test_fail_persist( ).
         zcl_abapgit_persistence_ortec=>get_instance( )->set_repo_use_cache(
             iv_url       = iv_url
             iv_use_cache = iv_enabled ).
@@ -333,6 +342,7 @@ CLASS zcl_abapgit_ortec_git_switch IMPLEMENTATION.
 
   METHOD get_repo_use_serial_batch.
     TRY.
+        raise_if_test_fail_persist( ).
         rv_enabled = zcl_abapgit_persistence_ortec=>get_instance( )->get_repo_use_serial_batch( iv_url ).
       CATCH cx_root.
         rv_enabled = abap_false.
@@ -341,6 +351,7 @@ CLASS zcl_abapgit_ortec_git_switch IMPLEMENTATION.
 
   METHOD set_repo_use_serial_batch.
     TRY.
+        raise_if_test_fail_persist( ).
         zcl_abapgit_persistence_ortec=>get_instance( )->set_repo_use_serial_batch(
             iv_url              = iv_url
             iv_use_serial_batch = iv_enabled ).
@@ -351,6 +362,7 @@ CLASS zcl_abapgit_ortec_git_switch IMPLEMENTATION.
 
   METHOD get_repo_use_serial_stats.
     TRY.
+        raise_if_test_fail_persist( ).
         rv_enabled = zcl_abapgit_persistence_ortec=>get_instance( )->get_repo_use_serial_stats( iv_url ).
       CATCH cx_root.
         rv_enabled = abap_false.
@@ -359,6 +371,7 @@ CLASS zcl_abapgit_ortec_git_switch IMPLEMENTATION.
 
   METHOD set_repo_use_serial_stats.
     TRY.
+        raise_if_test_fail_persist( ).
         zcl_abapgit_persistence_ortec=>get_instance( )->set_repo_use_serial_stats(
             iv_url               = iv_url
             iv_use_serial_stats  = iv_enabled ).
@@ -392,6 +405,12 @@ CLASS zcl_abapgit_ortec_git_switch IMPLEMENTATION.
       RETURN.
     ENDIF.
     rv_active = get_repo_use_serial_stats( iv_url ).
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_persist.
+    IF gv_test_fail_persist = abap_true.
+      zcx_abapgit_exception=>raise( 'Simulated ORTEC persistence failure (unit test)' ).
+    ENDIF.
   ENDMETHOD.
 
 ENDCLASS.

@@ -155,6 +155,19 @@ CLASS zcl_abapgit_ortec_repo_state DEFINITION
 
   PROTECTED SECTION.
   PRIVATE SECTION.
+    " Unit-test fault injection only; never set by production code.
+    CLASS-DATA gv_test_fail_hash   TYPE abap_bool.
+    CLASS-DATA gv_test_fail_modify TYPE abap_bool.
+
+    "! Raises when the unit-test URL hash fault is injected
+    "! @raising zcx_abapgit_exception | Simulated hash failure
+    CLASS-METHODS raise_if_test_fail_hash
+      RAISING zcx_abapgit_exception.
+
+    "! MODIFY zaog_repo_state; returns sy-subrc (test seam)
+    CLASS-METHODS modify_row
+      IMPORTING is_row          TYPE zaog_repo_state
+      RETURNING VALUE(rv_subrc) TYPE sysubrc.
 ENDCLASS.
 
 
@@ -182,6 +195,7 @@ CLASS zcl_abapgit_ortec_repo_state IMPLEMENTATION.
     ls_row-remote_url = iv_url.
 
     TRY.
+        raise_if_test_fail_hash( ).
         ls_row-url_hash = zcl_abapgit_hash=>sha1_string( iv_url ).
       CATCH zcx_abapgit_exception INTO DATA(lx_hash).
         RAISE EXCEPTION NEW zcx_abapgit_ortec_git( iv_text  = |Failed to hash repository URL|
@@ -198,9 +212,7 @@ CLASS zcl_abapgit_ortec_repo_state IMPLEMENTATION.
 
     " SNAP_STATE is intentionally not set here.
     " Publication remains owned by MAT_STATE.
-    MODIFY zaog_repo_state FROM ls_row.
-
-    IF sy-subrc <> 0.
+    IF modify_row( ls_row ) <> 0.
       zcx_abapgit_ortec_git=>raise( |Failed to prepare repository state for { iv_commit }| ).
     ENDIF.
 
@@ -233,6 +245,7 @@ CLASS zcl_abapgit_ortec_repo_state IMPLEMENTATION.
     ls_row-branch_name  = iv_branch_name.
     ls_row-remote_url   = iv_url.
     TRY.
+        raise_if_test_fail_hash( ).
         ls_row-url_hash = zcl_abapgit_hash=>sha1_string( iv_url ).
       CATCH zcx_abapgit_exception.
         ls_row-url_hash = ''.
@@ -244,8 +257,7 @@ CLASS zcl_abapgit_ortec_repo_state IMPLEMENTATION.
     ls_row-deepen_lvl   = iv_deepen.
     ls_row-changed_by   = sy-uname.
     ls_row-changed_at   = lv_ts.
-    MODIFY zaog_repo_state FROM ls_row.
-    IF sy-subrc <> 0.
+    IF modify_row( ls_row ) <> 0.
       zcx_abapgit_ortec_git=>raise( |Failed to update repo state| ).
     ENDIF.
   ENDMETHOD.
@@ -276,6 +288,7 @@ CLASS zcl_abapgit_ortec_repo_state IMPLEMENTATION.
   METHOD get_repo_key_for_url.
     DATA lv_url_hash TYPE c LENGTH 40.
     TRY.
+        raise_if_test_fail_hash( ).
         lv_url_hash = zcl_abapgit_hash=>sha1_string( iv_url ).
       CATCH zcx_abapgit_exception.
         RETURN.
@@ -332,6 +345,7 @@ CLASS zcl_abapgit_ortec_repo_state IMPLEMENTATION.
     " Generate new key: first 12 chars of SHA1(URL)
     DATA lv_sha TYPE c LENGTH 40.
     TRY.
+        raise_if_test_fail_hash( ).
         lv_sha = zcl_abapgit_hash=>sha1_string( iv_url ).
       CATCH zcx_abapgit_exception.
         lv_sha = '000000000000'.
@@ -370,6 +384,21 @@ CLASS zcl_abapgit_ortec_repo_state IMPLEMENTATION.
         WHERE repo_key    = iv_repo_key
           AND fetch_commit = iv_commit.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_hash.
+    IF gv_test_fail_hash = abap_true.
+      zcx_abapgit_exception=>raise( 'Simulated URL hash failure (unit test)' ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD modify_row.
+    IF gv_test_fail_modify = abap_true.
+      rv_subrc = 4.
+      RETURN.
+    ENDIF.
+    MODIFY zaog_repo_state FROM is_row.
+    rv_subrc = sy-subrc.
   ENDMETHOD.
 
 ENDCLASS.

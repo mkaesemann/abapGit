@@ -1,9 +1,26 @@
+CLASS ltcl_missing_obj DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_missing_obj DEFINITION LOCAL FRIENDS ltcl_missing_obj.
+
 CLASS ltcl_missing_obj DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
   PRIVATE SECTION.
     CONSTANTS mc_repo TYPE c LENGTH 12 VALUE 'ZAOGT_MISOB2'.
+    CONSTANTS mc_url TYPE string VALUE 'https://example.invalid/seam-remote.git'.
+
+    DATA mv_active TYPE abap_bool.
 
     METHODS setup.
     METHODS teardown.
+    METHODS reset_seams.
+    "! Binds the switch and remote-fetch seams: the repository counts as
+    "! opted in and the "remote" delivers IT_FETCHED.
+    METHODS bind_remote
+      IMPORTING it_fetched TYPE zif_abapgit_definitions=>ty_objects_tt OPTIONAL.
+    METHODS store_blob
+      IMPORTING iv_sha1 TYPE zif_abapgit_git_definitions=>ty_sha1
+      RAISING   zcx_abapgit_ortec_git.
+
+    METHODS fetch_fills_missing      FOR TESTING RAISING cx_static_check.
+    METHODS fetch_error_propagated   FOR TESTING RAISING cx_static_check.
 
     " Variant B D2 TIME_OUT incident fix regression tests
     " (.memory/logs/variant_b_d2_timeout_fix_design.md §13). ensure_available's
@@ -23,12 +40,8 @@ CLASS ltcl_missing_obj DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT
     METHODS attempt_cleanup_preserved  FOR TESTING RAISING cx_static_check.
     METHODS mostly_shared_cold_branch  FOR TESTING RAISING cx_static_check.
 
-    " Structural/NOT_APPLICABLE placeholders - genuinely blocked by the
-    " project's pre-existing, documented fixture limitation (no HTTP
-    " transport mock seam in this test infrastructure; see
-    " zcl_abapgit_ortec_fastpath.clas.testclasses.abap~resume_reuses_attempt
-    " for the established precedent of an honestly-documented, always-
-    " passing placeholder rather than a fabricated check).
+    " Steps 2/3 (negotiated fetch + bounded retry), exercised through the
+    " class's private GR_TEST_ACTIVE / GV_TEST_REMOTE seams (no HTTP).
     METHODS missing_after_topup_raises FOR TESTING RAISING cx_static_check.
     METHODS no_repo_wide_topup         FOR TESTING RAISING cx_static_check.
     METHODS retry_is_bounded           FOR TESTING RAISING cx_static_check.
@@ -37,15 +50,111 @@ ENDCLASS.
 CLASS ltcl_missing_obj IMPLEMENTATION.
 
   METHOD setup.
+    reset_seams( ).
     DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD teardown.
+    reset_seams( ).
     ROLLBACK WORK.  "#EC CI_ROLLBACK
     DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
     DELETE FROM zaog_commit_hist WHERE repo_key = mc_repo.
     DELETE FROM zaog_repo_state WHERE repo_key = mc_repo.
     COMMIT WORK.
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
+  ENDMETHOD.
+
+  METHOD reset_seams.
+    CLEAR zcl_abapgit_ortec_missing_obj=>gr_test_active.
+    CLEAR zcl_abapgit_ortec_missing_obj=>gv_test_remote.
+    CLEAR zcl_abapgit_ortec_missing_obj=>gt_test_fetched.
+    CLEAR zcl_abapgit_ortec_missing_obj=>gx_test_fetch_error.
+    CLEAR zcl_abapgit_ortec_missing_obj=>gt_test_requested.
+    CLEAR zcl_abapgit_ortec_missing_obj=>gv_test_fetch_calls.
+  ENDMETHOD.
+
+  METHOD bind_remote.
+    mv_active = abap_true.
+    zcl_abapgit_ortec_missing_obj=>gr_test_active = REF #( mv_active ).
+    zcl_abapgit_ortec_missing_obj=>gv_test_remote = abap_true.
+    zcl_abapgit_ortec_missing_obj=>gt_test_fetched = it_fetched.
+  ENDMETHOD.
+
+  METHOD store_blob.
+    DATA lv TYPE xstring.
+    lv = '35'.
+    zcl_abapgit_ortec_obj_store=>store_object(
+      iv_repo_key = mc_repo
+      iv_sha1     = iv_sha1
+      iv_type     = zif_abapgit_git_definitions=>c_type-blob
+      iv_data     = lv ).
+  ENDMETHOD.
+
+  " One object buffered, one missing: only the missing one is requested,
+  " the double stores it and the retry check finds the set complete.
+  METHOD fetch_fills_missing.
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lt_fetched TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA ls_object TYPE zif_abapgit_definitions=>ty_object.
+    DATA lt_missing TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    store_blob( '1111111111111111111111111111111111111111' ).
+    APPEND '1111111111111111111111111111111111111111' TO lt_sha1s.
+    APPEND '2222222222222222222222222222222222222222' TO lt_sha1s.
+
+    ls_object-sha1 = '2222222222222222222222222222222222222222'.
+    ls_object-type = zif_abapgit_git_definitions=>c_type-blob.
+    ls_object-data = '36'.
+    APPEND ls_object TO lt_fetched.
+    bind_remote( lt_fetched ).
+
+    zcl_abapgit_ortec_missing_obj=>ensure_available(
+      iv_repo_key = mc_repo
+      iv_url      = mc_url
+      iv_commit   = '8888888888888888888888888888888888888888'
+      it_sha1s    = lt_sha1s ).
+
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_missing_obj=>gv_test_fetch_calls
+      exp = 1 ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lines( zcl_abapgit_ortec_missing_obj=>gt_test_requested )
+      exp = 1
+      msg = 'Only the missing SHA1 may be requested' ).
+    lt_missing = zcl_abapgit_ortec_obj_store=>get_missing_sha1s(
+      iv_repo_key = mc_repo
+      it_sha1s    = lt_sha1s ).
+    cl_abap_unit_assert=>assert_initial( lt_missing ).
+  ENDMETHOD.
+
+  " A failing negotiated fetch is propagated unchanged (same instance).
+  METHOD fetch_error_propagated.
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lx_expected TYPE REF TO zcx_abapgit_ortec_git.
+    DATA lx_act TYPE REF TO zcx_abapgit_ortec_git.
+
+    APPEND '3333333333333333333333333333333333333333' TO lt_sha1s.
+    bind_remote( ).
+    TRY.
+        zcx_abapgit_ortec_git=>raise( 'simulated fetch failure' ).
+      CATCH zcx_abapgit_ortec_git INTO lx_expected.
+    ENDTRY.
+    zcl_abapgit_ortec_missing_obj=>gx_test_fetch_error = lx_expected.
+
+    TRY.
+        zcl_abapgit_ortec_missing_obj=>ensure_available(
+          iv_repo_key = mc_repo
+          iv_url      = mc_url
+          iv_commit   = '8888888888888888888888888888888888888888'
+          it_sha1s    = lt_sha1s ).
+        cl_abap_unit_assert=>fail( 'Fetch failure must propagate' ).
+      CATCH zcx_abapgit_ortec_git INTO lx_act.
+        cl_abap_unit_assert=>assert_equals(
+          act = lx_act
+          exp = lx_expected
+          msg = 'Exception must not be re-wrapped' ).
+    ENDTRY.
   ENDMETHOD.
 
   METHOD topup_narrows_to_blobs.
@@ -210,38 +319,77 @@ CLASS ltcl_missing_obj IMPLEMENTATION.
     ENDTRY.
   ENDMETHOD.
 
+  " Step 3: the fetch "succeeds" but delivers nothing - the retry check
+  " must report the still-missing objects.
   METHOD missing_after_topup_raises.
-    " NOT_APPLICABLE placeholder: Step 3's re-check-after-fetch logic is
-    " unchanged by this fix (only Step 2's fetch mechanism was replaced) -
-    " exercising a genuine "fetch succeeded but some objects are still
-    " missing afterwards" path requires a live or mocked HTTP round-trip,
-    " which this test infrastructure does not provide (no transport mock
-    " seam exists in this project - see the same documented limitation for
-    " zcl_abapgit_ortec_fastpath.clas.testclasses.abap's own lock/attempt
-    " end-to-end tests). Always-passing documentation test, consistent with
-    " that established precedent.
-    cl_abap_unit_assert=>assert_true( abap_true ).
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lx_ortec TYPE REF TO zcx_abapgit_ortec_git.
+
+    APPEND '4444444444444444444444444444444444444444' TO lt_sha1s.
+    bind_remote( ).
+
+    TRY.
+        zcl_abapgit_ortec_missing_obj=>ensure_available(
+          iv_repo_key = mc_repo
+          iv_url      = mc_url
+          iv_commit   = '8888888888888888888888888888888888888888'
+          it_sha1s    = lt_sha1s ).
+        cl_abap_unit_assert=>fail( 'Objects missing after the fetch must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO lx_ortec.
+        cl_abap_unit_assert=>assert_true(
+          xsdbool( lx_ortec->get_text( ) CS 'still missing after negotiated fetch' ) ).
+    ENDTRY.
   ENDMETHOD.
 
+  " The fetch is scoped to the caller's missing SHA1s, never to the
+  " commit's graph: buffered entries and iv_commit never reach the wire.
   METHOD no_repo_wide_topup.
-    " NOT_APPLICABLE (structural) placeholder: confirmed by source
-    " inspection, not by a live/mocked end-to-end call -
-    " zcl_abapgit_ortec_cold_init=>materialize_missing_batches takes no
-    " commit/deepen parameter at all (only iv_url, iv_repo_key, it_sha1s),
-    " so there is no code path by which this fix could place anything
-    " other than the caller's own it_sha1s on the wire. See
-    " .memory/logs/variant_b_d2_timeout_fix_design.md §6.1/§12.
-    cl_abap_unit_assert=>assert_true( abap_true ).
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lt_fetched TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA ls_object TYPE zif_abapgit_definitions=>ty_object.
+
+    store_blob( '5555555555555555555555555555555555555555' ).
+    APPEND '5555555555555555555555555555555555555555' TO lt_sha1s.
+    APPEND '6666666666666666666666666666666666666666' TO lt_sha1s.
+    ls_object-sha1 = '6666666666666666666666666666666666666666'.
+    ls_object-type = zif_abapgit_git_definitions=>c_type-blob.
+    ls_object-data = '37'.
+    APPEND ls_object TO lt_fetched.
+    bind_remote( lt_fetched ).
+
+    zcl_abapgit_ortec_missing_obj=>ensure_available(
+      iv_repo_key = mc_repo
+      iv_url      = mc_url
+      iv_commit   = '8888888888888888888888888888888888888888'
+      it_sha1s    = lt_sha1s ).
+
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_missing_obj=>gt_test_requested
+      exp = VALUE zif_abapgit_git_definitions=>ty_sha1_tt( ( '6666666666666666666666666666666666666666' ) ) ).
   ENDMETHOD.
 
+  " Exactly one fetch per call, even if objects stay missing afterwards.
   METHOD retry_is_bounded.
-    " NOT_APPLICABLE (structural) placeholder: confirmed by source
-    " inspection - ensure_available calls materialize_missing_batches
-    " exactly once (no loop, no retry-with-backoff wraps Step 2), and the
-    " adaptive batching inside is itself bounded by take_next_batch's
-    " finite input size (the deduplicated it_sha1s list). See
-    " .memory/logs/variant_b_d2_timeout_fix_design.md §13.
-    cl_abap_unit_assert=>assert_true( abap_true ).
+    DATA lt_sha1s TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    APPEND '7777777777777777777777777777777777777777' TO lt_sha1s.
+    APPEND 'abababababababababababababababababababab' TO lt_sha1s.
+    bind_remote( ).
+
+    TRY.
+        zcl_abapgit_ortec_missing_obj=>ensure_available(
+          iv_repo_key = mc_repo
+          iv_url      = mc_url
+          iv_commit   = '8888888888888888888888888888888888888888'
+          it_sha1s    = lt_sha1s ).
+        cl_abap_unit_assert=>fail( 'Unresolved objects must raise' ).
+      CATCH zcx_abapgit_ortec_git ##NO_HANDLER.
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_missing_obj=>gv_test_fetch_calls
+      exp = 1
+      msg = 'ensure_available must fetch at most once' ).
   ENDMETHOD.
 
 ENDCLASS.

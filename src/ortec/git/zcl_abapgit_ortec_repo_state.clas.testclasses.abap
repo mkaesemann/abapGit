@@ -1,3 +1,6 @@
+CLASS ltcl_repo_state_faults DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_repo_state DEFINITION LOCAL FRIENDS ltcl_repo_state_faults.
+
 CLASS ltcl_repo_state DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
     CONSTANTS mc_url TYPE string VALUE 'https://test.example.com/repo.git'.
@@ -506,5 +509,110 @@ CLASS ltcl_repo_state_branches IMPLEMENTATION.
     lt_commits = zcl_abapgit_ortec_repo_state=>get_complete_commits( c_repo ).
     cl_abap_unit_assert=>assert_equals( act = lt_commits exp = VALUE zif_abapgit_git_definitions=>ty_sha1_tt( ( c_commit_other ) )
       msg = 'Only the untouched branch tip may remain a have candidate' ).
+  ENDMETHOD.
+ENDCLASS.
+
+"! Failure paths (URL hash failure, MODIFY failure) via the private
+"! fault-injection flags. Uses its own repository key only.
+CLASS ltcl_repo_state_faults DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+  PRIVATE SECTION.
+    CONSTANTS c_repo TYPE zcl_abapgit_ortec_repo_state=>ty_repo_key VALUE 'ZAOGT_REPS03'.
+    CONSTANTS c_url TYPE string VALUE 'https://unit.example.com/repo-state-faults.git'.
+    CONSTANTS c_branch TYPE string VALUE 'refs/heads/unit-faults'.
+    CONSTANTS c_commit TYPE zif_abapgit_git_definitions=>ty_sha1
+      VALUE '3333333333333333333333333333333333333333'.
+
+    METHODS setup.
+    METHODS teardown.
+    METHODS cleanup.
+    METHODS hash_fail_key_lookup FOR TESTING RAISING cx_static_check.
+    METHODS hash_fail_update_blank_hash FOR TESTING RAISING cx_static_check.
+    METHODS hash_fail_prepare_raises FOR TESTING RAISING cx_static_check.
+    METHODS modify_fail_update_raises FOR TESTING RAISING cx_static_check.
+    METHODS modify_fail_prepare_raises FOR TESTING RAISING cx_static_check.
+ENDCLASS.
+
+CLASS ltcl_repo_state_faults IMPLEMENTATION.
+  METHOD setup.
+    cleanup( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    cleanup( ).
+  ENDMETHOD.
+
+  METHOD cleanup.
+    zcl_abapgit_ortec_repo_state=>gv_test_fail_hash = abap_false.
+    zcl_abapgit_ortec_repo_state=>gv_test_fail_modify = abap_false.
+    ROLLBACK WORK.
+    DELETE FROM zaog_repo_state WHERE repo_key = c_repo.
+    COMMIT WORK.
+  ENDMETHOD.
+
+  METHOD hash_fail_key_lookup.
+    zcl_abapgit_ortec_repo_state=>gv_test_fail_hash = abap_true.
+
+    cl_abap_unit_assert=>assert_initial(
+      act = zcl_abapgit_ortec_repo_state=>get_repo_key_for_url( c_url )
+      msg = 'A hash failure must yield "not found", never an exception' ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_repo_state=>get_or_create_repo_key_for_url( c_url )
+      exp = '000000000000'
+      msg = 'A hash failure must fall back to the all-zero key' ).
+  ENDMETHOD.
+
+  METHOD hash_fail_update_blank_hash.
+    zcl_abapgit_ortec_repo_state=>gv_test_fail_hash = abap_true.
+
+    zcl_abapgit_ortec_repo_state=>update_after_fetch(
+      iv_repo_key = c_repo iv_branch_name = c_branch iv_url = c_url iv_commit = c_commit ).
+
+    SELECT SINGLE * FROM zaog_repo_state INTO @DATA(ls_row)
+      WHERE repo_key = @c_repo AND branch_name = @c_branch.
+    cl_abap_unit_assert=>assert_subrc( msg = 'The state row must still be written' ).
+    cl_abap_unit_assert=>assert_initial( act = ls_row-url_hash
+      msg = 'A hash failure must store a blank url_hash' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_row-fetch_commit exp = c_commit ).
+  ENDMETHOD.
+
+  METHOD hash_fail_prepare_raises.
+    zcl_abapgit_ortec_repo_state=>gv_test_fail_hash = abap_true.
+
+    TRY.
+        zcl_abapgit_ortec_repo_state=>prepare_full_snapshot(
+          iv_repo_key = c_repo iv_branch_name = c_branch iv_url = c_url iv_commit = c_commit ).
+        cl_abap_unit_assert=>fail( 'A hash failure must raise zcx_abapgit_ortec_git' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_bound( act = lx_error->previous
+          msg = 'The hash exception must be chained as previous' ).
+    ENDTRY.
+
+    cl_abap_unit_assert=>assert_false(
+      act = zcl_abapgit_ortec_repo_state=>has_state( iv_repo_key = c_repo iv_branch_name = c_branch )
+      msg = 'Nothing may be written when hashing fails' ).
+  ENDMETHOD.
+
+  METHOD modify_fail_update_raises.
+    zcl_abapgit_ortec_repo_state=>gv_test_fail_modify = abap_true.
+
+    TRY.
+        zcl_abapgit_ortec_repo_state=>update_after_fetch(
+          iv_repo_key = c_repo iv_branch_name = c_branch iv_url = c_url iv_commit = c_commit ).
+        cl_abap_unit_assert=>fail( 'A failed MODIFY must raise zcx_abapgit_ortec_git' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( ) exp = '*update repo state*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD modify_fail_prepare_raises.
+    zcl_abapgit_ortec_repo_state=>gv_test_fail_modify = abap_true.
+
+    TRY.
+        zcl_abapgit_ortec_repo_state=>prepare_full_snapshot(
+          iv_repo_key = c_repo iv_branch_name = c_branch iv_url = c_url iv_commit = c_commit ).
+        cl_abap_unit_assert=>fail( 'A failed MODIFY must raise zcx_abapgit_ortec_git' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( ) exp = |*{ c_commit }*| ).
+    ENDTRY.
   ENDMETHOD.
 ENDCLASS.

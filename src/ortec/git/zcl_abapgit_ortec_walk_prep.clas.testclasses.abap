@@ -661,6 +661,14 @@ CLASS ltcl_walk_prep_paths DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION S
     METHODS bulk_without_remaining_list FOR TESTING RAISING cx_static_check.
     METHODS graph_empty_subtree_complete FOR TESTING RAISING cx_static_check.
     METHODS warm_tree_already_buffered FOR TESTING RAISING cx_static_check.
+    "! Seam GV_TEST_FAIL_SQL: a failing metadata SELECT is wrapped with
+    "! the original exception as PREVIOUS.
+    METHODS bulk_sql_failure_raises FOR TESTING RAISING cx_static_check.
+    "! Seam GR_TEST_OBJECTS: an inconsistent store read (nothing returned,
+    "! or only an unrequested object) must raise instead of losing blobs.
+    METHODS bulk_store_returns_nothing FOR TESTING RAISING cx_static_check.
+    METHODS bulk_store_returns_other FOR TESTING RAISING cx_static_check.
+    METHODS warm_frontier_missing_raises FOR TESTING RAISING cx_static_check.
 ENDCLASS.
 
 CLASS ltcl_walk_prep_paths IMPLEMENTATION.
@@ -674,6 +682,8 @@ CLASS ltcl_walk_prep_paths IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD cleanup.
+    CLEAR zcl_abapgit_ortec_walk_prep=>gv_test_fail_sql.
+    CLEAR zcl_abapgit_ortec_walk_prep=>gr_test_objects.
     ROLLBACK WORK.                                     "#EC CI_ROLLBACK
     DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
     COMMIT WORK.
@@ -1127,6 +1137,90 @@ CLASS ltcl_walk_prep_paths IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = lines( lt_ct_objects ) exp = 1
       msg = 'An already buffered tree is not appended twice' ).
     cl_abap_unit_assert=>assert_equals( act = lines( lt_trees ) exp = 1 ).
+  ENDMETHOD.
+
+  METHOD bulk_sql_failure_raises.
+    DATA lt_remaining TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+
+    DATA(ls_blob) = blob( 'bulk-sql-failure' ).
+    lt_remaining = VALUE #( ( ls_blob-sha1 ) ).
+    zcl_abapgit_ortec_walk_prep=>gv_test_fail_sql = abap_true.
+
+    TRY.
+        bulk( EXPORTING it_sha1s = lt_remaining
+              CHANGING  ct_remaining = lt_remaining ).
+        cl_abap_unit_assert=>fail( 'A failing metadata read must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp(
+          act = lx_error->get_text( )
+          exp = '*metadata read failed for 1 SHA1*' ).
+        cl_abap_unit_assert=>assert_true( xsdbool( lx_error->previous IS INSTANCE OF cx_sy_open_sql_db ) ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_remaining ) exp = 1
+      msg = 'A failed read must not consume the remaining list' ).
+  ENDMETHOD.
+
+  METHOD bulk_store_returns_nothing.
+    DATA lt_remaining TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lt_injected TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    DATA(ls_blob) = blob( 'bulk-store-empty' ).
+    lt_remaining = VALUE #( ( ls_blob-sha1 ) ).
+    zcl_abapgit_ortec_walk_prep=>gr_test_objects = REF #( lt_injected ).
+
+    TRY.
+        bulk( EXPORTING it_sha1s = lt_remaining
+              CHANGING  ct_remaining = lt_remaining ).
+        cl_abap_unit_assert=>fail( 'An empty store read must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp(
+          act = lx_error->get_text( )
+          exp = '*returned no objects for 1 candidates*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD bulk_store_returns_other.
+    DATA lt_remaining TYPE zif_abapgit_git_definitions=>ty_sha1_tt.
+    DATA lt_injected TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    DATA(ls_blob) = blob( 'bulk-store-requested' ).
+    DATA(ls_other) = blob( iv_text = 'bulk-store-unrequested' iv_store = abap_false ).
+    APPEND ls_other TO lt_injected.
+    lt_remaining = VALUE #( ( ls_blob-sha1 ) ).
+    zcl_abapgit_ortec_walk_prep=>gr_test_objects = REF #( lt_injected ).
+
+    TRY.
+        bulk( EXPORTING it_sha1s = lt_remaining
+              CHANGING  ct_remaining = lt_remaining ).
+        cl_abap_unit_assert=>fail( 'A candidate missing from the store read must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp(
+          act = lx_error->get_text( )
+          exp = |*{ ls_blob-sha1 }*selected but not returned*| ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD warm_frontier_missing_raises.
+    DATA lt_ct_objects TYPE zif_abapgit_definitions=>ty_objects_tt.
+    DATA lt_injected TYPE zif_abapgit_definitions=>ty_objects_tt.
+
+    zcl_abapgit_ortec_walk_prep=>gr_test_objects = REF #( lt_injected ).
+
+    TRY.
+        zcl_abapgit_ortec_walk_prep=>warm_trees(
+          EXPORTING
+            iv_repo_key  = mc_repo
+            iv_root_tree = 'abcdef0000000000000000000000000000000009'
+            it_objects   = VALUE #( )
+          CHANGING
+            ct_objects   = lt_ct_objects ).
+        cl_abap_unit_assert=>fail( 'A tree absent from the frontier must raise' ).
+      CATCH zcx_abapgit_ortec_git INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp(
+          act = lx_error->get_text( )
+          exp = '*missing from frontier*' ).
+    ENDTRY.
+    cl_abap_unit_assert=>assert_initial( lt_ct_objects ).
   ENDMETHOD.
 
 ENDCLASS.

@@ -197,6 +197,15 @@ CLASS zcl_abapgit_ortec_mat_state DEFINITION
       RAISING   zcx_abapgit_ortec_git.
   PROTECTED SECTION.
   PRIVATE SECTION.
+    " Unit-test fault injection (set only by the local test class, initial
+    " in production): simulate a UUID generation failure and failed
+    " ZAOG_COMMIT_HIST / ZAOG_REPO_STATE writes.
+    CLASS-DATA gv_test_fail_uuid TYPE abap_bool.
+    CLASS-DATA gv_test_fail_hist TYPE abap_bool.
+    CLASS-DATA gv_test_fail_repo TYPE abap_bool.
+
+    CLASS-METHODS raise_if_test_fail_uuid
+      RAISING cx_uuid_error.
 ENDCLASS.
 
 
@@ -226,6 +235,7 @@ CLASS zcl_abapgit_ortec_mat_state IMPLEMENTATION.
     DATA lv_ts  TYPE timestampl.
 
     TRY.
+        raise_if_test_fail_uuid( ).
         rv_attempt_id = cl_system_uuid=>create_uuid_c32_static( ).
       CATCH cx_uuid_error.
         zcx_abapgit_ortec_git=>raise( |Materialization: UUID generation failed| ).
@@ -255,7 +265,7 @@ CLASS zcl_abapgit_ortec_mat_state IMPLEMENTATION.
     ls_row-updated_at = lv_ts.
 
     MODIFY zaog_commit_hist FROM ls_row.
-    IF sy-subrc <> 0.
+    IF sy-subrc <> 0 OR gv_test_fail_hist = abap_true.
       zcx_abapgit_ortec_git=>raise( |Materialization: failed to persist attempt for { iv_commit }| ).
     ENDIF.
   ENDMETHOD.
@@ -285,7 +295,7 @@ CLASS zcl_abapgit_ortec_mat_state IMPLEMENTATION.
     ls_row-updated_at  = lv_ts.
 
     MODIFY zaog_commit_hist FROM ls_row.
-    IF sy-subrc <> 0.
+    IF sy-subrc <> 0 OR gv_test_fail_hist = abap_true.
       zcx_abapgit_ortec_git=>raise( |Materialization: failed to persist graph-complete state for { iv_commit }| ).
     ENDIF.
   ENDMETHOD.
@@ -322,7 +332,7 @@ CLASS zcl_abapgit_ortec_mat_state IMPLEMENTATION.
     ENDIF.
 
     MODIFY zaog_commit_hist FROM ls_row.
-    IF sy-subrc <> 0.
+    IF sy-subrc <> 0 OR gv_test_fail_hist = abap_true.
       zcx_abapgit_ortec_git=>raise( |Materialization: failed to persist snapshot state for { iv_commit }| ).
     ENDIF.
 
@@ -343,7 +353,7 @@ CLASS zcl_abapgit_ortec_mat_state IMPLEMENTATION.
     ls_repo-changed_at   = lv_ts.
 
     MODIFY zaog_repo_state FROM ls_repo.
-    IF sy-subrc <> 0.
+    IF sy-subrc <> 0 OR gv_test_fail_repo = abap_true.
       zcx_abapgit_ortec_git=>raise( |Materialization: failed to publish branch pointer for { iv_commit }| ).
     ENDIF.
   ENDMETHOD.
@@ -377,7 +387,7 @@ CLASS zcl_abapgit_ortec_mat_state IMPLEMENTATION.
     ls_row-updated_at  = lv_ts.
 
     MODIFY zaog_commit_hist FROM ls_row.
-    IF sy-subrc <> 0.
+    IF sy-subrc <> 0 OR gv_test_fail_hist = abap_true.
       zcx_abapgit_ortec_git=>raise( |Materialization: failed to persist full-complete state for { iv_commit }| ).
     ENDIF.
   ENDMETHOD.
@@ -403,7 +413,7 @@ CLASS zcl_abapgit_ortec_mat_state IMPLEMENTATION.
     ls_row-updated_at = lv_ts.
 
     MODIFY zaog_commit_hist FROM ls_row.
-    IF sy-subrc <> 0.
+    IF sy-subrc <> 0 OR gv_test_fail_hist = abap_true.
       zcx_abapgit_ortec_git=>raise( |Materialization: failed to invalidate { iv_commit }| ).
     ENDIF.
 
@@ -465,6 +475,12 @@ CLASS zcl_abapgit_ortec_mat_state IMPLEMENTATION.
         AND updated_at < lv_cutoff.
 
     rv_cleaned = sy-dbcnt.
+  ENDMETHOD.
+
+  METHOD raise_if_test_fail_uuid.
+    IF gv_test_fail_uuid = abap_true.
+      RAISE EXCEPTION TYPE cx_uuid_error.
+    ENDIF.
   ENDMETHOD.
 
 ENDCLASS.

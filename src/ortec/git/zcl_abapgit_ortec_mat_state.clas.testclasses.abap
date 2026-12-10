@@ -1,3 +1,6 @@
+CLASS ltcl_mat_state_faults DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_mat_state DEFINITION LOCAL FRIENDS ltcl_mat_state_faults.
+
 CLASS ltcl_mat_state DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
 
   PRIVATE SECTION.
@@ -1070,5 +1073,161 @@ CLASS ltcl_mat_state_guards IMPLEMENTATION.
         AND snap_state = @zcl_abapgit_ortec_mat_state=>cs_snap_state-complete.
     cl_abap_unit_assert=>assert_equals( act = lv_rows exp = 2
       msg = 'Both branches must point at the published snapshot' ).
+  ENDMETHOD.
+ENDCLASS.
+
+"! Persistence and UUID failure paths, driven by the class's private
+"! fault-injection flags. Uses its own repository key only.
+CLASS ltcl_mat_state_faults DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+  PRIVATE SECTION.
+    CONSTANTS c_repo TYPE zcl_abapgit_ortec_mat_state=>ty_repo_key VALUE 'ZAOGT_MATF01'.
+    CONSTANTS c_commit TYPE zif_abapgit_git_definitions=>ty_sha1
+      VALUE '4444444444444444444444444444444444444444'.
+    CONSTANTS c_branch TYPE string VALUE 'refs/heads/unit-mat-faults'.
+
+    METHODS setup.
+    METHODS teardown.
+    METHODS cleanup.
+    METHODS reach_full
+      RETURNING VALUE(rv_attempt) TYPE zcl_abapgit_ortec_mat_state=>ty_attempt_id
+      RAISING   zcx_abapgit_ortec_git.
+    METHODS assert_raises_with
+      IMPORTING ix_error   TYPE REF TO zcx_abapgit_ortec_git
+                iv_pattern TYPE string.
+    METHODS uuid_failure_raises FOR TESTING RAISING cx_static_check.
+    METHODS begin_write_fails FOR TESTING RAISING cx_static_check.
+    METHODS graph_write_fails FOR TESTING RAISING cx_static_check.
+    METHODS full_write_fails FOR TESTING RAISING cx_static_check.
+    METHODS publish_hist_write_fails FOR TESTING RAISING cx_static_check.
+    METHODS publish_repo_write_fails FOR TESTING RAISING cx_static_check.
+    METHODS invalidate_write_fails FOR TESTING RAISING cx_static_check.
+ENDCLASS.
+
+CLASS ltcl_mat_state_faults IMPLEMENTATION.
+  METHOD setup.
+    cleanup( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    cleanup( ).
+  ENDMETHOD.
+
+  METHOD cleanup.
+    CLEAR zcl_abapgit_ortec_mat_state=>gv_test_fail_uuid.
+    CLEAR zcl_abapgit_ortec_mat_state=>gv_test_fail_hist.
+    CLEAR zcl_abapgit_ortec_mat_state=>gv_test_fail_repo.
+    ROLLBACK WORK.
+    DELETE FROM zaog_commit_hist WHERE repo_key = c_repo.
+    DELETE FROM zaog_repo_state WHERE repo_key = c_repo.
+    COMMIT WORK.
+  ENDMETHOD.
+
+  METHOD reach_full.
+    rv_attempt = zcl_abapgit_ortec_mat_state=>begin_attempt( iv_repo_key = c_repo iv_commit = c_commit ).
+    zcl_abapgit_ortec_mat_state=>mark_graph_complete(
+      iv_repo_key   = c_repo
+      iv_commit     = c_commit
+      iv_attempt_id = rv_attempt ).
+    zcl_abapgit_ortec_mat_state=>mark_full_complete(
+      iv_repo_key   = c_repo
+      iv_commit     = c_commit
+      iv_attempt_id = rv_attempt ).
+  ENDMETHOD.
+
+  METHOD assert_raises_with.
+    cl_abap_unit_assert=>assert_bound( act = ix_error msg = |Expected an exception matching { iv_pattern }| ).
+    cl_abap_unit_assert=>assert_char_cp( act = ix_error->get_text( ) exp = iv_pattern ).
+  ENDMETHOD.
+
+  METHOD uuid_failure_raises.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_git.
+    zcl_abapgit_ortec_mat_state=>gv_test_fail_uuid = abap_true.
+    TRY.
+        zcl_abapgit_ortec_mat_state=>begin_attempt( iv_repo_key = c_repo iv_commit = c_commit ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+    ENDTRY.
+    assert_raises_with( ix_error = lx_error iv_pattern = '*UUID generation failed*' ).
+  ENDMETHOD.
+
+  METHOD begin_write_fails.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_git.
+    zcl_abapgit_ortec_mat_state=>gv_test_fail_hist = abap_true.
+    TRY.
+        zcl_abapgit_ortec_mat_state=>begin_attempt( iv_repo_key = c_repo iv_commit = c_commit ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+    ENDTRY.
+    assert_raises_with( ix_error = lx_error iv_pattern = '*failed to persist attempt*' ).
+  ENDMETHOD.
+
+  METHOD graph_write_fails.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_git.
+    DATA(lv_attempt) = zcl_abapgit_ortec_mat_state=>begin_attempt( iv_repo_key = c_repo iv_commit = c_commit ).
+    zcl_abapgit_ortec_mat_state=>gv_test_fail_hist = abap_true.
+    TRY.
+        zcl_abapgit_ortec_mat_state=>mark_graph_complete(
+          iv_repo_key   = c_repo
+          iv_commit     = c_commit
+          iv_attempt_id = lv_attempt ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+    ENDTRY.
+    assert_raises_with( ix_error = lx_error iv_pattern = '*graph-complete state*' ).
+  ENDMETHOD.
+
+  METHOD full_write_fails.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_git.
+    DATA(lv_attempt) = zcl_abapgit_ortec_mat_state=>begin_attempt( iv_repo_key = c_repo iv_commit = c_commit ).
+    zcl_abapgit_ortec_mat_state=>mark_graph_complete(
+      iv_repo_key   = c_repo
+      iv_commit     = c_commit
+      iv_attempt_id = lv_attempt ).
+    zcl_abapgit_ortec_mat_state=>gv_test_fail_hist = abap_true.
+    TRY.
+        zcl_abapgit_ortec_mat_state=>mark_full_complete(
+          iv_repo_key   = c_repo
+          iv_commit     = c_commit
+          iv_attempt_id = lv_attempt ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+    ENDTRY.
+    assert_raises_with( ix_error = lx_error iv_pattern = '*full-complete state*' ).
+  ENDMETHOD.
+
+  METHOD publish_hist_write_fails.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_git.
+    DATA(lv_attempt) = reach_full( ).
+    zcl_abapgit_ortec_mat_state=>gv_test_fail_hist = abap_true.
+    TRY.
+        zcl_abapgit_ortec_mat_state=>publish_snapshot_complete(
+          iv_repo_key    = c_repo
+          iv_branch_name = c_branch
+          iv_commit      = c_commit
+          iv_attempt_id  = lv_attempt ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+    ENDTRY.
+    assert_raises_with( ix_error = lx_error iv_pattern = '*snapshot state*' ).
+  ENDMETHOD.
+
+  METHOD publish_repo_write_fails.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_git.
+    DATA(lv_attempt) = reach_full( ).
+    zcl_abapgit_ortec_mat_state=>gv_test_fail_repo = abap_true.
+    TRY.
+        zcl_abapgit_ortec_mat_state=>publish_snapshot_complete(
+          iv_repo_key    = c_repo
+          iv_branch_name = c_branch
+          iv_commit      = c_commit
+          iv_attempt_id  = lv_attempt ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+    ENDTRY.
+    assert_raises_with( ix_error = lx_error iv_pattern = '*branch pointer*' ).
+  ENDMETHOD.
+
+  METHOD invalidate_write_fails.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_git.
+    zcl_abapgit_ortec_mat_state=>gv_test_fail_hist = abap_true.
+    TRY.
+        zcl_abapgit_ortec_mat_state=>invalidate_commit( iv_repo_key = c_repo iv_commit = c_commit ).
+      CATCH zcx_abapgit_ortec_git INTO lx_error.
+    ENDTRY.
+    assert_raises_with( ix_error = lx_error iv_pattern = '*failed to invalidate*' ).
   ENDMETHOD.
 ENDCLASS.

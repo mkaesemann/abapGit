@@ -148,6 +148,17 @@ CLASS zcl_abapgit_ortec_obj_cover DEFINITION
 
     CLASS-DATA gv_write_coverage_failures    TYPE i.
     CLASS-DATA gv_last_write_coverage_error  TYPE string.
+    " Unit-test fault injection only; never set by production code.
+    CLASS-DATA gv_test_fail_modify           TYPE abap_bool.
+
+    TYPES ty_rows TYPE STANDARD TABLE OF zaog_obj_cover WITH DEFAULT KEY.
+
+    "! MODIFY zaog_obj_cover FROM TABLE; returns sy-subrc (test seam)
+    CLASS-METHODS modify_rows
+      IMPORTING
+        it_rows         TYPE ty_rows
+      RETURNING
+        VALUE(rv_subrc) TYPE sysubrc.
 ENDCLASS.
 
 
@@ -241,8 +252,7 @@ CLASS zcl_abapgit_ortec_obj_cover IMPLEMENTATION.
       APPEND ls_row TO lt_rows.
 
       IF lines( lt_rows ) >= c_filter_chunk_size.
-        MODIFY zaog_obj_cover FROM TABLE lt_rows.
-        IF sy-subrc <> 0.
+        IF modify_rows( lt_rows ) <> 0.
           ADD 1 TO gv_write_coverage_failures.
           gv_last_write_coverage_error = |MODIFY zaog_obj_cover failed for repo { iv_repo_key }, commit { iv_commit }|.
           zcx_abapgit_ortec_git=>raise( gv_last_write_coverage_error ).
@@ -252,8 +262,7 @@ CLASS zcl_abapgit_ortec_obj_cover IMPLEMENTATION.
     ENDLOOP.
 
     IF lt_rows IS NOT INITIAL.
-      MODIFY zaog_obj_cover FROM TABLE lt_rows.
-      IF sy-subrc <> 0.
+      IF modify_rows( lt_rows ) <> 0.
         ADD 1 TO gv_write_coverage_failures.
         gv_last_write_coverage_error = |MODIFY zaog_obj_cover failed for repo { iv_repo_key }, commit { iv_commit }|.
         zcx_abapgit_ortec_git=>raise( gv_last_write_coverage_error ).
@@ -265,6 +274,16 @@ CLASS zcl_abapgit_ortec_obj_cover IMPLEMENTATION.
   METHOD get_diagnostics.
     rs_diagnostics-failure_count = gv_write_coverage_failures.
     rs_diagnostics-last_error    = gv_last_write_coverage_error.
+  ENDMETHOD.
+
+
+  METHOD modify_rows.
+    IF gv_test_fail_modify = abap_true.
+      rv_subrc = 4.
+      RETURN.
+    ENDIF.
+    MODIFY zaog_obj_cover FROM TABLE it_rows.
+    rv_subrc = sy-subrc.
   ENDMETHOD.
 
 ENDCLASS.
