@@ -1,4 +1,5 @@
-CLASS zcl_abapgit_ortec_ser_pref_oo DEFINITION LOCAL FRIENDS ltcl_oo_batch_wire.
+CLASS ltcl_oo_prepare DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_ser_pref_oo DEFINITION LOCAL FRIENDS ltcl_oo_batch_wire ltcl_oo_prepare.
 
 CLASS ltcl_oo_batch_wire DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
 
@@ -598,6 +599,366 @@ CLASS ltcl_oo_batch_wire IMPLEMENTATION.
       VALUE #( ( object = 'CLAS' obj_name = 'ZCL_ANYTHING' ) ) ).
 
     cl_abap_unit_assert=>assert_initial( lv_buffer ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+
+"! PREPARE against real, stable SAP objects (CL_ABAP_TYPEDESCR, IF_SERIALIZABLE_OBJECT),
+"! the getters' guard branches, the single-object EXTRACT_FOR_OBJECT/INJECT_FROM_BUFFER
+"! wire format and CLEAR_OO_CACHE. The SEO*TX catalog tables are only read, never doubled.
+CLASS ltcl_oo_prepare DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+
+  PRIVATE SECTION.
+    CONSTANTS c_class TYPE seoclsname VALUE 'CL_ABAP_TYPEDESCR'.
+    CONSTANTS c_intf TYPE seoclsname VALUE 'IF_SERIALIZABLE_OBJECT'.
+
+    METHODS setup.
+    METHODS teardown.
+
+    METHODS prepare_reads_real_texts      FOR TESTING.
+    METHODS prepare_interface             FOR TESTING.
+    METHODS prepare_without_oo_objects    FOR TESTING.
+    METHODS getters_not_prepared          FOR TESTING.
+    METHODS getters_unknown_class         FOR TESTING.
+    METHODS single_object_round_trip      FOR TESTING.
+    METHODS extract_object_non_oo_initial FOR TESTING.
+    METHODS extract_object_uncached       FOR TESTING.
+    METHODS inject_initial_buffer_noop    FOR TESTING.
+    METHODS inject_keeps_language_if_none FOR TESTING.
+    METHODS batch_keeps_language_if_none  FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS clear_oo_cache_keeps_state    FOR TESTING.
+    METHODS batch_skips_non_oo_rows       FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS inject_classtx_only           FOR TESTING.
+    METHODS inject_foreign_cluster        FOR TESTING.
+    METHODS batch_initial_buffer_noop     FOR TESTING RAISING zcx_abapgit_exception.
+
+ENDCLASS.
+
+
+CLASS ltcl_oo_prepare IMPLEMENTATION.
+
+  METHOD setup.
+    zcl_abapgit_ortec_ser_pref_oo=>clear( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    zcl_abapgit_ortec_ser_pref_oo=>clear( ).
+  ENDMETHOD.
+
+  METHOD prepare_reads_real_texts.
+    DATA lt_classtx TYPE zif_abapgit_oo_object_fnc=>ty_seoclasstx_tt.
+    DATA lt_compotx TYPE zif_abapgit_oo_object_fnc=>ty_seocompotx_tt.
+    DATA lt_compo_all TYPE zif_abapgit_oo_object_fnc=>ty_seocompotx_tt.
+    DATA lt_subcotx TYPE zif_abapgit_oo_object_fnc=>ty_seosubcotx_tt.
+    DATA lv_exp_classtx TYPE i.
+    DATA lv_exp_compotx TYPE i.
+    DATA lv_exp_compo_all TYPE i.
+    DATA lv_exp_subcotx TYPE i.
+
+    SELECT COUNT(*) FROM seoclasstx INTO @lv_exp_classtx
+      WHERE clsname = @c_class AND langu <> 'E' AND descript <> ''.
+    SELECT COUNT(*) FROM seocompotx INTO @lv_exp_compotx
+      WHERE clsname = @c_class AND langu = 'E' AND descript <> ''.
+    SELECT COUNT(*) FROM seocompotx INTO @lv_exp_compo_all
+      WHERE clsname = @c_class AND descript <> ''.
+    SELECT COUNT(*) FROM seosubcotx INTO @lv_exp_subcotx
+      WHERE clsname = @c_class AND langu = 'E' AND descript <> ''.
+
+    zcl_abapgit_ortec_ser_pref_oo=>prepare(
+      it_tadir    = VALUE #( ( object = 'CLAS' obj_name = c_class )
+                             ( object = 'PROG' obj_name = 'RSPARAM' ) )
+      iv_language = 'E' ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_oo=>mv_prepared ).
+    cl_abap_unit_assert=>assert_equals( exp = 'E' act = zcl_abapgit_ortec_ser_pref_oo=>mv_language ).
+    " only the CLAS row is cached, the PROG row is ignored
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_pref_oo=>mt_classtx ) ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_class(
+      EXPORTING iv_clsname = c_class iv_language = 'E'
+      IMPORTING et_descriptions = lt_classtx ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_classtx act = lines( lt_classtx ) ).
+    LOOP AT lt_classtx INTO DATA(ls_classtx).
+      cl_abap_unit_assert=>assert_differs( exp = 'E' act = ls_classtx-langu ).
+      cl_abap_unit_assert=>assert_initial( ls_classtx-clsname ).
+    ENDLOOP.
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_compo(
+      EXPORTING iv_clsname = c_class iv_language = 'E'
+      IMPORTING et_descriptions = lt_compotx ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_compotx act = lines( lt_compotx ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lv_exp_compotx > 0 ) ).
+
+    zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_compo(
+      EXPORTING iv_clsname = c_class iv_language = space
+      IMPORTING et_descriptions = lt_compo_all ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_compo_all act = lines( lt_compo_all ) ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_subco(
+      EXPORTING iv_clsname = c_class iv_language = 'E'
+      IMPORTING et_descriptions = lt_subcotx ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_subcotx act = lines( lt_subcotx ) ).
+  ENDMETHOD.
+
+  METHOD prepare_interface.
+    DATA lt_subcotx TYPE zif_abapgit_oo_object_fnc=>ty_seosubcotx_tt.
+
+    zcl_abapgit_ortec_ser_pref_oo=>prepare(
+      it_tadir    = VALUE #( ( object = 'INTF' obj_name = c_intf ) )
+      iv_language = 'E' ).
+
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_class( iv_clsname = c_intf iv_language = 'E' ) ).
+    " an interface without parameters still yields a (possibly empty) cache entry = HIT
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_subco(
+      EXPORTING iv_clsname = c_intf iv_language = space
+      IMPORTING et_descriptions = lt_subcotx ) ).
+  ENDMETHOD.
+
+  METHOD prepare_without_oo_objects.
+    zcl_abapgit_ortec_ser_pref_oo=>prepare(
+      it_tadir    = VALUE #( ( object = 'PROG' obj_name = 'RSPARAM' ) )
+      iv_language = 'E' ).
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_oo=>mv_prepared ).
+    cl_abap_unit_assert=>assert_equals( exp = 'E' act = zcl_abapgit_ortec_ser_pref_oo=>mv_language ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_oo=>mt_classtx ).
+  ENDMETHOD.
+
+  METHOD getters_not_prepared.
+    DATA lt_classtx TYPE zif_abapgit_oo_object_fnc=>ty_seoclasstx_tt.
+    DATA lt_compotx TYPE zif_abapgit_oo_object_fnc=>ty_seocompotx_tt.
+    DATA lt_subcotx TYPE zif_abapgit_oo_object_fnc=>ty_seosubcotx_tt.
+
+    " cached rows must be ignored while MV_PREPARED is false
+    INSERT VALUE #( clsname = c_class ) INTO TABLE zcl_abapgit_ortec_ser_pref_oo=>mt_classtx.
+    INSERT VALUE #( clsname = c_class ) INTO TABLE zcl_abapgit_ortec_ser_pref_oo=>mt_compotx.
+    INSERT VALUE #( clsname = c_class ) INTO TABLE zcl_abapgit_ortec_ser_pref_oo=>mt_subcotx.
+    lt_classtx = VALUE #( ( langu = 'X' ) ).
+    lt_compotx = VALUE #( ( langu = 'X' ) ).
+    lt_subcotx = VALUE #( ( langu = 'X' ) ).
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_class(
+      EXPORTING iv_clsname = c_class iv_language = 'E'
+      IMPORTING et_descriptions = lt_classtx ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_compo(
+      EXPORTING iv_clsname = c_class iv_language = 'E'
+      IMPORTING et_descriptions = lt_compotx ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_subco(
+      EXPORTING iv_clsname = c_class iv_language = 'E'
+      IMPORTING et_descriptions = lt_subcotx ) ).
+    cl_abap_unit_assert=>assert_initial( lt_classtx ).
+    cl_abap_unit_assert=>assert_initial( lt_compotx ).
+    cl_abap_unit_assert=>assert_initial( lt_subcotx ).
+  ENDMETHOD.
+
+  METHOD getters_unknown_class.
+    zcl_abapgit_ortec_ser_pref_oo=>mv_prepared = abap_true.
+
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_class( iv_clsname = 'ZCL_NOT_CACHED' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_compo( iv_clsname = 'ZCL_NOT_CACHED' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_subco( iv_clsname = 'ZCL_NOT_CACHED' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD single_object_round_trip.
+    DATA lt_classtx_before TYPE zif_abapgit_oo_object_fnc=>ty_seoclasstx_tt.
+    DATA lt_compotx_before TYPE zif_abapgit_oo_object_fnc=>ty_seocompotx_tt.
+    DATA lt_subcotx_before TYPE zif_abapgit_oo_object_fnc=>ty_seosubcotx_tt.
+    DATA lt_classtx_after TYPE zif_abapgit_oo_object_fnc=>ty_seoclasstx_tt.
+    DATA lt_compotx_after TYPE zif_abapgit_oo_object_fnc=>ty_seocompotx_tt.
+    DATA lt_subcotx_after TYPE zif_abapgit_oo_object_fnc=>ty_seosubcotx_tt.
+
+    zcl_abapgit_ortec_ser_pref_oo=>prepare(
+      it_tadir    = VALUE #( ( object = 'CLAS' obj_name = c_class ) )
+      iv_language = 'E' ).
+    zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_class(
+      EXPORTING iv_clsname = c_class iv_language = 'E' IMPORTING et_descriptions = lt_classtx_before ).
+    zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_compo(
+      EXPORTING iv_clsname = c_class iv_language = space IMPORTING et_descriptions = lt_compotx_before ).
+    zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_subco(
+      EXPORTING iv_clsname = c_class iv_language = space IMPORTING et_descriptions = lt_subcotx_before ).
+
+    DATA(lv_buffer) = zcl_abapgit_ortec_ser_pref_oo=>extract_for_object(
+      VALUE #( object = 'CLAS' obj_name = c_class ) ).
+    cl_abap_unit_assert=>assert_not_initial( lv_buffer ).
+
+    zcl_abapgit_ortec_ser_pref_oo=>clear( ).
+    zcl_abapgit_ortec_ser_pref_oo=>inject_from_buffer( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_oo=>mv_prepared ).
+    cl_abap_unit_assert=>assert_equals( exp = 'E' act = zcl_abapgit_ortec_ser_pref_oo=>mv_language ).
+    zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_class(
+      EXPORTING iv_clsname = c_class iv_language = 'E' IMPORTING et_descriptions = lt_classtx_after ).
+    zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_compo(
+      EXPORTING iv_clsname = c_class iv_language = space IMPORTING et_descriptions = lt_compotx_after ).
+    zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_subco(
+      EXPORTING iv_clsname = c_class iv_language = space IMPORTING et_descriptions = lt_subcotx_after ).
+
+    cl_abap_unit_assert=>assert_equals( exp = lt_classtx_before act = lt_classtx_after ).
+    cl_abap_unit_assert=>assert_equals( exp = lt_compotx_before act = lt_compotx_after ).
+    cl_abap_unit_assert=>assert_equals( exp = lt_subcotx_before act = lt_subcotx_after ).
+  ENDMETHOD.
+
+  METHOD extract_object_non_oo_initial.
+    INSERT VALUE #( clsname = 'RSPARAM' ) INTO TABLE zcl_abapgit_ortec_ser_pref_oo=>mt_classtx.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_oo=>extract_for_object(
+      VALUE #( object = 'PROG' obj_name = 'RSPARAM' ) ) ).
+  ENDMETHOD.
+
+  METHOD extract_object_uncached.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_oo=>extract_for_object(
+      VALUE #( object = 'INTF' obj_name = 'ZIF_NOT_CACHED' ) ) ).
+  ENDMETHOD.
+
+  METHOD inject_initial_buffer_noop.
+    DATA lv_empty TYPE xstring.
+
+    zcl_abapgit_ortec_ser_pref_oo=>inject_from_buffer( lv_empty ).
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_oo=>mv_prepared ).
+  ENDMETHOD.
+
+  METHOD inject_keeps_language_if_none.
+    DATA lt_classtx TYPE zcl_abapgit_ortec_ser_pref_oo=>ty_classtx_cache_tt.
+    DATA lt_compotx TYPE zcl_abapgit_ortec_ser_pref_oo=>ty_compotx_cache_tt.
+    DATA lt_subcotx TYPE zcl_abapgit_ortec_ser_pref_oo=>ty_subcotx_cache_tt.
+    DATA lv_language TYPE spras.
+    DATA lv_buffer TYPE xstring.
+
+    INSERT VALUE #( clsname = 'ZCL_INJ_A' ) INTO TABLE lt_classtx.
+    INSERT VALUE #( clsname = 'ZCL_INJ_A' ) INTO TABLE lt_compotx.
+    INSERT VALUE #( clsname = 'ZCL_INJ_A' ) INTO TABLE lt_subcotx.
+    EXPORT classtx = lt_classtx
+           compotx = lt_compotx
+           subcotx = lt_subcotx
+           language = lv_language
+      TO DATA BUFFER lv_buffer.
+
+    zcl_abapgit_ortec_ser_pref_oo=>mv_language = 'D'.
+    zcl_abapgit_ortec_ser_pref_oo=>inject_from_buffer( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_equals( exp = 'D' act = zcl_abapgit_ortec_ser_pref_oo=>mv_language ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_oo=>mv_prepared ).
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_compo( iv_clsname = 'ZCL_INJ_A' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD batch_keeps_language_if_none.
+    DATA lt_classtx TYPE zcl_abapgit_ortec_ser_pref_oo=>ty_classtx_cache_tt.
+    DATA lt_compotx TYPE zcl_abapgit_ortec_ser_pref_oo=>ty_compotx_cache_tt.
+    DATA lt_subcotx TYPE zcl_abapgit_ortec_ser_pref_oo=>ty_subcotx_cache_tt.
+    DATA lv_language TYPE spras.
+    DATA lv_buffer TYPE xstring.
+
+    DATA(ls_hdr) = VALUE zaog_ser_env_bhdr( wire_format_version = 1 provider_id = 'SER_OO01' object_count = 1 ).
+    DATA(lt_entries) = VALUE zaog_ser_env_bentry_tt( ( obj_type = 'CLAS' obj_name = 'ZCL_INJ_B' state = 'P' ) ).
+    INSERT VALUE #( clsname = 'ZCL_INJ_B' ) INTO TABLE lt_subcotx.
+    EXPORT hdr      = ls_hdr
+           entries  = lt_entries
+           classtx  = lt_classtx
+           compotx  = lt_compotx
+           subcotx  = lt_subcotx
+           language = lv_language
+      TO DATA BUFFER lv_buffer.
+
+    zcl_abapgit_ortec_ser_pref_oo=>mv_language = 'D'.
+    zcl_abapgit_ortec_ser_pref_oo=>inject_batch_from_buffer( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_equals( exp = 'D' act = zcl_abapgit_ortec_ser_pref_oo=>mv_language ).
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_subco( iv_clsname = 'ZCL_INJ_B' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD clear_oo_cache_keeps_state.
+    zcl_abapgit_ortec_ser_pref_oo=>mv_language = 'E'.
+    zcl_abapgit_ortec_ser_pref_oo=>mv_prepared = abap_true.
+    INSERT VALUE #( clsname = c_class ) INTO TABLE zcl_abapgit_ortec_ser_pref_oo=>mt_classtx.
+    INSERT VALUE #( clsname = c_class ) INTO TABLE zcl_abapgit_ortec_ser_pref_oo=>mt_compotx.
+    INSERT VALUE #( clsname = c_class ) INTO TABLE zcl_abapgit_ortec_ser_pref_oo=>mt_subcotx.
+
+    zcl_abapgit_ortec_ser_pref_oo=>clear_oo_cache( ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_oo=>mt_classtx ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_oo=>mt_compotx ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_oo=>mt_subcotx ).
+    " narrower than CLEAR: language and prepared flag survive
+    cl_abap_unit_assert=>assert_equals( exp = 'E' act = zcl_abapgit_ortec_ser_pref_oo=>mv_language ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_oo=>mv_prepared ).
+  ENDMETHOD.
+
+  METHOD batch_skips_non_oo_rows.
+    DATA ls_hdr TYPE zaog_ser_env_bhdr.
+    DATA lt_entries TYPE zaog_ser_env_bentry_tt.
+    DATA lt_classtx TYPE zcl_abapgit_ortec_ser_pref_oo=>ty_classtx_cache_tt.
+    DATA lt_compotx TYPE zcl_abapgit_ortec_ser_pref_oo=>ty_compotx_cache_tt.
+    DATA lt_subcotx TYPE zcl_abapgit_ortec_ser_pref_oo=>ty_subcotx_cache_tt.
+    DATA lv_language TYPE spras.
+
+    zcl_abapgit_ortec_ser_pref_oo=>prepare(
+      it_tadir    = VALUE #( ( object = 'CLAS' obj_name = c_class ) )
+      iv_language = 'E' ).
+
+    DATA(lv_buffer) = zcl_abapgit_ortec_ser_pref_oo=>extract_for_batch( VALUE #(
+      ( object = 'PROG' obj_name = 'RSPARAM' )
+      ( object = 'CLAS' obj_name = c_class ) ) ).
+
+    IMPORT hdr      = ls_hdr
+           entries  = lt_entries
+           classtx  = lt_classtx
+           compotx  = lt_compotx
+           subcotx  = lt_subcotx
+           language = lv_language
+      FROM DATA BUFFER lv_buffer.
+
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = ls_hdr-object_count ).
+    cl_abap_unit_assert=>assert_equals( exp = 'SER_OO01' act = ls_hdr-provider_id ).
+    cl_abap_unit_assert=>assert_equals( exp = 'E' act = lv_language ).
+    READ TABLE lt_entries INDEX 1 INTO DATA(ls_entry).
+    cl_abap_unit_assert=>assert_equals( exp = 'CLAS' act = ls_entry-obj_type ).
+    cl_abap_unit_assert=>assert_equals( exp = 'P' act = ls_entry-state ).
+    cl_abap_unit_assert=>assert_true( xsdbool( ls_entry-actual_bytes > 0 ) ).
+  ENDMETHOD.
+
+  METHOD inject_classtx_only.
+    INSERT VALUE #( clsname = 'ZCL_TX_ONLY' ) INTO TABLE zcl_abapgit_ortec_ser_pref_oo=>mt_classtx.
+    zcl_abapgit_ortec_ser_pref_oo=>mv_language = 'E'.
+    DATA(lv_buffer) = zcl_abapgit_ortec_ser_pref_oo=>extract_for_object(
+      VALUE #( object = 'CLAS' obj_name = 'ZCL_TX_ONLY' ) ).
+
+    zcl_abapgit_ortec_ser_pref_oo=>clear( ).
+    zcl_abapgit_ortec_ser_pref_oo=>inject_from_buffer( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_class( iv_clsname = 'ZCL_TX_ONLY' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_compo( iv_clsname = 'ZCL_TX_ONLY' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_ser_pref_oo=>get_descriptions_subco( iv_clsname = 'ZCL_TX_ONLY' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD inject_foreign_cluster.
+    " a valid data cluster without any of the expected IDs leaves the caches untouched
+    DATA lv_buffer TYPE xstring.
+    DATA lv_other TYPE i VALUE 42.
+
+    EXPORT other = lv_other TO DATA BUFFER lv_buffer.
+    zcl_abapgit_ortec_ser_pref_oo=>inject_from_buffer( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_oo=>mt_classtx ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_oo=>mv_language ).
+  ENDMETHOD.
+
+  METHOD batch_initial_buffer_noop.
+    DATA lv_empty TYPE xstring.
+
+    zcl_abapgit_ortec_ser_pref_oo=>inject_batch_from_buffer( lv_empty ).
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_oo=>mv_prepared ).
   ENDMETHOD.
 
 ENDCLASS.

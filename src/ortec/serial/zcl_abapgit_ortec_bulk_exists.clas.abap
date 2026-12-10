@@ -148,6 +148,15 @@ CLASS zcl_abapgit_ortec_bulk_exists DEFINITION
       IMPORTING iv_obj_name         TYPE tadir-obj_name
       RETURNING VALUE(rv_generated) TYPE abap_bool.
 
+    "! Test seam: raises a DB error inside the bulk SELECT blocks when
+    "! gv_simulate_db_error is set (only ever by unit tests), so the
+    "! fallback to the standard per-object check can be tested.
+    CLASS-METHODS raise_simulated_db_error
+      RAISING cx_sy_open_sql_db.
+
+    "! Test seam, never set in production code. See raise_simulated_db_error.
+    CLASS-DATA gv_simulate_db_error TYPE abap_bool.
+
 ENDCLASS.
 
 CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
@@ -168,6 +177,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         SELECT domname
           FROM dd01l
           INTO TABLE @et_existing
@@ -194,6 +204,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         SELECT object
           FROM dokil
           INTO TABLE @et_existing
@@ -224,6 +235,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         SELECT area
           FROM tlibg
           INTO TABLE @et_existing
@@ -259,6 +271,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         SELECT arbgb
           FROM t100a
           INTO TABLE @et_existing
@@ -287,6 +300,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         SELECT progname
           FROM reposrc
           INTO TABLE @et_existing
@@ -315,6 +329,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         SELECT shlpname
           FROM dd30l
           INTO TABLE @et_existing
@@ -343,6 +358,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         SELECT loio_id
           FROM smimloio
           INTO TABLE @et_existing
@@ -379,6 +395,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         SELECT objectname, objecttype
           FROM objh
           INTO TABLE @et_existing
@@ -408,6 +425,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         SELECT tcode
           FROM tstc
           INTO TABLE @et_existing
@@ -436,6 +454,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         SELECT typename
           FROM dd40l
           INTO TABLE @et_existing
@@ -765,6 +784,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         " All versions (active and inactive) — same coverage as the standard fallback to DD02L
         SELECT tabname
           FROM dd02l
@@ -804,6 +824,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         " DD04L holds all versions (active and inactive) — equivalent to the
         " DD_GET_NAMETAB_HEADER miss-path fallback in the standard DTEL~EXISTS
         SELECT rollname
@@ -840,6 +861,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         " Step 1: existence + category via SEOCLASSDF
         " version '0'/'1' matches the behavior of SEO_CLASS_EXISTENCE_CHECK
         SELECT clsname, version, category, clsproxy
@@ -896,6 +918,7 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     TRY.
+        raise_simulated_db_error( ).
         " Step 1: existence via SEOCLASSDF (version '0'/'1' = inactive or active)
         SELECT clsname
           FROM seoclassdf
@@ -963,5 +986,11 @@ CLASS zcl_abapgit_ortec_bulk_exists IMPLEMENTATION.
     ENDIF.
 
     rv_generated = boolc( sy-subrc = 0 ).
+  ENDMETHOD.
+
+  METHOD raise_simulated_db_error.
+    IF gv_simulate_db_error = abap_true.
+      RAISE EXCEPTION TYPE cx_sy_open_sql_db.
+    ENDIF.
   ENDMETHOD.
 ENDCLASS.

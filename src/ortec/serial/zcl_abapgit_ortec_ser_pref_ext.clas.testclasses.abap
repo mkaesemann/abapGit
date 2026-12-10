@@ -1,4 +1,7 @@
-CLASS zcl_abapgit_ortec_ser_pref_ext DEFINITION LOCAL FRIENDS ltcl_dd_batch_wire ltcl_tabl_batch_wire ltcl_prog_batch_wire ltcl_fugr_batch_wire.
+CLASS ltcl_prepare_lookup DEFINITION DEFERRED.
+CLASS ltcl_batch_reject DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_ser_pref_ext DEFINITION LOCAL FRIENDS ltcl_dd_batch_wire ltcl_tabl_batch_wire ltcl_prog_batch_wire ltcl_fugr_batch_wire
+  ltcl_prepare_lookup ltcl_batch_reject.
 
 CLASS ltcl_doma_parity DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
 
@@ -1215,6 +1218,826 @@ CLASS ltcl_fugr_batch_wire IMPLEMENTATION.
       IMPORTING ev_rfc_fields_valid = ev_rfc_fields_valid ).
 
     cl_abap_unit_assert=>assert_false( ev_rfc_fields_valid ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+
+CLASS ltcl_prepare_lookup DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+
+  " PREPARE + per-type getters + the single-object EXTRACT_FOR_OBJECT /
+  " INJECT_FROM_BUFFER round trip. Fixtures are real, stable SAP_BASIS /
+  " SAP standard objects that are only READ (never changed):
+  "   DTEL MANDT, DOMA XFELD, TABL SFLIGHT, FUGR SCFG (main program
+  "   SAPLSCFG), TRAN SE38 (TSTCA rows) and OB51 (parameter transaction,
+  "   TSTCP row), TOBJ V_T009_A (TDDAT/TVDIR/TVIMF rows), ENHS
+  "   ES_ACCESS_A032. Assertions only check facts that hold for any
+  "   content of these objects (checked/HIT markers, keys) - data-shape
+  "   branches are driven by friend access to the private caches.
+
+  PRIVATE SECTION.
+    CONSTANTS c_unknown TYPE sobj_name VALUE 'ZZZ_ORTEC_NEVER_EXISTS_X'.
+
+    METHODS setup.
+    METHODS teardown.
+
+    METHODS prepare_all_types.
+
+    METHODS prepare_all_types_hits    FOR TESTING.
+    METHODS getters_miss_and_language FOR TESTING.
+    METHODS dtel_doma_i18n            FOR TESTING.
+    METHODS prepare_unknown_only      FOR TESTING.
+    METHODS object_round_trip_all     FOR TESTING.
+    METHODS object_miss_is_initial    FOR TESTING.
+    METHODS object_fugr_enlfdir_func  FOR TESTING.
+    METHODS inject_object_edge_cases  FOR TESTING.
+    METHODS batch_fugr_real_round_trip FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS batch_extract_no_language FOR TESTING.
+    METHODS batch_extract_mixed_hits  FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS dd_batch_partial_and_lang FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS batch_all_miss_is_initial FOR TESTING.
+    METHODS prepare_wider_ddic_set    FOR TESTING.
+
+ENDCLASS.
+
+
+CLASS ltcl_prepare_lookup IMPLEMENTATION.
+
+  METHOD setup.
+    zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+  ENDMETHOD.
+
+  METHOD prepare_all_types.
+    zcl_abapgit_ortec_ser_pref_ext=>prepare(
+      it_tadir    = VALUE #(
+        ( object = 'DTEL' obj_name = 'MANDT' )
+        ( object = 'DOMA' obj_name = 'XFELD' )
+        ( object = 'ENHS' obj_name = 'ES_ACCESS_A032' )
+        ( object = 'FUGR' obj_name = 'SUNI' )
+        ( object = 'PROG' obj_name = 'SAPLSCFG' )
+        ( object = 'SMIM' obj_name = '0000C9D2BA781ED38FA8046F12835B3B' )
+        ( object = 'TOBJ' obj_name = 'V_T009_AV' )
+        ( object = 'TOBJ' obj_name = 'X' )
+        ( object = 'TRAN' obj_name = 'SE38' )
+        ( object = 'TRAN' obj_name = 'OB51' )
+        ( object = 'TABL' obj_name = 'SFLIGHT' )
+        ( object = 'CLAS' obj_name = 'CL_ABAP_TYPEDESCR' ) )
+      iv_language = 'E' ).
+  ENDMETHOD.
+
+  METHOD prepare_all_types_hits.
+    DATA ls_dd04v TYPE dd04v.
+    DATA ls_tobj TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_tobj_data.
+    DATA ls_tran TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_tran_data.
+    DATA lt_enlfdir TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_enlfdir_tt.
+    DATA ls_loio TYPE smimloio.
+
+    prepare_all_types( ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_data(
+      EXPORTING iv_rollname = 'MANDT' iv_language = 'E'
+      IMPORTING es_dd04v    = ls_dd04v ) ).
+    cl_abap_unit_assert=>assert_equals( act = ls_dd04v-rollname exp = 'MANDT' ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_doma_data(
+      iv_domname = 'XFELD' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_enhs_abap_language_vers(
+      iv_enhspot = 'ES_ACCESS_A032' ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_areat(
+      iv_area = 'SUNI' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_enlfdir(
+      EXPORTING iv_area    = 'SUNI'
+      IMPORTING et_enlfdir = lt_enlfdir ) ).
+    cl_abap_unit_assert=>assert_not_initial( lt_enlfdir ).
+    READ TABLE lt_enlfdir INTO DATA(ls_enlfdir) INDEX 1.
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_func_metadata(
+      iv_funcname = ls_enlfdir-funcname ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_prog_tpool_languages(
+      iv_program = 'SAPLSCFG' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_smim_loio(
+      EXPORTING iv_loio_id  = '0000C9D2BA781ED38FA8046F12835B3B'
+      IMPORTING es_smimloio = ls_loio ) ).
+    cl_abap_unit_assert=>assert_equals( act = ls_loio-loio_id exp = '0000C9D2BA781ED38FA8046F12835B3B' ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_tobj_data(
+      EXPORTING iv_tabname = 'V_T009_A'
+      IMPORTING es_data    = ls_tobj ) ).
+    cl_abap_unit_assert=>assert_equals( act = ls_tobj-tddat-tabname exp = 'V_T009_A' ).
+    cl_abap_unit_assert=>assert_not_initial( ls_tobj-tvimf ).
+    " TOBJ name of length 1 has no table part and is never collected
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_ser_pref_ext=>mt_tobj ) exp = 1 ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_tran_data(
+      EXPORTING iv_tcode = 'SE38' iv_language = 'E'
+      IMPORTING es_data  = ls_tran ) ).
+    cl_abap_unit_assert=>assert_not_initial( ls_tran-tstca ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_tran_data(
+      EXPORTING iv_tcode = 'OB51' iv_language = 'E'
+      IMPORTING es_data  = ls_tran ) ).
+    cl_abap_unit_assert=>assert_equals( act = ls_tran-tstcp-tcode exp = 'OB51' ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_tabl_extras( iv_tabname = 'SFLIGHT' ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_tabl_i18n(
+      iv_tabname = 'SFLIGHT' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD getters_miss_and_language.
+    prepare_all_types( ).
+
+    " wrong main language: every language-guarded getter is a MISS
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_data(
+      iv_rollname = 'MANDT' iv_language = 'D' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_doma_data(
+      iv_domname = 'XFELD' iv_language = 'D' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_areat(
+      iv_area = 'SUNI' iv_language = 'D' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_prog_tpool_languages(
+      iv_program = 'SAPLSCFG' iv_language = 'D' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_tran_data(
+      iv_tcode = 'SE38' iv_language = 'D' ) ).
+
+    " right language, unknown key
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_data(
+      iv_rollname = 'ZZZ_NOPE' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_i18n(
+      iv_rollname = 'ZZZ_NOPE' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_doma_i18n(
+      iv_domname = 'ZZZ_NOPE' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_enhs_abap_language_vers(
+      iv_enhspot = 'ZZZ_NOPE' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_areat(
+      iv_area = 'ZZZ_NOPE' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_enlfdir(
+      iv_area = 'ZZZ_NOPE' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_prog_tpool_languages(
+      iv_program = 'ZZZ_NOPE' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_smim_loio(
+      iv_loio_id = 'ZZZ_NOPE' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_smim_phf(
+      iv_loio_id = 'ZZZ_NOPE' iv_phio_id = 'ZZZ_NOPE' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_tobj_data(
+      iv_tabname = 'ZZZ_NOPE' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_tran_data(
+      iv_tcode = 'ZZZ_NOPE' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_tabl_extras(
+      iv_tabname = 'ZZZ_NOPE' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_tabl_i18n(
+      iv_tabname = 'ZZZ_NOPE' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD dtel_doma_i18n.
+    DATA lt_langs TYPE zcl_abapgit_ortec_ser_pref=>ty_langu_tt.
+    DATA lt_dtel_texts TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_dtel_i18n_texts.
+    DATA lt_dd01v TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_dd01v_i18n_tt.
+    DATA lt_dd07v TYPE dd07v_tab.
+    DATA ls_smim TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_smim_phf_data.
+
+    " deterministic i18n content via friend access
+    zcl_abapgit_ortec_ser_pref_ext=>mv_language = 'E'.
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_dtel_cache(
+        rollname   = 'ZZZ_DTEL'
+        dd04t_i18n = VALUE #( ( rollname = 'ZZZ_DTEL' ddlanguage = 'F' ddtext = 'f' )
+                              ( rollname = 'ZZZ_DTEL' ddlanguage = 'D' ddtext = 'd' )
+                              ( rollname = 'ZZZ_DTEL' ddlanguage = 'E' ddtext = 'e' ) ) )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_dtel.
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_i18n(
+      EXPORTING iv_rollname   = 'ZZZ_DTEL' iv_language = 'E'
+      IMPORTING et_i18n_langs = lt_langs et_dtel_texts = lt_dtel_texts ) ).
+    cl_abap_unit_assert=>assert_equals( act = lt_langs exp = VALUE zcl_abapgit_ortec_ser_pref=>ty_langu_tt( ( 'D' ) ( 'F' ) ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_dtel_texts ) exp = 2 ).
+
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_doma_cache(
+        domname        = 'ZZZ_DOMA'
+        dd01v_i18n     = VALUE #( ( domname = 'ZZZ_DOMA' ddlanguage = 'F' )
+                                  ( domname = 'ZZZ_DOMA' ddlanguage = 'D' ) )
+        dd07v_tab_i18n = VALUE #( ( domname = 'ZZZ_DOMA' ddlanguage = 'D' valpos = '0001' ) ) )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_doma.
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_doma_i18n(
+      EXPORTING iv_domname    = 'ZZZ_DOMA'
+      IMPORTING et_i18n_langs = lt_langs et_dd01v_i18n = lt_dd01v et_dd07v_i18n = lt_dd07v ) ).
+    cl_abap_unit_assert=>assert_equals( act = lt_langs exp = VALUE zcl_abapgit_ortec_ser_pref=>ty_langu_tt( ( 'D' ) ( 'F' ) ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_dd01v ) exp = 2 ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_dd07v ) exp = 1 ).
+
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_smim_phf_cache(
+        loio_id = 'L1' phio_id = 'P1' data = VALUE #( file_name = 'a.png' mimetype = 'image/png' ) )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_smim_phf.
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_smim_phf(
+      EXPORTING iv_loio_id = 'L1' iv_phio_id = 'P1'
+      IMPORTING es_data    = ls_smim ) ).
+    cl_abap_unit_assert=>assert_equals( act = ls_smim-file_name exp = 'a.png' ).
+
+    " real XFELD domain: header + i18n read from DDIC in one PREPARE
+    zcl_abapgit_ortec_ser_pref_ext=>prepare(
+      it_tadir    = VALUE #( ( object = 'DOMA' obj_name = 'XFELD' ) ( object = 'DTEL' obj_name = 'MANDT' ) )
+      iv_language = 'E' ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_doma_i18n(
+      EXPORTING iv_domname    = 'XFELD'
+      IMPORTING et_i18n_langs = lt_langs ) ).
+    READ TABLE lt_langs TRANSPORTING NO FIELDS WITH KEY table_line = 'E'.
+    cl_abap_unit_assert=>assert_subrc( exp = 4 ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_i18n(
+      EXPORTING iv_rollname   = 'MANDT' iv_language = 'E'
+      IMPORTING et_i18n_langs = lt_langs ) ).
+    READ TABLE lt_langs TRANSPORTING NO FIELDS WITH KEY table_line = 'E'.
+    cl_abap_unit_assert=>assert_subrc( exp = 4 ).
+  ENDMETHOD.
+
+  METHOD prepare_unknown_only.
+    " every DDIC/repository lookup finds nothing: each PREPARE_* returns
+    " early or leaves only the checked marker rows
+    zcl_abapgit_ortec_ser_pref_ext=>prepare(
+      it_tadir    = VALUE #(
+        ( object = 'DTEL' obj_name = c_unknown )
+        ( object = 'DOMA' obj_name = c_unknown ) )
+      iv_language = 'E' ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_dtel ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_doma ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_ser_pref_ext=>mv_language exp = 'E' ).
+
+    " empty TADIR: nothing to read at all
+    zcl_abapgit_ortec_ser_pref_ext=>prepare( it_tadir = VALUE #( ) iv_language = 'E' ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_tran ).
+  ENDMETHOD.
+
+  METHOD object_round_trip_all.
+    DATA lt_buffers TYPE STANDARD TABLE OF xstring WITH DEFAULT KEY.
+
+    prepare_all_types( ).
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_smim_phf_cache(
+        loio_id = '0000C9D2BA781ED38FA8046F12835B3B' phio_id = 'P1' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_smim_phf.
+
+    DATA(lt_tadir) = VALUE zif_abapgit_definitions=>ty_tadir_tt(
+      ( object = 'DTEL' obj_name = 'MANDT' )
+      ( object = 'ENHS' obj_name = 'ES_ACCESS_A032' )
+      ( object = 'FUGR' obj_name = 'SUNI' )
+      ( object = 'PROG' obj_name = 'SAPLSCFG' )
+      ( object = 'SMIM' obj_name = '0000C9D2BA781ED38FA8046F12835B3B' )
+      ( object = 'TOBJ' obj_name = 'V_T009_AV' )
+      ( object = 'TRAN' obj_name = 'SE38' ) ).
+    LOOP AT lt_tadir INTO DATA(ls_tadir).
+      DATA(lv_buffer) = zcl_abapgit_ortec_ser_pref_ext=>extract_for_object( ls_tadir ).
+      cl_abap_unit_assert=>assert_not_initial( act = lv_buffer msg = |{ ls_tadir-object }| ).
+      APPEND lv_buffer TO lt_buffers.
+    ENDLOOP.
+
+    " each inject replaces the caches with exactly that object's data
+    zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+    LOOP AT lt_buffers INTO lv_buffer.
+      zcl_abapgit_ortec_ser_pref_ext=>inject_from_buffer( lv_buffer ).
+      CASE sy-tabix.
+        WHEN 1.
+          cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_data(
+            iv_rollname = 'MANDT' iv_language = 'E' ) ).
+        WHEN 2.
+          cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_enhs_abap_language_vers(
+            iv_enhspot = 'ES_ACCESS_A032' ) ).
+          cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_data(
+            iv_rollname = 'MANDT' iv_language = 'E' ) ).
+        WHEN 3.
+          cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_areat(
+            iv_area = 'SUNI' iv_language = 'E' ) ).
+          cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_prog_tpool_languages(
+            iv_program = 'SAPLSUNI' iv_language = 'E' ) ).
+          cl_abap_unit_assert=>assert_not_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_func_meta ).
+        WHEN 4.
+          cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_prog_tpool_languages(
+            iv_program = 'SAPLSCFG' iv_language = 'E' ) ).
+        WHEN 5.
+          cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_smim_loio(
+            iv_loio_id = '0000C9D2BA781ED38FA8046F12835B3B' ) ).
+          cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_smim_phf(
+            iv_loio_id = '0000C9D2BA781ED38FA8046F12835B3B' iv_phio_id = 'P1' ) ).
+        WHEN 6.
+          cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_tobj_data(
+            iv_tabname = 'V_T009_A' ) ).
+        WHEN 7.
+          cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_tran_data(
+            iv_tcode = 'SE38' iv_language = 'E' ) ).
+      ENDCASE.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD object_miss_is_initial.
+    zcl_abapgit_ortec_ser_pref_ext=>mv_language = 'E'.
+    DATA(lt_tadir) = VALUE zif_abapgit_definitions=>ty_tadir_tt(
+      ( object = 'DTEL' obj_name = c_unknown )
+      ( object = 'ENHS' obj_name = c_unknown )
+      ( object = 'FUGR' obj_name = 'ZZZ_NOPE' )
+      ( object = 'PROG' obj_name = c_unknown )
+      ( object = 'SMIM' obj_name = c_unknown )
+      ( object = 'TOBJ' obj_name = c_unknown )
+      ( object = 'TOBJ' obj_name = 'X' )
+      ( object = 'TRAN' obj_name = 'ZZZ_NOPE' )
+      ( object = 'CLAS' obj_name = c_unknown ) ).
+    LOOP AT lt_tadir INTO DATA(ls_tadir).
+      cl_abap_unit_assert=>assert_initial(
+        act = zcl_abapgit_ortec_ser_pref_ext=>extract_for_object( ls_tadir )
+        msg = |{ ls_tadir-object } { ls_tadir-obj_name }| ).
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD object_fugr_enlfdir_func.
+    " ENLFDIR row whose function module has no metadata row: the group is
+    " still extracted, only the missing FM metadata is skipped
+    zcl_abapgit_ortec_ser_pref_ext=>mv_language = 'E'.
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_fugr_enlfdir_cache(
+        area    = 'ZZZ_AREA'
+        enlfdir = VALUE #( ( funcname = 'ZZZ_FM_META' area = 'ZZZ_AREA' )
+                           ( funcname = 'ZZZ_FM_NO_META' area = 'ZZZ_AREA' ) ) )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_enlfdir.
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_fugr_func_meta(
+        funcname = 'ZZZ_FM_META' rfcscope = 'X' rfcvers = 'V1' rfc_fields_valid = abap_true )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_func_meta.
+
+    DATA(lv_buffer) = zcl_abapgit_ortec_ser_pref_ext=>extract_for_object(
+      VALUE #( object = 'FUGR' obj_name = 'ZZZ_AREA' ) ).
+    cl_abap_unit_assert=>assert_not_initial( lv_buffer ).
+
+    zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+    zcl_abapgit_ortec_ser_pref_ext=>inject_from_buffer( lv_buffer ).
+
+    DATA lv_scope TYPE char01.
+    DATA lv_vers TYPE char10.
+    DATA lv_valid TYPE abap_bool.
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_func_metadata(
+      EXPORTING iv_funcname         = 'ZZZ_FM_META'
+      IMPORTING ev_rfcscope         = lv_scope
+                ev_rfcvers          = lv_vers
+                ev_rfc_fields_valid = lv_valid ) ).
+    cl_abap_unit_assert=>assert_equals( act = lv_scope exp = 'X' ).
+    cl_abap_unit_assert=>assert_equals( act = lv_vers exp = 'V1' ).
+    cl_abap_unit_assert=>assert_true( lv_valid ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_func_metadata(
+      iv_funcname = 'ZZZ_FM_NO_META' ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_enlfdir( iv_area = 'ZZZ_AREA' ) ).
+  ENDMETHOD.
+
+  METHOD inject_object_edge_cases.
+    DATA lt_dtel TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_dtel_cache_tt.
+    DATA lv_buffer TYPE xstring.
+
+    " initial buffer: nothing happens, caches untouched
+    zcl_abapgit_ortec_ser_pref_ext=>mv_language = 'E'.
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_dtel_cache( rollname = 'KEEP' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_dtel.
+    zcl_abapgit_ortec_ser_pref_ext=>inject_from_buffer( lv_buffer ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_data(
+      iv_rollname = 'KEEP' iv_language = 'E' ) ).
+
+    " buffer without a language keeps the session language
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_dtel_cache( rollname = 'NEW' ) INTO TABLE lt_dtel.
+    EXPORT dtel = lt_dtel language = space TO DATA BUFFER lv_buffer COMPRESSION ON.
+    zcl_abapgit_ortec_ser_pref_ext=>inject_from_buffer( lv_buffer ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_ser_pref_ext=>mv_language exp = 'E' ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_data(
+      iv_rollname = 'NEW' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_data(
+      iv_rollname = 'KEEP' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD batch_fugr_real_round_trip.
+    DATA(lt_tadir) = VALUE zif_abapgit_definitions=>ty_tadir_tt(
+      ( object = 'FUGR' obj_name = 'SUNI' )
+      ( object = 'FUGR' obj_name = 'ZZZ_NOT_PREPARED' ) ).
+    zcl_abapgit_ortec_ser_pref_ext=>prepare(
+      it_tadir    = VALUE #( ( object = 'FUGR' obj_name = 'SUNI' ) )
+      iv_language = 'E' ).
+    DATA(lt_meta) = zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_func_meta.
+    " drop one metadata row so the extract skips it
+    LOOP AT lt_meta INTO DATA(ls_meta).
+      EXIT.
+    ENDLOOP.
+    DELETE TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_func_meta WITH TABLE KEY funcname = ls_meta-funcname.
+
+    DATA(lv_buffer) = zcl_abapgit_ortec_ser_pref_ext=>extract_for_batch_fugr( lt_tadir ).
+    cl_abap_unit_assert=>assert_not_initial( lv_buffer ).
+
+    zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+    zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer_fugr( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_enlfdir( iv_area = 'SUNI' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_enlfdir( iv_area = 'ZZZ_NOT_PREPARED' ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_func_meta )
+                                        exp = lines( lt_meta ) - 1 ).
+  ENDMETHOD.
+
+  METHOD batch_extract_no_language.
+    " PREPARE never ran in this session: every batch extract is INITIAL
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_tabl_extras_cache( tabname = 'SFLIGHT' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_tabl_extras.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>extract_for_batch_tabl(
+      VALUE #( ( object = 'TABL' obj_name = 'SFLIGHT' ) ) ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>extract_for_batch_prog(
+      VALUE #( ( object = 'PROG' obj_name = 'SAPLSCFG' ) ) ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>extract_for_batch_fugr(
+      VALUE #( ( object = 'FUGR' obj_name = 'SCFG' ) ) ) ).
+  ENDMETHOD.
+
+  METHOD batch_extract_mixed_hits.
+    DATA lt_texts TYPE zif_abapgit_object_tabl=>ty_dd02_texts.
+
+    " TABL: one hit with text, one miss; PROG: one hit, one miss
+    zcl_abapgit_ortec_ser_pref_ext=>mv_language = 'E'.
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_tabl_extras_cache( tabname = 'ZZZ_TAB_A' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_tabl_extras.
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_tabl_text_cache(
+        tabname = 'ZZZ_TAB_A' texts = VALUE #( ( ddlanguage = 'D' ddtext = 'Text' ) ) )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_tabl_text.
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_prog_lang_cache( program = 'ZZZ_PROG_A' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_prog_langs.
+
+    DATA(lv_tabl) = zcl_abapgit_ortec_ser_pref_ext=>extract_for_batch_tabl( VALUE #(
+      ( object = 'TABL' obj_name = 'ZZZ_TAB_A' ) ( object = 'TABL' obj_name = 'ZZZ_TAB_B' ) ) ).
+    DATA(lv_prog) = zcl_abapgit_ortec_ser_pref_ext=>extract_for_batch_prog( VALUE #(
+      ( object = 'PROG' obj_name = 'ZZZ_PROG_A' ) ( object = 'PROG' obj_name = 'ZZZ_PROG_B' ) ) ).
+    cl_abap_unit_assert=>assert_not_initial( lv_tabl ).
+    cl_abap_unit_assert=>assert_not_initial( lv_prog ).
+
+    zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+    zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer_tabl( lv_tabl ).
+    zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer_prog( lv_prog ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_tabl_i18n(
+      EXPORTING iv_tabname = 'ZZZ_TAB_A' iv_language = 'E'
+      IMPORTING et_dd02_texts = lt_texts ) ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_texts ) exp = 1 ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_tabl_extras( iv_tabname = 'ZZZ_TAB_B' ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_prog_tpool_languages(
+      iv_program = 'ZZZ_PROG_A' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_prog_tpool_languages(
+      iv_program = 'ZZZ_PROG_B' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD dd_batch_partial_and_lang.
+    DATA lt_doma TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_doma_cache_tt.
+    DATA lt_dtel TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_dtel_cache_tt.
+    DATA lv_buffer TYPE xstring.
+
+    " DTEL hit, DOMA miss in one batch
+    zcl_abapgit_ortec_ser_pref_ext=>mv_language = 'E'.
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_dtel_cache( rollname = 'ZZZ_DTEL' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_dtel.
+    lv_buffer = zcl_abapgit_ortec_ser_pref_ext=>extract_for_batch( VALUE #(
+      ( object = 'DTEL' obj_name = 'ZZZ_DTEL' ) ( object = 'DTEL' obj_name = 'ZZZ_DTEL_MISS' )
+      ( object = 'DOMA' obj_name = 'ZZZ_DOMA_MISS' ) ) ).
+    cl_abap_unit_assert=>assert_not_initial( lv_buffer ).
+    zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+    zcl_abapgit_ortec_ser_pref_ext=>mv_language = 'E'.
+    zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer( lv_buffer ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_data(
+      iv_rollname = 'ZZZ_DTEL' iv_language = 'E' ) ).
+
+    " initial buffer is ignored
+    CLEAR lv_buffer.
+    zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer( lv_buffer ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_dtel_data(
+      iv_rollname = 'ZZZ_DTEL' iv_language = 'E' ) ).
+
+    " a valid envelope without language keeps the session language
+    DATA(ls_hdr) = VALUE zaog_ser_dd_bhdr( wire_format_version = 1 provider_id = 'SER_DD01' object_count = 0 ).
+    DATA(lt_entries) = VALUE zaog_ser_dd_bentry_tt( ).
+    EXPORT hdr = ls_hdr entries = lt_entries doma = lt_doma dtel = lt_dtel language = space
+      TO DATA BUFFER lv_buffer COMPRESSION ON.
+    zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer( lv_buffer ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_ser_pref_ext=>mv_language exp = 'E' ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_dtel ).
+  ENDMETHOD.
+
+  METHOD batch_all_miss_is_initial.
+    " language known but every requested object is a MISS: no envelope
+    zcl_abapgit_ortec_ser_pref_ext=>mv_language = 'E'.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>extract_for_batch_tabl(
+      VALUE #( ( object = 'TABL' obj_name = c_unknown ) ) ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>extract_for_batch_prog(
+      VALUE #( ( object = 'PROG' obj_name = c_unknown ) ) ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>extract_for_batch_fugr(
+      VALUE #( ( object = 'FUGR' obj_name = 'ZZZ_NOPE' ) ) ) ).
+
+    " a group carried by ENLFDIR only (no TLIBT text row) is still a HIT
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_fugr_enlfdir_cache( area = 'ZZZ_ENLF_ONLY' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_enlfdir.
+    cl_abap_unit_assert=>assert_not_initial( zcl_abapgit_ortec_ser_pref_ext=>extract_for_batch_fugr(
+      VALUE #( ( object = 'FUGR' obj_name = 'ZZZ_ENLF_ONLY' ) ) ) ).
+  ENDMETHOD.
+
+  METHOD prepare_wider_ddic_set.
+    " broader real DDIC/repository fixture set so the bulk readers see
+    " several rows per key (multiple languages, fixed values, TDDAT rows)
+    zcl_abapgit_ortec_ser_pref_ext=>prepare(
+      it_tadir    = VALUE #(
+        ( object = 'FUGR' obj_name = 'ZZZ_NOPE' )
+        ( object = 'TABL' obj_name = 'T000' )
+        ( object = 'TABL' obj_name = 'T100' )
+        ( object = 'TABL' obj_name = 'TADIR' )
+        ( object = 'TABL' obj_name = 'SFLIGHT' )
+        ( object = 'DOMA' obj_name = 'XFELD' )
+        ( object = 'DOMA' obj_name = 'BOOLEAN' )
+        ( object = 'DOMA' obj_name = 'AS4LOCAL' )
+        ( object = 'DOMA' obj_name = 'DDREFTYPE' ) )
+      iv_language = 'E' ).
+
+    " FUGR without any function module: area markers only, no FM metadata
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_enlfdir( iv_area = 'ZZZ_NOPE' ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_func_meta ).
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_ser_pref_ext=>mt_tabl_extras ) exp = 4 ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_doma_data(
+      iv_domname = 'XFELD' iv_language = 'E' ) ).
+
+    " main language without any text rows ('Z'): DDIF_DOMA_GET semantics
+    " still deliver a header and every fixed value, texts stay initial
+    DATA ls_dd01v TYPE dd01v.
+    DATA lt_dd07v TYPE dd07v_tab.
+    zcl_abapgit_ortec_ser_pref_ext=>prepare(
+      it_tadir    = VALUE #( ( object = 'DOMA' obj_name = 'XFELD' )
+                             ( object = 'FUGR' obj_name = 'SUNI' )
+                             ( object = 'TRAN' obj_name = 'SE38' ) )
+      iv_language = 'Z' ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_doma_data(
+      EXPORTING iv_domname = 'XFELD' iv_language = 'Z'
+      IMPORTING es_dd01v   = ls_dd01v et_dd07v_tab = lt_dd07v ) ).
+    cl_abap_unit_assert=>assert_equals( act = ls_dd01v-ddlanguage exp = 'Z' ).
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_dd07v ) exp = 2 ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_areat(
+      iv_area = 'SUNI' iv_language = 'Z' ) ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+
+CLASS ltcl_batch_reject DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+
+  " Negative wire-envelope paths of INJECT_BATCH_FROM_BUFFER_TABL/_PROG/
+  " _FUGR not covered by the per-provider classes above. Every buffer is
+  " hand-built (friend access to the private payload table types); each
+  " check must reject the WHOLE buffer with ZCX_ABAPGIT_EXCEPTION before
+  " any cache mutation.
+
+  PRIVATE SECTION.
+    CONSTANTS:
+      c_tabl TYPE c LENGTH 4 VALUE 'TABL',
+      c_prog TYPE c LENGTH 4 VALUE 'PROG',
+      c_fugr TYPE c LENGTH 4 VALUE 'FUGR'.
+
+    METHODS setup.
+    METHODS teardown.
+
+    METHODS hdr
+      IMPORTING iv_provider   TYPE csequence
+                iv_count      TYPE i
+                iv_version    TYPE i DEFAULT 1
+      RETURNING VALUE(rs_hdr) TYPE zaog_ser_env_bhdr.
+
+    METHODS tabl_buffer
+      IMPORTING is_hdr           TYPE zaog_ser_env_bhdr
+                it_entries       TYPE zaog_ser_env_bentry_tt
+                it_text          TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_tabl_text_cache_tt OPTIONAL
+                it_extras        TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_tabl_extras_cache_tt OPTIONAL
+      RETURNING VALUE(rv_buffer) TYPE xstring.
+
+    METHODS prog_buffer
+      IMPORTING is_hdr           TYPE zaog_ser_env_bhdr
+                it_entries       TYPE zaog_ser_env_bentry_tt
+                it_prog          TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_prog_lang_cache_tt OPTIONAL
+      RETURNING VALUE(rv_buffer) TYPE xstring.
+
+    METHODS fugr_buffer
+      IMPORTING is_hdr           TYPE zaog_ser_env_bhdr
+                it_entries       TYPE zaog_ser_env_bentry_tt
+                it_areat         TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_fugr_areat_cache_tt OPTIONAL
+                it_enlfdir       TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_fugr_enlfdir_cache_tt OPTIONAL
+                it_func          TYPE zcl_abapgit_ortec_ser_pref_ext=>ty_fugr_func_meta_tt OPTIONAL
+      RETURNING VALUE(rv_buffer) TYPE xstring.
+
+    METHODS assert_rejected
+      IMPORTING iv_kind    TYPE csequence
+                iv_buffer  TYPE xstring
+                iv_pattern TYPE csequence.
+
+    METHODS tabl_rejects   FOR TESTING.
+    METHODS prog_rejects   FOR TESTING.
+    METHODS fugr_rejects   FOR TESTING.
+    METHODS initial_buffers_ignored FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS fugr_enlfdir_only_p_entry FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS foreign_cluster_rejected  FOR TESTING.
+
+ENDCLASS.
+
+
+CLASS ltcl_batch_reject IMPLEMENTATION.
+
+  METHOD setup.
+    zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    zcl_abapgit_ortec_ser_pref_ext=>clear( ).
+  ENDMETHOD.
+
+  METHOD hdr.
+    rs_hdr-wire_format_version = iv_version.
+    rs_hdr-provider_id         = iv_provider.
+    rs_hdr-object_count        = iv_count.
+  ENDMETHOD.
+
+  METHOD tabl_buffer.
+    EXPORT hdr         = is_hdr
+           entries     = it_entries
+           tabl_text   = it_text
+           tabl_extras = it_extras
+           language    = 'E'
+      TO DATA BUFFER rv_buffer COMPRESSION ON.
+  ENDMETHOD.
+
+  METHOD prog_buffer.
+    EXPORT hdr      = is_hdr
+           entries  = it_entries
+           prog     = it_prog
+           language = 'E'
+      TO DATA BUFFER rv_buffer COMPRESSION ON.
+  ENDMETHOD.
+
+  METHOD fugr_buffer.
+    EXPORT hdr      = is_hdr
+           entries  = it_entries
+           areat    = it_areat
+           enlfdir  = it_enlfdir
+           func     = it_func
+           language = 'E'
+      TO DATA BUFFER rv_buffer COMPRESSION ON.
+  ENDMETHOD.
+
+  METHOD assert_rejected.
+    TRY.
+        CASE iv_kind.
+          WHEN c_tabl.
+            zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer_tabl( iv_buffer ).
+          WHEN c_prog.
+            zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer_prog( iv_buffer ).
+          WHEN c_fugr.
+            zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer_fugr( iv_buffer ).
+        ENDCASE.
+        cl_abap_unit_assert=>fail( |{ iv_kind }: expected rejection { iv_pattern }| ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( ) exp = iv_pattern ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD tabl_rejects.
+    DATA(lt_p_a) = VALUE zaog_ser_env_bentry_tt( ( obj_type = 'TABL' obj_name = 'A' state = 'P' ) ).
+    DATA(lt_extras_a) = VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_tabl_extras_cache_tt( ( tabname = 'A' ) ).
+    DATA(lv_valid) = tabl_buffer( is_hdr = hdr( iv_provider = 'SER_TABL' iv_count = 1 )
+                                  it_entries = lt_p_a it_extras = lt_extras_a ).
+    DATA(lv_corrupt) = lv_valid(3).
+
+    assert_rejected( iv_kind = c_tabl iv_pattern = '*corrupt*' iv_buffer = lv_corrupt ).
+    assert_rejected( iv_kind = c_tabl iv_pattern = '*wire_format_version*'
+      iv_buffer = tabl_buffer( is_hdr = hdr( iv_provider = 'SER_TABL' iv_count = 0 iv_version = 7 ) it_entries = VALUE #( ) ) ).
+    assert_rejected( iv_kind = c_tabl iv_pattern = '*object_count*'
+      iv_buffer = tabl_buffer( is_hdr = hdr( iv_provider = 'SER_TABL' iv_count = 2 ) it_entries = lt_p_a ) ).
+    assert_rejected( iv_kind = c_tabl iv_pattern = '*entry type or state*'
+      iv_buffer = tabl_buffer( is_hdr = hdr( iv_provider = 'SER_TABL' iv_count = 1 )
+                               it_entries = VALUE #( ( obj_type = 'PROG' obj_name = 'A' state = 'P' ) ) ) ).
+    assert_rejected( iv_kind = c_tabl iv_pattern = '*entry type or state*'
+      iv_buffer = tabl_buffer( is_hdr = hdr( iv_provider = 'SER_TABL' iv_count = 1 )
+                               it_entries = VALUE #( ( obj_type = 'TABL' obj_name = 'A' state = 'X' ) ) ) ).
+    assert_rejected( iv_kind = c_tabl iv_pattern = '*duplicate*'
+      iv_buffer = tabl_buffer( is_hdr = hdr( iv_provider = 'SER_TABL' iv_count = 2 )
+                               it_entries = VALUE #( ( obj_type = 'TABL' obj_name = 'A' state = 'M' )
+                                                     ( obj_type = 'TABL' obj_name = 'A' state = 'M' ) ) ) ).
+    assert_rejected( iv_kind = c_tabl iv_pattern = '*1:1*'
+      iv_buffer = tabl_buffer( is_hdr = hdr( iv_provider = 'SER_TABL' iv_count = 1 ) it_entries = lt_p_a ) ).
+    assert_rejected( iv_kind = c_tabl iv_pattern = '*extras payload key*'
+      iv_buffer = tabl_buffer( is_hdr = hdr( iv_provider = 'SER_TABL' iv_count = 1 ) it_entries = lt_p_a
+                               it_extras = VALUE #( ( tabname = 'B' ) ) ) ).
+    assert_rejected( iv_kind = c_tabl iv_pattern = '*text payload key*'
+      iv_buffer = tabl_buffer( is_hdr = hdr( iv_provider = 'SER_TABL' iv_count = 1 ) it_entries = lt_p_a
+                               it_extras = lt_extras_a it_text = VALUE #( ( tabname = 'B' ) ) ) ).
+
+    " nothing was injected by any rejected buffer
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_tabl_extras ).
+  ENDMETHOD.
+
+  METHOD prog_rejects.
+    DATA(lt_p_a) = VALUE zaog_ser_env_bentry_tt( ( obj_type = 'PROG' obj_name = 'A' state = 'P' ) ).
+    DATA(lv_valid) = prog_buffer( is_hdr = hdr( iv_provider = 'SER_PROG' iv_count = 1 ) it_entries = lt_p_a
+                                  it_prog = VALUE #( ( program = 'A' ) ) ).
+    DATA(lv_corrupt) = lv_valid(3).
+
+    assert_rejected( iv_kind = c_prog iv_pattern = '*corrupt*' iv_buffer = lv_corrupt ).
+    assert_rejected( iv_kind = c_prog iv_pattern = '*wire_format_version*'
+      iv_buffer = prog_buffer( is_hdr = hdr( iv_provider = 'SER_PROG' iv_count = 0 iv_version = 2 ) it_entries = VALUE #( ) ) ).
+    assert_rejected( iv_kind = c_prog iv_pattern = '*object_count*'
+      iv_buffer = prog_buffer( is_hdr = hdr( iv_provider = 'SER_PROG' iv_count = 3 ) it_entries = lt_p_a ) ).
+    assert_rejected( iv_kind = c_prog iv_pattern = '*entry type or state*'
+      iv_buffer = prog_buffer( is_hdr = hdr( iv_provider = 'SER_PROG' iv_count = 1 )
+                               it_entries = VALUE #( ( obj_type = 'TABL' obj_name = 'A' state = 'P' ) ) ) ).
+    assert_rejected( iv_kind = c_prog iv_pattern = '*entry type or state*'
+      iv_buffer = prog_buffer( is_hdr = hdr( iv_provider = 'SER_PROG' iv_count = 1 )
+                               it_entries = VALUE #( ( obj_type = 'PROG' obj_name = 'A' state = ' ' ) ) ) ).
+    assert_rejected( iv_kind = c_prog iv_pattern = '*duplicate*'
+      iv_buffer = prog_buffer( is_hdr = hdr( iv_provider = 'SER_PROG' iv_count = 2 )
+                               it_entries = VALUE #( ( obj_type = 'PROG' obj_name = 'A' state = 'M' )
+                                                     ( obj_type = 'PROG' obj_name = 'A' state = 'M' ) ) ) ).
+    assert_rejected( iv_kind = c_prog iv_pattern = '*1:1*'
+      iv_buffer = prog_buffer( is_hdr = hdr( iv_provider = 'SER_PROG' iv_count = 1 ) it_entries = lt_p_a ) ).
+    assert_rejected( iv_kind = c_prog iv_pattern = '*payload key*'
+      iv_buffer = prog_buffer( is_hdr = hdr( iv_provider = 'SER_PROG' iv_count = 1 ) it_entries = lt_p_a
+                               it_prog = VALUE #( ( program = 'B' ) ) ) ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_prog_langs ).
+  ENDMETHOD.
+
+  METHOD fugr_rejects.
+    DATA(lt_p_a) = VALUE zaog_ser_env_bentry_tt( ( obj_type = 'FUGR' obj_name = 'A' state = 'P' ) ).
+    DATA(lt_areat_a) = VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_fugr_areat_cache_tt( ( area = 'A' ) ).
+    DATA(lv_valid) = fugr_buffer( is_hdr = hdr( iv_provider = 'SER_FUGR' iv_count = 1 ) it_entries = lt_p_a
+                                  it_areat = lt_areat_a ).
+    DATA(lv_corrupt) = lv_valid(3).
+
+    assert_rejected( iv_kind = c_fugr iv_pattern = '*corrupt*' iv_buffer = lv_corrupt ).
+    assert_rejected( iv_kind = c_fugr iv_pattern = '*wire_format_version*'
+      iv_buffer = fugr_buffer( is_hdr = hdr( iv_provider = 'SER_FUGR' iv_count = 0 iv_version = 0 ) it_entries = VALUE #( ) ) ).
+    assert_rejected( iv_kind = c_fugr iv_pattern = '*object_count*'
+      iv_buffer = fugr_buffer( is_hdr = hdr( iv_provider = 'SER_FUGR' iv_count = 4 ) it_entries = lt_p_a ) ).
+    assert_rejected( iv_kind = c_fugr iv_pattern = '*entry type or state*'
+      iv_buffer = fugr_buffer( is_hdr = hdr( iv_provider = 'SER_FUGR' iv_count = 1 )
+                               it_entries = VALUE #( ( obj_type = 'PROG' obj_name = 'A' state = 'P' ) ) ) ).
+    assert_rejected( iv_kind = c_fugr iv_pattern = '*entry type or state*'
+      iv_buffer = fugr_buffer( is_hdr = hdr( iv_provider = 'SER_FUGR' iv_count = 1 )
+                               it_entries = VALUE #( ( obj_type = 'FUGR' obj_name = 'A' state = 'Q' ) ) ) ).
+    assert_rejected( iv_kind = c_fugr iv_pattern = '*duplicate*'
+      iv_buffer = fugr_buffer( is_hdr = hdr( iv_provider = 'SER_FUGR' iv_count = 2 )
+                               it_entries = VALUE #( ( obj_type = 'FUGR' obj_name = 'A' state = 'M' )
+                                                     ( obj_type = 'FUGR' obj_name = 'A' state = 'M' ) ) ) ).
+    assert_rejected( iv_kind = c_fugr iv_pattern = '*areat payload key*'
+      iv_buffer = fugr_buffer( is_hdr = hdr( iv_provider = 'SER_FUGR' iv_count = 1 ) it_entries = lt_p_a
+                               it_areat = VALUE #( ( area = 'B' ) ) ) ).
+    assert_rejected( iv_kind = c_fugr iv_pattern = '*enlfdir payload key*'
+      iv_buffer = fugr_buffer( is_hdr = hdr( iv_provider = 'SER_FUGR' iv_count = 1 ) it_entries = lt_p_a
+                               it_areat = lt_areat_a it_enlfdir = VALUE #( ( area = 'B' ) ) ) ).
+    assert_rejected( iv_kind = c_fugr iv_pattern = '*func payload key*'
+      iv_buffer = fugr_buffer( is_hdr = hdr( iv_provider = 'SER_FUGR' iv_count = 1 ) it_entries = lt_p_a
+                               it_areat = lt_areat_a it_func = VALUE #( ( funcname = 'ZZZ_FM' ) ) ) ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_areat ).
+  ENDMETHOD.
+
+  METHOD initial_buffers_ignored.
+    DATA lv_empty TYPE xstring.
+
+    zcl_abapgit_ortec_ser_pref_ext=>mv_language = 'E'.
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_tabl_extras_cache( tabname = 'KEEP' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_tabl_extras.
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_prog_lang_cache( program = 'KEEP' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_prog_langs.
+    INSERT VALUE zcl_abapgit_ortec_ser_pref_ext=>ty_fugr_areat_cache( area = 'KEEP' )
+      INTO TABLE zcl_abapgit_ortec_ser_pref_ext=>mt_fugr_areat.
+
+    zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer_tabl( lv_empty ).
+    zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer_prog( lv_empty ).
+    zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer_fugr( lv_empty ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_tabl_extras( iv_tabname = 'KEEP' ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_prog_tpool_languages(
+      iv_program = 'KEEP' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_areat(
+      iv_area = 'KEEP' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD fugr_enlfdir_only_p_entry.
+    " a P entry carried only by ENLFDIR (no TLIBT text) is valid, and its
+    " function-module metadata is accepted because the FM is in ENLFDIR
+    DATA(lv_buffer) = fugr_buffer(
+      is_hdr     = hdr( iv_provider = 'SER_FUGR' iv_count = 2 )
+      it_entries = VALUE #( ( obj_type = 'FUGR' obj_name = 'A' state = 'P' )
+                            ( obj_type = 'FUGR' obj_name = 'B' state = 'M' ) )
+      it_enlfdir = VALUE #( ( area = 'A' enlfdir = VALUE #( ( funcname = 'ZZZ_FM' area = 'A' ) ) ) )
+      it_func    = VALUE #( ( funcname = 'ZZZ_FM' rfc_fields_valid = abap_true ) ) ).
+
+    zcl_abapgit_ortec_ser_pref_ext=>inject_batch_from_buffer_fugr( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_enlfdir( iv_area = 'A' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_areat(
+      iv_area = 'A' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref_ext=>get_fugr_func_metadata( iv_funcname = 'ZZZ_FM' ) ).
+  ENDMETHOD.
+
+  METHOD foreign_cluster_rejected.
+    " a well-formed data cluster that carries none of the expected
+    " parameter IDs (e.g. a buffer of another provider) must be rejected.
+    " IMPORT itself succeeds (sy-subrc = 0, missing IDs stay initial), so
+    " the initial header is what rejects it.
+    DATA lv_buffer TYPE xstring.
+    DATA lv_other TYPE i VALUE 1.
+
+    EXPORT other = lv_other TO DATA BUFFER lv_buffer.
+
+    assert_rejected( iv_kind = c_tabl iv_buffer = lv_buffer iv_pattern = '*wire_format_version 0*' ).
+    assert_rejected( iv_kind = c_prog iv_buffer = lv_buffer iv_pattern = '*wire_format_version 0*' ).
+    assert_rejected( iv_kind = c_fugr iv_buffer = lv_buffer iv_pattern = '*wire_format_version 0*' ).
   ENDMETHOD.
 
 ENDCLASS.

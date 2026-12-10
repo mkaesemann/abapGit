@@ -1,4 +1,5 @@
-CLASS zcl_abapgit_ortec_ser_pref DEFINITION LOCAL FRIENDS ltcl_msag_batch_wire.
+CLASS ltcl_ser_pref_units DEFINITION DEFERRED.
+CLASS zcl_abapgit_ortec_ser_pref DEFINITION LOCAL FRIENDS ltcl_msag_batch_wire ltcl_ser_pref_units.
 
 CLASS ltcl_msag_batch_wire DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
 
@@ -614,6 +615,538 @@ CLASS ltcl_longtexts_multiple IMPLEMENTATION.
     DELETE ADJACENT DUPLICATES FROM lt_unique COMPARING id object langu typ version.
     cl_abap_unit_assert=>assert_equals( exp = lines( lt_unique )
                                         act = lines( lt_dokil ) ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+"! PREPARE against the stable SAP message class DS (texts in D and E), the GET_DOKIL
+"! matching modes, the single-object EXTRACT_FOR_OBJECT/INJECT_FROM_BUFFER wire format
+"! and the guard branches of SERIALIZE_LONGTEXTS_MULTIPLE. T100*/DOKIL are only read.
+CLASS ltcl_ser_pref_units DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+
+  PRIVATE SECTION.
+    CONSTANTS c_msag TYPE rglif-message_id VALUE 'DS'.
+    CONSTANTS c_class TYPE tadir-obj_name VALUE 'CL_ABAP_TYPEDESCR'.
+
+    DATA mv_prefetch_was_active TYPE abap_bool.
+
+    METHODS setup.
+    METHODS teardown.
+
+    METHODS prepare_reads_real_msag       FOR TESTING.
+    METHODS prepare_unknown_msag          FOR TESTING.
+    METHODS prepare_without_msag          FOR TESTING.
+    METHODS prepare_empty_tadir           FOR TESTING.
+    METHODS prepare_escapes_asterisk      FOR TESTING.
+    METHODS msag_other_language_is_miss   FOR TESTING.
+    METHODS i18n_unknown_msag_is_miss     FOR TESTING.
+    METHODS get_dokil_not_prepared        FOR TESTING.
+    METHODS get_dokil_match_modes         FOR TESTING.
+    METHODS single_object_round_trip      FOR TESTING.
+    METHODS extract_object_nothing        FOR TESTING.
+    METHODS extract_object_full_length    FOR TESTING.
+    METHODS inject_initial_buffer_noop    FOR TESTING.
+    METHODS inject_keeps_state_if_unset   FOR TESTING.
+    METHODS clear_msag_cache_keeps_dokil  FOR TESTING.
+    METHODS batch_keeps_language_if_none  FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS batch_initial_buffer_noop     FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS longtexts_initial_id_raises   FOR TESTING.
+    METHODS longtexts_invalid_name_raises FOR TESTING.
+    METHODS longtexts_default_name        FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS longtexts_nothing_found       FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS prepare_msag_without_messages FOR TESTING.
+    METHODS prepare_exact_chunk_size      FOR TESTING.
+    METHODS extract_empty_dokil_index     FOR TESTING.
+    METHODS inject_foreign_cluster        FOR TESTING.
+    METHODS inject_dokil_only             FOR TESTING.
+    METHODS batch_without_msag_rows       FOR TESTING RAISING zcx_abapgit_exception.
+
+ENDCLASS.
+
+
+CLASS ltcl_ser_pref_units IMPLEMENTATION.
+
+  METHOD setup.
+    mv_prefetch_was_active = zcl_abapgit_ortec_git_switch=>is_serial_prefetch_active( ).
+    zcl_abapgit_ortec_ser_pref=>clear( ).
+  ENDMETHOD.
+
+  METHOD teardown.
+    zcl_abapgit_ortec_ser_pref=>clear( ).
+    zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( mv_prefetch_was_active ).
+  ENDMETHOD.
+
+  METHOD prepare_reads_real_msag.
+    DATA ls_data TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_data.
+    DATA lt_langs TYPE zcl_abapgit_ortec_ser_pref=>ty_langu_tt.
+    DATA lt_t100t TYPE zcl_abapgit_ortec_ser_pref=>ty_t100t_tt.
+    DATA lt_t100_i18n TYPE zcl_abapgit_ortec_ser_pref=>ty_t100_tt.
+    DATA lv_exp_t100 TYPE i.
+    DATA lv_exp_i18n TYPE i.
+    DATA lv_exp_t100t TYPE i.
+
+    SELECT COUNT(*) FROM t100 INTO @lv_exp_t100 WHERE arbgb = @c_msag AND sprsl = 'E'.
+    SELECT COUNT(*) FROM t100 INTO @lv_exp_i18n WHERE arbgb = @c_msag AND sprsl <> 'E'.
+    SELECT COUNT(*) FROM t100t INTO @lv_exp_t100t WHERE arbgb = @c_msag.
+
+    zcl_abapgit_ortec_ser_pref=>prepare(
+      it_tadir    = VALUE #( ( object = 'MSAG' obj_name = c_msag )
+                             ( object = 'PROG' obj_name = 'RSPARAM' ) )
+      iv_language = 'E' ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>get_msag_data(
+      EXPORTING iv_msg_id = c_msag iv_language = 'E'
+      IMPORTING es_data = ls_data ) ).
+    cl_abap_unit_assert=>assert_equals( exp = c_msag act = ls_data-t100a-arbgb ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_t100 act = lines( ls_data-t100 ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_i18n act = lines( ls_data-t100_i18n ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_t100t act = lines( ls_data-t100t ) ).
+    cl_abap_unit_assert=>assert_true( xsdbool( lv_exp_t100 > 0 ) ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>get_msag_i18n_data(
+      EXPORTING iv_msg_id = c_msag iv_language = 'E'
+      IMPORTING et_i18n_langs = lt_langs et_t100t = lt_t100t et_t100_i18n = lt_t100_i18n ) ).
+    LOOP AT lt_t100t INTO DATA(ls_t100t).
+      cl_abap_unit_assert=>assert_differs( exp = 'E' act = ls_t100t-sprsl ).
+    ENDLOOP.
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_i18n act = lines( lt_t100_i18n ) ).
+  ENDMETHOD.
+
+  METHOD prepare_unknown_msag.
+    zcl_abapgit_ortec_ser_pref=>prepare(
+      it_tadir    = VALUE #( ( object = 'MSAG' obj_name = 'ZZ_ORTEC_NO_MSAG' ) )
+      iv_language = 'E' ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>mt_msag ).
+    cl_abap_unit_assert=>assert_equals( exp = 'E' act = zcl_abapgit_ortec_ser_pref=>mv_language ).
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_ser_pref=>get_msag_data( iv_msg_id = 'ZZ_ORTEC_NO_MSAG' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD prepare_without_msag.
+    zcl_abapgit_ortec_ser_pref=>prepare(
+      it_tadir    = VALUE #( ( object = 'PROG' obj_name = 'ZZ_ORTEC_NO_SUCH_PROG' ) )
+      iv_language = 'E' ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>mt_msag ).
+    " the DOKIL index is still built (empty) and authoritative
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>mt_dokil ).
+  ENDMETHOD.
+
+  METHOD prepare_empty_tadir.
+    zcl_abapgit_ortec_ser_pref=>prepare(
+      it_tadir    = VALUE #( )
+      iv_language = 'E' ).
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>get_dokil(
+      iv_longtext_id = 'DE' iv_object_name = 'MANDT' ) ).
+  ENDMETHOD.
+
+  METHOD prepare_escapes_asterisk.
+    " A literal '*' in an object name is escaped, so it does not act as a wildcard
+    zcl_abapgit_ortec_ser_pref=>prepare_dokil_only(
+      VALUE #( ( object = 'PROG' obj_name = 'Z*' ) ) ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    LOOP AT zcl_abapgit_ortec_ser_pref=>mt_dokil INTO DATA(ls_dokil).
+      cl_abap_unit_assert=>assert_equals( exp = 'Z*' act = ls_dokil-object(2) ).
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD msag_other_language_is_miss.
+    DATA ls_data TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_data.
+
+    zcl_abapgit_ortec_ser_pref=>mv_language = 'E'.
+    INSERT VALUE #( msg_id = 'ZTEST_LANG' data = VALUE #( t100a = VALUE #( arbgb = 'ZTEST_LANG' ) ) )
+      INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_msag.
+    ls_data-t100a-arbgb = 'X'.
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref=>get_msag_data(
+      EXPORTING iv_msg_id = 'ZTEST_LANG' iv_language = 'D'
+      IMPORTING es_data = ls_data ) ).
+    cl_abap_unit_assert=>assert_initial( ls_data ).
+  ENDMETHOD.
+
+  METHOD i18n_unknown_msag_is_miss.
+    DATA lt_langs TYPE zcl_abapgit_ortec_ser_pref=>ty_langu_tt.
+
+    lt_langs = VALUE #( ( 'X' ) ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref=>get_msag_i18n_data(
+      EXPORTING iv_msg_id = 'ZTEST_NOT_CACHED' iv_language = 'E'
+      IMPORTING et_i18n_langs = lt_langs ) ).
+    cl_abap_unit_assert=>assert_initial( lt_langs ).
+  ENDMETHOD.
+
+  METHOD get_dokil_not_prepared.
+    INSERT VALUE #( id = 'DE' object = 'ZTEST_DTEL' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>get_dokil(
+      iv_longtext_id = 'DE' iv_object_name = 'ZTEST_DTEL' ) ).
+  ENDMETHOD.
+
+  METHOD get_dokil_match_modes.
+    DATA lv_sub TYPE dokil-object.
+    DATA lv_od TYPE dokil-object.
+    DATA lt_dokil TYPE zif_abapgit_definitions=>ty_dokil_tt.
+
+    " CO: first 30 characters = class name, rest = component
+    lv_sub = 'ZCL_TEST'.
+    lv_sub+30 = 'METHOD1'.
+    " OD: first 10 characters = object name
+    lv_od = 'ZTEST_OD'.
+    lv_od+10 = 'SUFFIX'.
+
+    INSERT VALUE #( id = 'CO' object = lv_sub ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    INSERT VALUE #( id = 'OD' object = lv_od ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    INSERT VALUE #( id = 'DE' object = 'ZTEST_DTEL' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    INSERT VALUE #( id = 'DE' object = 'ZTEST_DTEL_LONGER' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared = abap_true.
+
+    lt_dokil = zcl_abapgit_ortec_ser_pref=>get_dokil( iv_longtext_id = 'CO' iv_object_name = 'ZCL_TEST' ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( lt_dokil ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_sub act = lt_dokil[ 1 ]-object ).
+
+    lt_dokil = zcl_abapgit_ortec_ser_pref=>get_dokil( iv_longtext_id = 'OD' iv_object_name = 'ZTEST_OD' ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( lt_dokil ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_od act = lt_dokil[ 1 ]-object ).
+
+    " exact match only, the longer name is not a hit
+    lt_dokil = zcl_abapgit_ortec_ser_pref=>get_dokil( iv_longtext_id = 'DE' iv_object_name = 'ZTEST_DTEL' ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( lt_dokil ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 'ZTEST_DTEL' act = lt_dokil[ 1 ]-object ).
+  ENDMETHOD.
+
+  METHOD single_object_round_trip.
+    DATA ls_before TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_data.
+    DATA ls_after TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_data.
+
+    zcl_abapgit_ortec_ser_pref=>prepare(
+      it_tadir    = VALUE #( ( object = 'MSAG' obj_name = c_msag ) )
+      iv_language = 'E' ).
+    zcl_abapgit_ortec_ser_pref=>get_msag_data(
+      EXPORTING iv_msg_id = c_msag iv_language = 'E'
+      IMPORTING es_data = ls_before ).
+    DATA(lt_dokil_before) = zcl_abapgit_ortec_ser_pref=>mt_dokil.
+
+    DATA(lv_buffer) = zcl_abapgit_ortec_ser_pref=>extract_for_object(
+      VALUE #( object = 'MSAG' obj_name = c_msag ) ).
+    cl_abap_unit_assert=>assert_not_initial( lv_buffer ).
+
+    zcl_abapgit_ortec_ser_pref=>clear( ).
+    zcl_abapgit_ortec_ser_pref=>inject_from_buffer( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    cl_abap_unit_assert=>assert_equals( exp = 'E' act = zcl_abapgit_ortec_ser_pref=>mv_language ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>get_msag_data(
+      EXPORTING iv_msg_id = c_msag iv_language = 'E'
+      IMPORTING es_data = ls_after ) ).
+    cl_abap_unit_assert=>assert_equals( exp = ls_before act = ls_after ).
+    " Same DOKIL rows; the order among rows with equal (ID, OBJECT) is not preserved by the
+    " re-insert into the SORTED NON-UNIQUE table, so compare in full primary key order
+    DATA lt_exp_dokil TYPE STANDARD TABLE OF dokil WITH DEFAULT KEY.
+    DATA lt_act_dokil TYPE STANDARD TABLE OF dokil WITH DEFAULT KEY.
+    lt_exp_dokil = lt_dokil_before.
+    lt_act_dokil = zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    SORT lt_exp_dokil BY id object langu typ version.
+    SORT lt_act_dokil BY id object langu typ version.
+    cl_abap_unit_assert=>assert_equals( exp = lt_exp_dokil act = lt_act_dokil ).
+  ENDMETHOD.
+
+  METHOD extract_object_nothing.
+    " MSAG not cached and no DOKIL index: nothing to send
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>extract_for_object(
+      VALUE #( object = 'MSAG' obj_name = 'ZTEST_NOT_CACHED' ) ) ).
+
+    " DOKIL index prepared, but an empty object name selects nothing
+    INSERT VALUE #( id = 'DE' object = 'ZTEST_DTEL' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared = abap_true.
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>extract_for_object(
+      VALUE #( object = 'PROG' obj_name = '' ) ) ).
+  ENDMETHOD.
+
+  METHOD extract_object_full_length.
+    " A maximum-length (40 character) object name still selects the longer DOKIL objects
+    " it is a prefix of, and nothing else
+    DATA lv_object TYPE dokil-object.
+    DATA lt_msag TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_cache_tt.
+    DATA lt_dokil TYPE zif_abapgit_definitions=>ty_dokil_tt.
+    DATA lv_lang TYPE spras.
+    DATA lv_prep TYPE abap_bool.
+
+    lv_object = repeat( val = 'Z' occ = 60 ).
+    INSERT VALUE #( id = 'DE' object = lv_object ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    INSERT VALUE #( id = 'DE' object = 'ZTEST_OTHER' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared = abap_true.
+
+    DATA(lv_buffer) = zcl_abapgit_ortec_ser_pref=>extract_for_object(
+      VALUE #( object = 'PROG' obj_name = lv_object ) ).
+
+    IMPORT msag = lt_msag dokil = lt_dokil language = lv_lang dokil_prepared = lv_prep
+      FROM DATA BUFFER lv_buffer.
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( lt_dokil ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_object act = lt_dokil[ 1 ]-object ).
+    cl_abap_unit_assert=>assert_equals( exp = abap_true act = lv_prep ).
+  ENDMETHOD.
+
+  METHOD inject_initial_buffer_noop.
+    DATA lv_empty TYPE xstring.
+
+    zcl_abapgit_ortec_ser_pref=>inject_from_buffer( lv_empty ).
+
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>mv_language ).
+  ENDMETHOD.
+
+  METHOD inject_keeps_state_if_unset.
+    DATA lt_msag TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_cache_tt.
+    DATA lt_dokil LIKE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    DATA lv_language TYPE spras.
+    DATA lv_dokil_prepared TYPE abap_bool.
+    DATA lv_buffer TYPE xstring.
+
+    INSERT VALUE #( msg_id = 'ZTEST_INJ' ) INTO TABLE lt_msag.
+    EXPORT msag = lt_msag
+           dokil = lt_dokil
+           language = lv_language
+           dokil_prepared = lv_dokil_prepared
+      TO DATA BUFFER lv_buffer.
+
+    zcl_abapgit_ortec_ser_pref=>mv_language = 'D'.
+    zcl_abapgit_ortec_ser_pref=>inject_from_buffer( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_equals( exp = 'D' act = zcl_abapgit_ortec_ser_pref=>mv_language ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_ser_pref=>get_msag_data( iv_msg_id = 'ZTEST_INJ' iv_language = 'D' ) ).
+  ENDMETHOD.
+
+  METHOD clear_msag_cache_keeps_dokil.
+    zcl_abapgit_ortec_ser_pref=>mv_language = 'E'.
+    INSERT VALUE #( msg_id = 'ZTEST_CLR' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_msag.
+    INSERT VALUE #( id = 'DE' object = 'ZTEST_DTEL' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared = abap_true.
+
+    zcl_abapgit_ortec_ser_pref=>clear_msag_cache( ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>mt_msag ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_pref=>mt_dokil ) ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    cl_abap_unit_assert=>assert_equals( exp = 'E' act = zcl_abapgit_ortec_ser_pref=>mv_language ).
+  ENDMETHOD.
+
+  METHOD batch_keeps_language_if_none.
+    DATA lt_msag TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_cache_tt.
+    DATA lv_language TYPE spras.
+    DATA lv_buffer TYPE xstring.
+
+    DATA(ls_hdr) = VALUE zaog_ser_env_bhdr( wire_format_version = 1 provider_id = 'SER_MSAG' object_count = 1 ).
+    DATA(lt_entries) = VALUE zaog_ser_env_bentry_tt( ( obj_type = 'MSAG' obj_name = 'ZTEST_INJ_B' state = 'P' ) ).
+    INSERT VALUE #( msg_id = 'ZTEST_INJ_B' ) INTO TABLE lt_msag.
+    EXPORT hdr      = ls_hdr
+           entries  = lt_entries
+           msag     = lt_msag
+           language = lv_language
+      TO DATA BUFFER lv_buffer.
+
+    zcl_abapgit_ortec_ser_pref=>mv_language = 'D'.
+    zcl_abapgit_ortec_ser_pref=>inject_batch_from_buffer( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_equals( exp = 'D' act = zcl_abapgit_ortec_ser_pref=>mv_language ).
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_ser_pref=>get_msag_data( iv_msg_id = 'ZTEST_INJ_B' iv_language = 'D' ) ).
+  ENDMETHOD.
+
+  METHOD batch_initial_buffer_noop.
+    DATA lv_empty TYPE xstring.
+
+    INSERT VALUE #( msg_id = 'ZTEST_KEEP' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_msag.
+
+    zcl_abapgit_ortec_ser_pref=>inject_batch_from_buffer( lv_empty ).
+
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_pref=>mt_msag ) ).
+  ENDMETHOD.
+
+  METHOD longtexts_initial_id_raises.
+    DATA li_xml TYPE REF TO zif_abapgit_xml_output.
+
+    CREATE OBJECT li_xml TYPE zcl_abapgit_xml_output.
+    zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared = abap_true.
+    zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_true ).
+
+    TRY.
+        zcl_abapgit_ortec_ser_pref=>serialize_longtexts_multiple(
+          iv_object_name  = c_class
+          it_longtext_ids = VALUE #( ( id = 'CO' name = 'LONGTEXTS_CO' ) ( id = '' name = 'X' ) )
+          io_i18n_params  = zcl_abapgit_i18n_params=>new( )
+          ii_xml          = li_xml ).
+        cl_abap_unit_assert=>fail( 'expected zcx_abapgit_exception' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( ) exp = '*parameter error*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD longtexts_invalid_name_raises.
+    DATA li_xml TYPE REF TO zif_abapgit_xml_output.
+
+    CREATE OBJECT li_xml TYPE zcl_abapgit_xml_output.
+    zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared = abap_true.
+    zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_true ).
+
+    TRY.
+        zcl_abapgit_ortec_ser_pref=>serialize_longtexts_multiple(
+          iv_object_name  = 'ZCL_INVALID#NAME'
+          it_longtext_ids = VALUE #( ( id = 'CO' name = 'LONGTEXTS_CO' ) )
+          io_i18n_params  = zcl_abapgit_i18n_params=>new( )
+          ii_xml          = li_xml ).
+        cl_abap_unit_assert=>fail( 'expected zcx_abapgit_exception' ).
+      CATCH zcx_abapgit_exception INTO DATA(lx_error).
+        cl_abap_unit_assert=>assert_char_cp( act = lx_error->get_text( ) exp = '*Invalid name for longtext*' ).
+    ENDTRY.
+  ENDMETHOD.
+
+  METHOD longtexts_default_name.
+    " An initial longtext name falls back to the node name LONGTEXTS
+    DATA li_xml TYPE REF TO zif_abapgit_xml_output.
+
+    CREATE OBJECT li_xml TYPE zcl_abapgit_xml_output.
+    zcl_abapgit_ortec_ser_pref=>prepare_dokil_only( VALUE #( ( object = 'CLAS' obj_name = c_class ) ) ).
+    zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_true ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>serialize_longtexts_multiple(
+      iv_object_name  = c_class
+      it_longtext_ids = VALUE #( ( id = 'CO' ) )
+      io_i18n_params  = zcl_abapgit_i18n_params=>new( )
+      ii_xml          = li_xml ) ).
+
+    cl_abap_unit_assert=>assert_char_cp( act = li_xml->render( ) exp = '*<LONGTEXTS>*DESCRIBE_BY_NAME*' ).
+  ENDMETHOD.
+
+  METHOD longtexts_nothing_found.
+    " Authoritative prefetch without rows: handled, but nothing written
+    DATA li_xml TYPE REF TO zif_abapgit_xml_output.
+    DATA li_empty TYPE REF TO zif_abapgit_xml_output.
+
+    CREATE OBJECT li_xml TYPE zcl_abapgit_xml_output.
+    CREATE OBJECT li_empty TYPE zcl_abapgit_xml_output.
+    zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared = abap_true.
+    zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( abap_true ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>serialize_longtexts_multiple(
+      iv_object_name  = 'ZCL_NO_DOCU'
+      it_longtext_ids = VALUE #( ( id = 'CO' name = 'LONGTEXTS_CO' ) ( id = 'CA' name = 'LONGTEXTS_CA' ) )
+      io_i18n_params  = zcl_abapgit_i18n_params=>new( )
+      ii_xml          = li_xml ) ).
+
+    cl_abap_unit_assert=>assert_equals( exp = li_empty->render( ) act = li_xml->render( ) ).
+  ENDMETHOD.
+
+  METHOD prepare_msag_without_messages.
+    " CPRC: T100A header without T100/T100T rows (ES4); SWF_RUN_TASK: T100/T100T rows
+    " without a T100A header, so its rows are skipped. Expectations are read live, so
+    " the test stays valid if the SAP content changes.
+    DATA ls_data TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_data.
+    DATA lv_exp_t100 TYPE i.
+    DATA lv_exp_t100t TYPE i.
+    DATA lv_hdr_count TYPE i.
+
+    SELECT COUNT(*) FROM t100 INTO @lv_exp_t100 WHERE arbgb = 'CPRC'.
+    SELECT COUNT(*) FROM t100t INTO @lv_exp_t100t WHERE arbgb = 'CPRC'.
+    SELECT COUNT(*) FROM t100a INTO @lv_hdr_count WHERE arbgb = 'SWF_RUN_TASK'.
+
+    " header only
+    zcl_abapgit_ortec_ser_pref=>prepare(
+      it_tadir    = VALUE #( ( object = 'MSAG' obj_name = 'CPRC' ) )
+      iv_language = 'E' ).
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>get_msag_data(
+      EXPORTING iv_msg_id = 'CPRC' iv_language = 'E'
+      IMPORTING es_data = ls_data ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_t100
+                                        act = lines( ls_data-t100 ) + lines( ls_data-t100_i18n ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lv_exp_t100t act = lines( ls_data-t100t ) ).
+
+    " header plus texts without header
+    zcl_abapgit_ortec_ser_pref=>prepare(
+      it_tadir    = VALUE #( ( object = 'MSAG' obj_name = 'CPRC' )
+                             ( object = 'MSAG' obj_name = 'SWF_RUN_TASK' ) )
+      iv_language = 'E' ).
+    cl_abap_unit_assert=>assert_true(
+      zcl_abapgit_ortec_ser_pref=>get_msag_data( iv_msg_id = 'CPRC' iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_equals(
+      exp = xsdbool( lv_hdr_count > 0 )
+      act = zcl_abapgit_ortec_ser_pref=>get_msag_data( iv_msg_id = 'SWF_RUN_TASK' iv_language = 'E' ) ).
+  ENDMETHOD.
+
+  METHOD prepare_exact_chunk_size.
+    " Exactly one full chunk: flushed inside the loop, no remainder SELECT
+    DATA lt_tadir TYPE zif_abapgit_definitions=>ty_tadir_tt.
+
+    DO zcl_abapgit_ortec_ser_pref=>c_dokil_range_chunk TIMES.
+      APPEND VALUE #( object = 'PROG'
+                      obj_name = |ZZ_ORTEC_NO_DOCU_{ sy-index WIDTH = 4 ALIGN = RIGHT PAD = '0' }| ) TO lt_tadir.
+    ENDDO.
+
+    zcl_abapgit_ortec_ser_pref=>prepare_dokil_only( lt_tadir ).
+
+    cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>mt_dokil ).
+  ENDMETHOD.
+
+  METHOD extract_empty_dokil_index.
+    zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared = abap_true.
+
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = zcl_abapgit_ortec_ser_pref=>find_first_object_ge( 'ZFOO' ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>extract_for_object(
+      VALUE #( object = 'CLAS' obj_name = 'ZFOO' ) ) ).
+  ENDMETHOD.
+
+  METHOD inject_foreign_cluster.
+    " A valid data cluster without any of the expected IDs leaves the state untouched
+    DATA lv_buffer TYPE xstring.
+    DATA lv_other TYPE i VALUE 42.
+
+    EXPORT other = lv_other TO DATA BUFFER lv_buffer.
+    zcl_abapgit_ortec_ser_pref=>inject_from_buffer( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>mt_msag ).
+    cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>mv_language ).
+  ENDMETHOD.
+
+  METHOD inject_dokil_only.
+    INSERT VALUE #( id = 'DE' object = 'ZTEST_DTEL' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_dokil.
+    zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared = abap_true.
+    zcl_abapgit_ortec_ser_pref=>mv_language = 'E'.
+    DATA(lv_buffer) = zcl_abapgit_ortec_ser_pref=>extract_for_object(
+      VALUE #( object = 'DTEL' obj_name = 'ZTEST_DTEL' ) ).
+
+    zcl_abapgit_ortec_ser_pref=>clear( ).
+    zcl_abapgit_ortec_ser_pref=>inject_from_buffer( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>mt_msag ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_pref=>get_dokil(
+      iv_longtext_id = 'DE' iv_object_name = 'ZTEST_DTEL' ) ) ).
+  ENDMETHOD.
+
+  METHOD batch_without_msag_rows.
+    DATA lt_msag TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_cache_tt.
+    DATA lv_buffer TYPE xstring.
+
+    DATA(ls_hdr) = VALUE zaog_ser_env_bhdr( wire_format_version = 1 provider_id = 'SER_MSAG' object_count = 0 ).
+    DATA(lt_entries) = VALUE zaog_ser_env_bentry_tt( ).
+    EXPORT hdr      = ls_hdr
+           entries  = lt_entries
+           msag     = lt_msag
+           language = 'E'
+      TO DATA BUFFER lv_buffer.
+
+    INSERT VALUE #( msg_id = 'ZTEST_STALE' ) INTO TABLE zcl_abapgit_ortec_ser_pref=>mt_msag.
+    zcl_abapgit_ortec_ser_pref=>inject_batch_from_buffer( lv_buffer ).
+
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_ser_pref=>mt_msag ).
+    cl_abap_unit_assert=>assert_equals( exp = 'E' act = zcl_abapgit_ortec_ser_pref=>mv_language ).
   ENDMETHOD.
 
 ENDCLASS.
