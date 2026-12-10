@@ -241,6 +241,9 @@ CLASS ZCL_ABAPGIT_SOTS_HANDLER IMPLEMENTATION.
       RETURN.
     ENDIF.
 
+    " The function module selects without ORDER BY, sort for a stable serialization
+    SORT lt_entries BY langu object.
+
     CLEAR: ls_header-paket,
            ls_header-crea_name,
            ls_header-crea_tstut,

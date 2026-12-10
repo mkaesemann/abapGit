@@ -348,6 +348,9 @@ CLASS zcl_abapgit_sotr_handler IMPLEMENTATION.
       RETURN.
     ENDIF.
 
+    " The function module selects without ORDER BY, sort for a stable serialization
+    SORT lt_entries BY langu object.
+
     " If alias contains package, remove it
     lv_paket = ls_header-paket && '/'.
     IF ls_header-alias_name CS lv_paket.
