@@ -349,6 +349,8 @@ CLASS ltcl_git_stage IMPLEMENTATION.
   ENDMETHOD.
 
 
+    " The "me" filter link is exposed to the command palette (class "command")
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*id="stageFilterByMe" class="command" title="Filter changed by ">me</a>*' ).
   METHOD render_mixed_and_last_page.
     DATA lv_html TYPE string.
 

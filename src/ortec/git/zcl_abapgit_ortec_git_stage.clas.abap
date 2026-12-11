@@ -824,7 +824,7 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     ri_html->add( '<th class="stage-status"></th>' ).
     ri_html->add( '<th class="stage-objtype">Type</th>' ).
     ri_html->add( '<th title="Click filename to see diff">File</th>' ).
-    ri_html->add( '<th style="width:9em">Changed by <a href="#" id="stageFilterByMe" title="Filter to my changes">(me)</a></th>' ).
+    ri_html->add( '<th style="width:9em">Changed by (<a href="#" id="stageFilterByMe" class="command" title="Filter changed by ">me</a>)</th>' ).
     ri_html->add( '<th style="width:9em">Transport</th>' ).
     ri_html->add( '<th style="width:3em"></th>' ).
     ri_html->add( '<th class="cmd" style="width:12em">Command</th>' ).
@@ -1079,7 +1079,9 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     ri_html->add( '      if (evt && evt.preventDefault) { evt.preventDefault(); }' ).
     ri_html->add( '      var srch = id(gStageParams.ids.objectSearch);' ).
     ri_html->add( '      if (srch) {' ).
-    ri_html->add( '        srch.value = gStageParams.user || "";' ).
+    " Toggle like the standard "me" link: a second click clears the filter again
+    ri_html->add( '        var me = gStageParams.user || "";' ).
+    ri_html->add( '        srch.value = (srch.value.toUpperCase() === me.toUpperCase()) ? "" : me;' ).
     ri_html->add( '        if (srch.focus) { srch.focus(); }' ).
     ri_html->add( '        if (srch.select) { srch.select(); }' ).
     ri_html->add( '        applyFilter();' ).
