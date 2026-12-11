@@ -477,23 +477,178 @@ CLASS ltcl_msag_batch_wire IMPLEMENTATION.
 
 ENDCLASS.
 
+"! ABAP SQL test doubles for every table the prefetch reads (T100A, T100, T100T, DOKIL)
+"! and DOCU_READ reads for the long text content (DOKHL, DOKTL), seeded with fictitious
+"! objects, so no test depends on live SAP content.
+CLASS ltc_fixture DEFINITION FOR TESTING FINAL.
+
+  PUBLIC SECTION.
+    "! Message class with 2 texts in E, 1 translation in D and short texts in E and D
+    CONSTANTS c_msag TYPE rglif-message_id VALUE 'ZTEST_ORTEC_MSAG'.
+    "! Class with method documentation (CO) in D and E and attribute documentation (CA) in E
+    CONSTANTS c_class TYPE tadir-obj_name VALUE 'ZCL_ORTEC_TEST_DOCU'.
+
+    TYPES ty_dokhl_tt TYPE STANDARD TABLE OF dokhl WITH DEFAULT KEY.
+    TYPES ty_doktl_tt TYPE STANDARD TABLE OF doktl WITH DEFAULT KEY.
+
+    CLASS-METHODS create_environment
+      RETURNING VALUE(ri_environment) TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS seed_msag
+      IMPORTING ii_environment TYPE REF TO if_osql_test_environment.
+    CLASS-METHODS seed_docu
+      IMPORTING ii_environment TYPE REF TO if_osql_test_environment.
+
+  PRIVATE SECTION.
+    CLASS-METHODS add_docu
+      IMPORTING iv_id      TYPE dokil-id
+                iv_object  TYPE dokil-object
+                iv_langu   TYPE dokil-langu
+                it_text    TYPE string_table
+      CHANGING  ct_dokil   TYPE zif_abapgit_definitions=>ty_dokil_tt
+                ct_dokhl   TYPE ty_dokhl_tt
+                ct_doktl   TYPE ty_doktl_tt.
+
+ENDCLASS.
+
+
+CLASS ltc_fixture IMPLEMENTATION.
+
+  METHOD create_environment.
+    ri_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'T100A' )
+      ( 'T100' )
+      ( 'T100T' )
+      ( 'DOKIL' )
+      ( 'DOKHL' )
+      ( 'DOKTL' ) ) ).
+  ENDMETHOD.
+
+  METHOD seed_msag.
+    DATA lt_t100a TYPE STANDARD TABLE OF t100a WITH DEFAULT KEY.
+    DATA lt_t100 TYPE STANDARD TABLE OF t100 WITH DEFAULT KEY.
+    DATA lt_t100t TYPE STANDARD TABLE OF t100t WITH DEFAULT KEY.
+    DATA lt_dokil TYPE STANDARD TABLE OF dokil WITH DEFAULT KEY.
+
+    lt_t100a = VALUE #( ( arbgb = c_msag masterlang = 'E' stext = 'ORTEC test message class' ) ).
+    lt_t100 = VALUE #(
+      ( sprsl = 'E' arbgb = c_msag msgnr = '000' text = 'First message' )
+      ( sprsl = 'E' arbgb = c_msag msgnr = '001' text = 'Second message' )
+      ( sprsl = 'D' arbgb = c_msag msgnr = '000' text = 'Erste Nachricht' ) ).
+    lt_t100t = VALUE #(
+      ( sprsl = 'D' arbgb = c_msag stext = 'ORTEC Testnachrichtenklasse' )
+      ( sprsl = 'E' arbgb = c_msag stext = 'ORTEC test message class' ) ).
+    " Message long text: DOKIL object = message class + number, found by the prefix index
+    lt_dokil = VALUE #( ( id = 'NA' object = |{ c_msag }000| langu = 'E' typ = 'E' version = '0001'
+                          masterlang = abap_true txtlines = 1 dokstate = 'A' ) ).
+
+    ii_environment->insert_test_data( lt_t100a ).
+    ii_environment->insert_test_data( lt_t100 ).
+    ii_environment->insert_test_data( lt_t100t ).
+    ii_environment->insert_test_data( lt_dokil ).
+  ENDMETHOD.
+
+  METHOD seed_docu.
+    DATA lt_dokil TYPE zif_abapgit_definitions=>ty_dokil_tt.
+    DATA lt_dokhl TYPE ty_dokhl_tt.
+    DATA lt_doktl TYPE ty_doktl_tt.
+    DATA lv_method TYPE dokil-object.
+    DATA lv_attribute TYPE dokil-object.
+
+    " Sub-object documentation: first 30 characters = class name, then the component
+    lv_method = c_class.
+    lv_method+30 = 'DESCRIBE_BY_NAME'.
+    lv_attribute = c_class.
+    lv_attribute+30 = 'MV_KIND'.
+
+    add_docu( EXPORTING iv_id     = 'CO'
+                        iv_object = lv_method
+                        iv_langu  = 'D'
+                        it_text   = VALUE #( ( `Beschreibt einen Typ anhand seines Namens.` ) )
+              CHANGING  ct_dokil  = lt_dokil
+                        ct_dokhl  = lt_dokhl
+                        ct_doktl  = lt_doktl ).
+    add_docu( EXPORTING iv_id     = 'CO'
+                        iv_object = lv_method
+                        iv_langu  = 'E'
+                        it_text   = VALUE #( ( `Describes a type by its name.` ) ( `Second line.` ) )
+              CHANGING  ct_dokil  = lt_dokil
+                        ct_dokhl  = lt_dokhl
+                        ct_doktl  = lt_doktl ).
+    add_docu( EXPORTING iv_id     = 'CA'
+                        iv_object = lv_attribute
+                        iv_langu  = 'E'
+                        it_text   = VALUE #( ( `Kind of the type.` ) )
+              CHANGING  ct_dokil  = lt_dokil
+                        ct_dokhl  = lt_dokhl
+                        ct_doktl  = lt_doktl ).
+
+    ii_environment->insert_test_data( lt_dokil ).
+    ii_environment->insert_test_data( lt_dokhl ).
+    ii_environment->insert_test_data( lt_doktl ).
+  ENDMETHOD.
+
+  METHOD add_docu.
+    DATA ls_dokhl TYPE dokhl.
+    DATA ls_doktl TYPE doktl.
+
+    APPEND VALUE #( id = iv_id object = iv_object langu = iv_langu typ = 'E' version = '0001'
+                    masterlang = xsdbool( iv_langu = 'E' ) txtlines = lines( it_text ) dokstate = 'A' )
+      TO ct_dokil.
+
+    ls_dokhl-id         = iv_id.
+    ls_dokhl-object     = iv_object.
+    ls_dokhl-langu      = iv_langu.
+    ls_dokhl-typ        = 'E'.
+    ls_dokhl-dokversion = '0001'.
+    ls_dokhl-dokstate   = 'A'.
+    ls_dokhl-dokform    = 'S_DOCU_SHOW'.
+    ls_dokhl-dokstyle   = 'S_DOCUS1'.
+    ls_dokhl-dokfuser   = 'TESTER'.
+    ls_dokhl-dokfreles  = '756'.
+    ls_dokhl-dokfdate   = '20260101'.
+    ls_dokhl-dokftime   = '120000'.
+    ls_dokhl-dokluser   = 'TESTER'.
+    ls_dokhl-doklreles  = '756'.
+    ls_dokhl-dokldate   = '20260101'.
+    ls_dokhl-dokltime   = '120000'.
+    APPEND ls_dokhl TO ct_dokhl.
+
+    LOOP AT it_text INTO DATA(lv_text).
+      ls_doktl-id         = iv_id.
+      ls_doktl-object     = iv_object.
+      ls_doktl-langu      = iv_langu.
+      ls_doktl-typ        = 'E'.
+      ls_doktl-dokversion = '0001'.
+      ls_doktl-line       = sy-tabix.
+      ls_doktl-dokformat  = 'AS'.
+      ls_doktl-doktext    = lv_text.
+      APPEND ls_doktl TO ct_doktl.
+    ENDLOOP.
+  ENDMETHOD.
+
+ENDCLASS.
+
+
 "! SERIALIZE_LONGTEXTS_MULTIPLE (CLAS/INTF long texts from the DOKIL prefetch) against
-"! the standard ZCL_ABAPGIT_LONGTEXTS->SERIALIZE_MULTIPLE. Uses the SAP class
-"! CL_ABAP_TYPEDESCR, which has attribute, method and event documentation in D and E.
+"! the standard ZCL_ABAPGIT_LONGTEXTS->SERIALIZE_MULTIPLE, on the seeded documentation of
+"! LTC_FIXTURE=>C_CLASS (method documentation in D and E, attribute documentation in E).
 CLASS ltcl_longtexts_multiple DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
 
   PRIVATE SECTION.
-    CONSTANTS c_class TYPE tadir-obj_name VALUE 'CL_ABAP_TYPEDESCR'.
+    CONSTANTS c_class TYPE tadir-obj_name VALUE ltc_fixture=>c_class.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
     DATA mv_prefetch_was_active TYPE abap_bool.
 
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
 
     METHODS longtext_ids
       RETURNING VALUE(rt_ids) TYPE zif_abapgit_longtexts=>ty_longtext_ids.
 
-    "! Same XML as the standard implementation, with real content
+    "! Same XML as the standard implementation, with seeded content
     METHODS same_xml_as_standard   FOR TESTING RAISING zcx_abapgit_exception.
     "! Without an active prefetch nothing is written and the caller runs the standard code
     METHODS not_handled_inactive   FOR TESTING RAISING zcx_abapgit_exception.
@@ -505,7 +660,17 @@ ENDCLASS.
 
 CLASS ltcl_longtexts_multiple IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = ltc_fixture=>create_environment( ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
+    gi_environment->clear_doubles( ).
+    ltc_fixture=>seed_docu( gi_environment ).
     mv_prefetch_was_active = zcl_abapgit_ortec_git_switch=>is_serial_prefetch_active( ).
     zcl_abapgit_ortec_ser_pref=>clear( ).
   ENDMETHOD.
@@ -556,6 +721,9 @@ CLASS ltcl_longtexts_multiple IMPLEMENTATION.
 
     cl_abap_unit_assert=>assert_char_cp( act = lv_xml_std
                                          exp = '*LONGTEXTS_CO*DESCRIBE_BY_NAME*' ).
+    " The text lines come from the DOKTL double through DOCU_READ
+    cl_abap_unit_assert=>assert_char_cp( act = lv_xml_std
+                                         exp = '*Describes a type by its name.*' ).
     cl_abap_unit_assert=>assert_equals( exp = lv_xml_std
                                         act = lv_xml_ortec ).
   ENDMETHOD.
@@ -595,12 +763,12 @@ CLASS ltcl_longtexts_multiple IMPLEMENTATION.
     DATA lt_dokil  TYPE zif_abapgit_definitions=>ty_dokil_tt.
     DATA lt_unique TYPE zif_abapgit_definitions=>ty_dokil_tt.
 
-    " CL_ABAP_TYPE* sorts first, 499 fillers follow, CL_ABAP_TYPEDESCR* lands in the
-    " second chunk of 500: both patterns match the CL_ABAP_TYPEDESCR rows
-    APPEND VALUE #( object = 'CLAS' obj_name = 'CL_ABAP_TYPE' ) TO lt_tadir.
+    " ZCL_ORTEC_TEST* sorts first, 499 fillers follow, ZCL_ORTEC_TEST_DOCU* lands in the
+    " second chunk of 500: both patterns match the ZCL_ORTEC_TEST_DOCU rows
+    APPEND VALUE #( object = 'CLAS' obj_name = 'ZCL_ORTEC_TEST' ) TO lt_tadir.
     DO 499 TIMES.
       APPEND VALUE #( object = 'CLAS'
-                      obj_name = |CL_ABAP_TYPEA{ sy-index WIDTH = 4 ALIGN = RIGHT PAD = '0' }| ) TO lt_tadir.
+                      obj_name = |ZCL_ORTEC_TESTA{ sy-index WIDTH = 4 ALIGN = RIGHT PAD = '0' }| ) TO lt_tadir.
     ENDDO.
     APPEND VALUE #( object = 'CLAS' obj_name = c_class ) TO lt_tadir.
 
@@ -608,7 +776,9 @@ CLASS ltcl_longtexts_multiple IMPLEMENTATION.
 
     lt_dokil = zcl_abapgit_ortec_ser_pref=>get_dokil( iv_longtext_id = 'CO'
                                                       iv_object_name = c_class ).
-    cl_abap_unit_assert=>assert_not_initial( lt_dokil ).
+    " The seeded method documentation in D and E, each once
+    cl_abap_unit_assert=>assert_equals( exp = 2
+                                        act = lines( lt_dokil ) ).
 
     lt_unique = lt_dokil.
     SORT lt_unique BY id object langu typ version.
@@ -619,21 +789,25 @@ CLASS ltcl_longtexts_multiple IMPLEMENTATION.
 
 ENDCLASS.
 
-"! PREPARE against the stable SAP message class DS (texts in D and E), the GET_DOKIL
-"! matching modes, the single-object EXTRACT_FOR_OBJECT/INJECT_FROM_BUFFER wire format
-"! and the guard branches of SERIALIZE_LONGTEXTS_MULTIPLE. T100*/DOKIL are only read.
+"! PREPARE against the seeded message class LTC_FIXTURE=>C_MSAG (texts in D and E), the
+"! GET_DOKIL matching modes, the single-object EXTRACT_FOR_OBJECT/INJECT_FROM_BUFFER wire
+"! format and the guard branches of SERIALIZE_LONGTEXTS_MULTIPLE. T100*/DOKIL/DOKHL/DOKTL
+"! are ABAP SQL test doubles.
 CLASS ltcl_ser_pref_units DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
 
   PRIVATE SECTION.
-    CONSTANTS c_msag TYPE rglif-message_id VALUE 'DS'.
-    CONSTANTS c_class TYPE tadir-obj_name VALUE 'CL_ABAP_TYPEDESCR'.
+    CONSTANTS c_msag TYPE rglif-message_id VALUE ltc_fixture=>c_msag.
+    CONSTANTS c_class TYPE tadir-obj_name VALUE ltc_fixture=>c_class.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
     DATA mv_prefetch_was_active TYPE abap_bool.
 
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
     METHODS setup.
     METHODS teardown.
 
-    METHODS prepare_reads_real_msag       FOR TESTING.
+    METHODS prepare_reads_msag            FOR TESTING.
     METHODS prepare_unknown_msag          FOR TESTING.
     METHODS prepare_without_msag          FOR TESTING.
     METHODS prepare_empty_tadir           FOR TESTING.
@@ -666,7 +840,18 @@ ENDCLASS.
 
 CLASS ltcl_ser_pref_units IMPLEMENTATION.
 
+  METHOD class_setup.
+    gi_environment = ltc_fixture=>create_environment( ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
+    gi_environment->clear_doubles( ).
+    ltc_fixture=>seed_msag( gi_environment ).
+    ltc_fixture=>seed_docu( gi_environment ).
     mv_prefetch_was_active = zcl_abapgit_ortec_git_switch=>is_serial_prefetch_active( ).
     zcl_abapgit_ortec_ser_pref=>clear( ).
   ENDMETHOD.
@@ -676,41 +861,36 @@ CLASS ltcl_ser_pref_units IMPLEMENTATION.
     zcl_abapgit_ortec_git_switch=>set_serial_prefetch_active( mv_prefetch_was_active ).
   ENDMETHOD.
 
-  METHOD prepare_reads_real_msag.
+  METHOD prepare_reads_msag.
     DATA ls_data TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_data.
     DATA lt_langs TYPE zcl_abapgit_ortec_ser_pref=>ty_langu_tt.
     DATA lt_t100t TYPE zcl_abapgit_ortec_ser_pref=>ty_t100t_tt.
     DATA lt_t100_i18n TYPE zcl_abapgit_ortec_ser_pref=>ty_t100_tt.
-    DATA lv_exp_t100 TYPE i.
-    DATA lv_exp_i18n TYPE i.
-    DATA lv_exp_t100t TYPE i.
-
-    SELECT COUNT(*) FROM t100 INTO @lv_exp_t100 WHERE arbgb = @c_msag AND sprsl = 'E'.
-    SELECT COUNT(*) FROM t100 INTO @lv_exp_i18n WHERE arbgb = @c_msag AND sprsl <> 'E'.
-    SELECT COUNT(*) FROM t100t INTO @lv_exp_t100t WHERE arbgb = @c_msag.
 
     zcl_abapgit_ortec_ser_pref=>prepare(
       it_tadir    = VALUE #( ( object = 'MSAG' obj_name = c_msag )
-                             ( object = 'PROG' obj_name = 'RSPARAM' ) )
+                             ( object = 'PROG' obj_name = 'ZTEST_ORTEC_NO_DOCU' ) )
       iv_language = 'E' ).
 
     cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    " Only the message long text matches the prefixes of the two objects
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_pref=>mt_dokil ) ).
     cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>get_msag_data(
       EXPORTING iv_msg_id = c_msag iv_language = 'E'
       IMPORTING es_data = ls_data ) ).
     cl_abap_unit_assert=>assert_equals( exp = c_msag act = ls_data-t100a-arbgb ).
-    cl_abap_unit_assert=>assert_equals( exp = lv_exp_t100 act = lines( ls_data-t100 ) ).
-    cl_abap_unit_assert=>assert_equals( exp = lv_exp_i18n act = lines( ls_data-t100_i18n ) ).
-    cl_abap_unit_assert=>assert_equals( exp = lv_exp_t100t act = lines( ls_data-t100t ) ).
-    cl_abap_unit_assert=>assert_true( xsdbool( lv_exp_t100 > 0 ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 2 act = lines( ls_data-t100 ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( ls_data-t100_i18n ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 2 act = lines( ls_data-t100t ) ).
 
     cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>get_msag_i18n_data(
       EXPORTING iv_msg_id = c_msag iv_language = 'E'
       IMPORTING et_i18n_langs = lt_langs et_t100t = lt_t100t et_t100_i18n = lt_t100_i18n ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( lt_t100t ) ).
     LOOP AT lt_t100t INTO DATA(ls_t100t).
       cl_abap_unit_assert=>assert_differs( exp = 'E' act = ls_t100t-sprsl ).
     ENDLOOP.
-    cl_abap_unit_assert=>assert_equals( exp = lv_exp_i18n act = lines( lt_t100_i18n ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( lt_t100_i18n ) ).
   ENDMETHOD.
 
   METHOD prepare_unknown_msag.
@@ -747,10 +927,17 @@ CLASS ltcl_ser_pref_units IMPLEMENTATION.
 
   METHOD prepare_escapes_asterisk.
     " A literal '*' in an object name is escaped, so it does not act as a wildcard
+    DATA lt_dokil TYPE STANDARD TABLE OF dokil WITH DEFAULT KEY.
+
+    lt_dokil = VALUE #( ( id = 'RE' object = 'Z*STAR' langu = 'E' typ = 'E' version = '0001' txtlines = 1 )
+                        ( id = 'RE' object = 'ZTEST_PLAIN' langu = 'E' typ = 'E' version = '0001' txtlines = 1 ) ).
+    gi_environment->insert_test_data( lt_dokil ).
+
     zcl_abapgit_ortec_ser_pref=>prepare_dokil_only(
       VALUE #( ( object = 'PROG' obj_name = 'Z*' ) ) ).
 
     cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>mv_dokil_prepared ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_pref=>mt_dokil ) ).
     LOOP AT zcl_abapgit_ortec_ser_pref=>mt_dokil INTO DATA(ls_dokil).
       cl_abap_unit_assert=>assert_equals( exp = 'Z*' act = ls_dokil-object(2) ).
     ENDLOOP.
@@ -1072,39 +1259,43 @@ CLASS ltcl_ser_pref_units IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD prepare_msag_without_messages.
-    " CPRC: T100A header without T100/T100T rows (ES4); SWF_RUN_TASK: T100/T100T rows
-    " without a T100A header, so its rows are skipped. Expectations are read live, so
-    " the test stays valid if the SAP content changes.
+    " ZTEST_HDR_ONLY: T100A header without T100/T100T rows; ZTEST_NO_HDR: T100/T100T rows
+    " without a T100A header, so its rows are skipped
+    CONSTANTS lc_hdr_only TYPE rglif-message_id VALUE 'ZTEST_HDR_ONLY'.
+    CONSTANTS lc_no_hdr TYPE rglif-message_id VALUE 'ZTEST_NO_HDR'.
     DATA ls_data TYPE zcl_abapgit_ortec_ser_pref=>ty_msag_data.
-    DATA lv_exp_t100 TYPE i.
-    DATA lv_exp_t100t TYPE i.
-    DATA lv_hdr_count TYPE i.
+    DATA lt_t100a TYPE STANDARD TABLE OF t100a WITH DEFAULT KEY.
+    DATA lt_t100 TYPE STANDARD TABLE OF t100 WITH DEFAULT KEY.
+    DATA lt_t100t TYPE STANDARD TABLE OF t100t WITH DEFAULT KEY.
 
-    SELECT COUNT(*) FROM t100 INTO @lv_exp_t100 WHERE arbgb = 'CPRC'.
-    SELECT COUNT(*) FROM t100t INTO @lv_exp_t100t WHERE arbgb = 'CPRC'.
-    SELECT COUNT(*) FROM t100a INTO @lv_hdr_count WHERE arbgb = 'SWF_RUN_TASK'.
+    lt_t100a = VALUE #( ( arbgb = lc_hdr_only masterlang = 'E' ) ).
+    lt_t100 = VALUE #( ( sprsl = 'E' arbgb = lc_no_hdr msgnr = '000' text = 'Orphan message' ) ).
+    lt_t100t = VALUE #( ( sprsl = 'E' arbgb = lc_no_hdr stext = 'Orphan short text' ) ).
+    gi_environment->insert_test_data( lt_t100a ).
+    gi_environment->insert_test_data( lt_t100 ).
+    gi_environment->insert_test_data( lt_t100t ).
 
     " header only
     zcl_abapgit_ortec_ser_pref=>prepare(
-      it_tadir    = VALUE #( ( object = 'MSAG' obj_name = 'CPRC' ) )
+      it_tadir    = VALUE #( ( object = 'MSAG' obj_name = lc_hdr_only ) )
       iv_language = 'E' ).
     cl_abap_unit_assert=>assert_true( zcl_abapgit_ortec_ser_pref=>get_msag_data(
-      EXPORTING iv_msg_id = 'CPRC' iv_language = 'E'
+      EXPORTING iv_msg_id = lc_hdr_only iv_language = 'E'
       IMPORTING es_data = ls_data ) ).
-    cl_abap_unit_assert=>assert_equals( exp = lv_exp_t100
+    cl_abap_unit_assert=>assert_equals( exp = 0
                                         act = lines( ls_data-t100 ) + lines( ls_data-t100_i18n ) ).
-    cl_abap_unit_assert=>assert_equals( exp = lv_exp_t100t act = lines( ls_data-t100t ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 0 act = lines( ls_data-t100t ) ).
 
     " header plus texts without header
     zcl_abapgit_ortec_ser_pref=>prepare(
-      it_tadir    = VALUE #( ( object = 'MSAG' obj_name = 'CPRC' )
-                             ( object = 'MSAG' obj_name = 'SWF_RUN_TASK' ) )
+      it_tadir    = VALUE #( ( object = 'MSAG' obj_name = lc_hdr_only )
+                             ( object = 'MSAG' obj_name = lc_no_hdr ) )
       iv_language = 'E' ).
     cl_abap_unit_assert=>assert_true(
-      zcl_abapgit_ortec_ser_pref=>get_msag_data( iv_msg_id = 'CPRC' iv_language = 'E' ) ).
-    cl_abap_unit_assert=>assert_equals(
-      exp = xsdbool( lv_hdr_count > 0 )
-      act = zcl_abapgit_ortec_ser_pref=>get_msag_data( iv_msg_id = 'SWF_RUN_TASK' iv_language = 'E' ) ).
+      zcl_abapgit_ortec_ser_pref=>get_msag_data( iv_msg_id = lc_hdr_only iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_false(
+      zcl_abapgit_ortec_ser_pref=>get_msag_data( iv_msg_id = lc_no_hdr iv_language = 'E' ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( zcl_abapgit_ortec_ser_pref=>mt_msag ) ).
   ENDMETHOD.
 
   METHOD prepare_exact_chunk_size.
