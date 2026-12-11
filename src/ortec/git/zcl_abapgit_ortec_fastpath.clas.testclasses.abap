@@ -7,11 +7,13 @@ CLASS ltcl_fastpath DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FI
     CONSTANTS: c_repo1  TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key VALUE 'ZAOG_FPR_01',
                c_branch TYPE string VALUE 'refs/heads/main'.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+
     METHODS setup.
     METHODS teardown.
-
-    METHODS cleanup_repo
-      IMPORTING iv_repo TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key.
 
     "! Builds and stores a commit -> tree -> blob object graph (design §0
     "! fixture pattern, matches zcl_abapgit_ortec_have_policy's tests).
@@ -51,31 +53,31 @@ ENDCLASS.
 
 CLASS ltcl_fastpath IMPLEMENTATION.
 
+  METHOD class_setup.
+    " The git cache tables and ZABAPGIT are ABAP SQL test doubles, so the
+    " COMMIT WORK issued by STORE_OBJECT never reaches live rows.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' ) ( 'ZAOG_OBJ_PIDX' ) ( 'ZAOG_PACK_IDX' ) ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_PACK_META' ) ( 'ZAOG_FETCH_SESS' ) ( 'ZABAPGIT' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    cleanup_repo( c_repo1 ).
+    gi_environment->clear_doubles( ).
+    " The object store keeps a static per-session read cache (MT_CACHE)
+    " that is only invalidated by its own write APIs. Clearing the doubles
+    " bypasses it, so without this call a tree read by an earlier test
+    " method (build_commit is deterministic: same blob, tree and commit
+    " SHA1 in every test) stays visible as status 'R' and makes
+    " verify_tree_closure succeed for a tree that is no longer stored.
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
   METHOD teardown.
-    cleanup_repo( c_repo1 ).
-  ENDMETHOD.
-
-  METHOD cleanup_repo.
-    " certify_fetched_commit's callers (mat_state) issue no COMMIT WORK of
-    " their own, but this test class calls zcl_abapgit_ortec_obj_store=>
-    " store_object, which does - so DELETE + bare ROLLBACK WORK cannot be
-    " trusted (see repo memory: DELETE + ROLLBACK WORK only cleans up
-    " correctly when the SUT never commits).
-    ROLLBACK WORK. "#EC CI_ROLLBACK
-    DELETE FROM zaog_commit_hist WHERE repo_key = iv_repo.
-    DELETE FROM zaog_obj_store WHERE repo_key = iv_repo.
-    DELETE FROM zaog_repo_state WHERE repo_key = iv_repo.
-    COMMIT WORK.
-    " The object store keeps a static per-session read cache (MT_CACHE)
-    " that is only invalidated by its own write APIs. The direct DELETE
-    " above bypasses it, so without this call a tree read by an earlier
-    " test method (build_commit is deterministic: same blob, tree and
-    " commit SHA1 in every test) stays visible as status 'R' and makes
-    " verify_tree_closure succeed for a tree that is no longer stored.
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
@@ -973,6 +975,13 @@ ENDCLASS.
 
 CLASS ltcl_fastpath_progress DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
   PRIVATE SECTION.
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    "! The repository switch configuration (ZABAPGIT) is an empty test
+    "! double, so the URL below is unconfigured regardless of live data.
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+
     "! Test list item 8: existing ORTEC-disabled behavior remains
     "! unchanged. An unconfigured URL means
     "! zcl_abapgit_ortec_git_switch=>is_active_for_repo returns
@@ -983,6 +992,14 @@ CLASS ltcl_fastpath_progress DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION
 ENDCLASS.
 
 CLASS ltcl_fastpath_progress IMPLEMENTATION.
+  METHOD class_setup.
+    gi_environment = cl_osql_test_environment=>create( VALUE #( ( 'ZABAPGIT' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD disabled_repo_no_progress.
     DATA lo_recorder TYPE REF TO ltcl_fp_progress_recorder.
     DATA ls_result   TYPE zcl_abapgit_git_porcelain=>ty_pull_result.
@@ -1110,9 +1127,9 @@ ENDCLASS.
 "! HTTP-level tests through the class's own seams (GO_TEST_CLIENT,
 "! GV_TEST_BRANCH_SHA1, GX_TEST_CLIENT_ERROR, GR_TEST_ACTIVE), the standard
 "! transport injector (remote branch tip) and the progress singleton, with
-"! real packs built by ZCL_ABAPGIT_GIT_PACK=>ENCODE. Repository state,
-"! history and fetch-session tables are OSQL doubles; ZAOG_OBJ_STORE is real
-"! but only ever written under the dedicated test key MC_REPO.
+"! real packs built by ZCL_ABAPGIT_GIT_PACK=>ENCODE. All git cache tables
+"! (object store, repository state, history, fetch sessions, raw packs)
+"! and ZABAPGIT are OSQL doubles.
 CLASS ltcl_fastpath_http DEFINITION FINAL
   FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
 
@@ -1239,14 +1256,10 @@ ENDCLASS.
 
 CLASS ltcl_fastpath_http IMPLEMENTATION.
   METHOD class_setup.
-    DATA lt_tables TYPE if_osql_test_environment=>ty_t_sobjnames.
-    APPEND 'ZAOG_REPO_STATE' TO lt_tables.
-    APPEND 'ZAOG_COMMIT_HIST' TO lt_tables.
-    APPEND 'ZAOG_FETCH_SESS' TO lt_tables.
-    APPEND 'ZAOG_RAW_PACK' TO lt_tables.
-    APPEND 'ZAOG_PACK_IDX' TO lt_tables.
-    APPEND 'ZAOG_PACK_META' TO lt_tables.
-    gi_environment = cl_osql_test_environment=>create( lt_tables ).
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' ) ( 'ZAOG_OBJ_PIDX' ) ( 'ZAOG_PACK_IDX' ) ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_PACK_META' ) ( 'ZAOG_FETCH_SESS' ) ( 'ZABAPGIT' ) ) ).
   ENDMETHOD.
 
   METHOD class_teardown.
@@ -1294,11 +1307,8 @@ CLASS ltcl_fastpath_http IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD cleanup_store.
-    " The SUT commits (decode/persist), so delete and commit explicitly and
-    " drop the store's session read cache.
-    ROLLBACK WORK. "#EC CI_ROLLBACK
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
+    " The git cache tables are test doubles (emptied in SETUP); only the
+    " store's session read cache has to be dropped.
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
