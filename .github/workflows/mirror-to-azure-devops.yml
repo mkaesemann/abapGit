@@ -1,0 +1,57 @@
+# Mirrors every branch and tag of this repository to the Azure DevOps repository abapGit/abapGit (a copy for the company).
+# Needs the repository secret ADO_PAT: an Azure DevOps personal access token with the scope "Code (Read & write)".
+# The mirror is exact: refs are force-pushed and refs that no longer exist here are deleted there (--prune).
+# Triggers: every push (branches and tags), deleting a branch or tag, a daily run as safety net, and a manual run.
+# Note: GitHub reads the workflow file of the pushed branch, and schedule/manual runs use the default branch, so this
+# file has to be on the default branch (ortec/release/1.134.x) and is inherited by branches created from it.
+name: Mirror to Azure DevOps
+
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  delete:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+
+# one mirror run at a time; a newer run waits instead of cancelling a running push
+concurrency:
+  group: mirror-to-azure-devops
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    # never run in other forks of this repository
+    if: github.repository == 'mkaesemann/abapGit'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out all branches and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Push to Azure DevOps
+        env:
+          ADO_PAT: ${{ secrets.ADO_PAT }}
+          ADO_REPO_URL: https://dev.azure.com/ORTEC-SAP/abapGit/_git/abapGit
+        run: |
+          set -euo pipefail
+          if [ -z "${ADO_PAT}" ]; then
+            echo "::error::The repository secret ADO_PAT is not set (Azure DevOps PAT with Code Read & write)."
+            exit 1
+          fi
+          AUTH="$(printf ':%s' "${ADO_PAT}" | base64 -w0)"
+          echo "::add-mask::${AUTH}"
+          # the remote HEAD alias must not become a branch called HEAD
+          git symbolic-ref -q --delete refs/remotes/origin/HEAD || true
+          git -c "http.https://dev.azure.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            push --force --prune \
+            "${ADO_REPO_URL}" \
+            'refs/remotes/origin/*:refs/heads/*' \
+            'refs/tags/*:refs/tags/*'
