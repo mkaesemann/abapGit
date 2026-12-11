@@ -291,6 +291,9 @@ CLASS zcl_abapgit_gui_page_stage IMPLEMENTATION.
     FIELD-SYMBOLS <ls_local> LIKE LINE OF ms_files-local.
     FIELD-SYMBOLS <ls_remote> LIKE LINE OF ms_files-remote.
 
+    " ORTEC: cached file set and changed-by/transport map belong to the previous load
+    zcl_abapgit_ortec_git_stage=>reset_caches( ).
+
     li_obj_filter = mi_obj_filter.
     IF mv_filter_value IS NOT INITIAL AND mv_load_all = abap_false.
       CREATE OBJECT li_obj_filter TYPE lcl_stage_object_filter
@@ -897,13 +900,15 @@ CLASS zcl_abapgit_gui_page_stage IMPLEMENTATION.
         rs_handled-state = zcl_abapgit_gui=>c_event_state-new_page.
 
       WHEN c_action-stage_refresh.
-        mv_load_all = abap_false.
+        " ORTEC: the virtual list filters itself (object, user, transport), so an active
+        " filter such as "My Changes" must not become an object name pre-filter
+        mv_load_all = boolc( is_virtual_stage_active( ) = abap_true ).
         mv_virtual_offset = 0.
         mi_repo->refresh( abap_true ).
         init_files( ).
         rs_handled-state = zcl_abapgit_gui=>c_event_state-re_render.
       WHEN zif_abapgit_definitions=>c_action-git_branch_switch.
-        mv_load_all = abap_false.
+        mv_load_all = boolc( is_virtual_stage_active( ) = abap_true ).
         mv_virtual_offset = 0.
         switch_branch( ). " Uniformly handle state below
         rs_handled-state = zcl_abapgit_gui=>c_event_state-re_render.
@@ -1036,6 +1041,13 @@ CLASS zcl_abapgit_gui_page_stage IMPLEMENTATION.
     IF is_large_repo_gate_active( ) = abap_true AND c_use_standard_stage = abap_true.
       ri_html->add( render_large_repo_warning( ) ).
     ELSEIF is_virtual_stage_active( ) = abap_true.
+      IF mv_load_all = abap_true AND mv_filter_value IS NOT INITIAL.
+        " ORTEC: filtered render of the complete set (e.g. "My Changes"): the unfiltered
+        " render, which usually fills the cache, never happens, so remember the set here
+        zcl_abapgit_ortec_git_stage=>cache_stage_files(
+          iv_repo_key = mi_repo->get_key( )
+          is_files    = ms_files ).
+      ENDIF.
       ri_html->add( zcl_abapgit_ortec_git_stage=>render_virtual_list(
         ii_repo         = mi_repo
         it_files        = ms_files

@@ -64,6 +64,8 @@ CLASS zcl_abapgit_ortec_git_stage DEFINITION
         !iv_repo_key    TYPE string
       RETURNING
         VALUE(rs_files) TYPE zif_abapgit_definitions=>ty_stage_files.
+
+    CLASS-METHODS reset_caches.
   PROTECTED SECTION.
   PRIVATE SECTION.
     TYPES:
@@ -1171,6 +1173,15 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
   METHOD restore_stage_files.
 
     IMPORT stage_files = rs_files FROM MEMORY ID 'ORTEC_STAGE_FILES'.
+
+  ENDMETHOD.
+
+  METHOD reset_caches.
+
+    " The caches are only valid for the file set they were built from: drop them
+    " whenever the stage page (re)loads its files (open, refresh, branch switch)
+    CLEAR: gs_filter_cache, gs_stage_cache_meta.
+    FREE MEMORY ID 'ORTEC_STAGE_FILES'.
 
   ENDMETHOD.
 ENDCLASS.

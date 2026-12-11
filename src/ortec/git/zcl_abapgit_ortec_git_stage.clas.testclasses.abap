@@ -233,6 +233,13 @@ CLASS ltcl_git_stage IMPLEMENTATION.
     cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_stage=>has_stage_cache( 'K2' ) exp = abap_false ).
     ls_restored = zcl_abapgit_ortec_git_stage=>restore_stage_files( 'K1' ).
     cl_abap_unit_assert=>assert_equals( act = ls_restored exp = ms_files ).
+
+    " Reloading the stage files drops the cached set, so it can never go stale
+    zcl_abapgit_ortec_git_stage=>reset_caches( ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_stage=>has_stage_cache( 'K1' ) exp = abap_false ).
+    CLEAR ls_restored.
+    ls_restored = zcl_abapgit_ortec_git_stage=>restore_stage_files( 'K1' ).
+    cl_abap_unit_assert=>assert_initial( ls_restored ).
   ENDMETHOD.
 
 
@@ -342,6 +349,8 @@ CLASS ltcl_git_stage IMPLEMENTATION.
     cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*id="stageVirtualEvent1"*' ).
     cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*"transportEventId":"stageVirtualEvent*' ).
     cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*"defaultMethod":"A"*' ).
+    " The "me" filter link is exposed to the command palette (class "command")
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*id="stageFilterByMe" class="command" title="Filter changed by ">me</a>*' ).
     " Full render refreshes the cross-request stage cache
     cl_abap_unit_assert=>assert_equals(
       act = zcl_abapgit_ortec_git_stage=>has_stage_cache( '000000000077' )
@@ -349,8 +358,6 @@ CLASS ltcl_git_stage IMPLEMENTATION.
   ENDMETHOD.
 
 
-    " The "me" filter link is exposed to the command palette (class "command")
-    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*id="stageFilterByMe" class="command" title="Filter changed by ">me</a>*' ).
   METHOD render_mixed_and_last_page.
     DATA lv_html TYPE string.
 
