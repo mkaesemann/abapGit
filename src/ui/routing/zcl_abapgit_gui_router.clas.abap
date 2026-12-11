@@ -540,6 +540,7 @@ CLASS zcl_abapgit_gui_router IMPLEMENTATION.
           iv_page_title      = 'Switch Branch'
           ii_child_component = lo_switch
           iv_show_as_modal   = abap_true ).
+        rs_handled-state = zcl_abapgit_gui=>c_event_state-new_page.
       WHEN zif_abapgit_definitions=>c_action-git_branch_delete             " GIT Delete remote branch
         OR zif_abapgit_definitions=>c_action-git_tag_delete                " GIT Tag delete
         OR zif_abapgit_definitions=>c_action-git_tag_switch.               " GIT Switch tag
