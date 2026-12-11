@@ -1,5 +1,6 @@
 CLASS ltcl_cts_integration DEFINITION DEFERRED.
-CLASS zcl_abapgit_cts_integration DEFINITION LOCAL FRIENDS ltcl_cts_integration.
+CLASS ltcl_task_references DEFINITION DEFERRED.
+CLASS zcl_abapgit_cts_integration DEFINITION LOCAL FRIENDS ltcl_cts_integration ltcl_task_references.
 
 "! CTS API double: returns a configured lock list instead of reading the lock tables.
 CLASS ltd_cts_api DEFINITION FOR TESTING FINAL.
@@ -159,6 +160,8 @@ CLASS ltcl_cts_integration IMPLEMENTATION.
     CREATE OBJECT mo_cts.
     zcl_abapgit_injector=>set_cts_api( mo_cts ).
     CLEAR zcl_abapgit_cts_integration=>m_current_repo_key.
+    " The reference lookup in the tasks of the user is covered by ltcl_task_references: no tasks here
+    zcl_abapgit_cts_integration=>gr_test_task_objects = NEW #( ).
   ENDMETHOD.
 
 
@@ -170,6 +173,7 @@ CLASS ltcl_cts_integration IMPLEMENTATION.
     CLEAR zcl_abapgit_cts_integration=>m_current_repo_key.
     CLEAR zcl_abapgit_cts_integration=>gr_test_requests.
     CLEAR zcl_abapgit_cts_integration=>gv_test_select_subrc.
+    CLEAR zcl_abapgit_cts_integration=>gr_test_task_objects.
   ENDMETHOD.
 
 
@@ -1014,6 +1018,314 @@ CLASS ltcl_cts_integration IMPLEMENTATION.
 
     INSERT VALUE #( obj_type = 'CLAS' obj_name = 'ZCL_CTS_INT_NOT_TRANSPORTED' ) INTO TABLE lt_items.
     cl_abap_unit_assert=>assert_initial( zcl_abapgit_cts_integration=>get_transportable_transports( lt_items ) ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+
+"! References of objects without lock: the open and recently released tasks/requests of the current user.
+"! No database access: the CTS API and the task objects of the user are replaced by doubles.
+CLASS ltcl_task_references DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL.
+  PRIVATE SECTION.
+    DATA mo_cts          TYPE REF TO ltd_cts_api.
+    DATA mt_task_objects TYPE zcl_abapgit_cts_integration=>tty_task_object.
+
+    METHODS setup.
+    METHODS teardown.
+    METHODS add_task_object
+      IMPORTING
+        iv_name      TYPE trobj_name
+        iv_task      TYPE trkorr
+        iv_transport TYPE trkorr
+        iv_status    TYPE trstatus DEFAULT 'D'
+        iv_pgmid     TYPE pgmid DEFAULT 'R3TR'
+        iv_object    TYPE trobjtype DEFAULT 'PROG'.
+    METHODS staged
+      IMPORTING
+        iv_type          TYPE trobjtype DEFAULT 'PROG'
+        iv_name          TYPE trobj_name
+      RETURNING
+        VALUE(rt_staged) TYPE zif_abapgit_definitions=>ty_stage_tt.
+    METHODS lock_info
+      IMPORTING
+        it_staged           TYPE zif_abapgit_definitions=>ty_stage_tt
+      RETURNING
+        VALUE(rt_lock_info) TYPE zcl_abapgit_cts_integration=>tty_lock_info.
+
+    "! Lock info row of the (only) staged program of that name; initial when there is none
+    METHODS lock_row
+      IMPORTING
+        iv_name        TYPE trobj_name
+      RETURNING
+        VALUE(rs_info) TYPE zcl_abapgit_cts_integration=>ty_lock_info.
+
+    METHODS open_task_of_user FOR TESTING.
+    METHODS open_before_released FOR TESTING.
+    METHODS newest_task_first FOR TESTING.
+    METHODS request_entry_has_transport FOR TESTING.
+    METHODS limu_entry_is_resolved FOR TESTING.
+    METHODS other_object_no_reference FOR TESTING.
+    METHODS no_tasks_of_user FOR TESTING.
+    METHODS only_missing_objects_read FOR TESTING.
+    METHODS links_no_reference FOR TESTING.
+    METHODS links_transport_only FOR TESTING.
+    METHODS supplement_no_reference FOR TESTING.
+    METHODS supplement_file_without_object FOR TESTING.
+    METHODS supplement_user_task FOR TESTING.
+ENDCLASS.
+
+CLASS ltcl_task_references IMPLEMENTATION.
+
+  METHOD setup.
+    CREATE OBJECT mo_cts.
+    zcl_abapgit_injector=>set_cts_api( mo_cts ).
+    CLEAR zcl_abapgit_cts_integration=>m_current_repo_key.
+    zcl_abapgit_cts_integration=>gr_test_task_objects = REF #( mt_task_objects ).
+  ENDMETHOD.
+
+
+  METHOD teardown.
+    DATA li_cts TYPE REF TO zif_abapgit_cts_api.
+
+    zcl_abapgit_injector=>set_cts_api( li_cts ).
+    CLEAR zcl_abapgit_cts_integration=>gr_test_task_objects.
+  ENDMETHOD.
+
+
+  METHOD add_task_object.
+    APPEND VALUE #( pgmid          = iv_pgmid
+                    object         = iv_object
+                    obj_name       = iv_name
+                    task           = iv_task
+                    transport      = iv_transport
+                    status         = iv_status
+                    type           = 'S'
+                    user           = sy-uname
+                    current_user   = abap_true
+                    task_text      = |Task { iv_task }|
+                    transport_text = |Request { iv_transport }| ) TO mt_task_objects.
+  ENDMETHOD.
+
+
+  METHOD staged.
+    APPEND VALUE #( file-path       = '/src/'
+                    file-filename   = |{ to_lower( iv_name ) }.{ to_lower( iv_type ) }.abap|
+                    status-obj_type = iv_type
+                    status-obj_name = iv_name ) TO rt_staged.
+  ENDMETHOD.
+
+
+  METHOD lock_info.
+    rt_lock_info = zcl_abapgit_cts_integration=>get_lock_info( it_staged ).
+  ENDMETHOD.
+
+
+  METHOD lock_row.
+    DATA(lt_info) = lock_info( staged( iv_name = iv_name ) ).
+    READ TABLE lt_info INTO rs_info WITH TABLE KEY obj_type = 'PROG'
+                                                   obj_name = iv_name.
+  ENDMETHOD.
+
+
+  METHOD open_task_of_user.
+    add_task_object( iv_name      = 'ZA'
+                     iv_task      = 'ZZZK900002'
+                     iv_transport = 'ZZZK900001' ).
+
+    DATA(ls_info) = lock_row( 'ZA' ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_info-task
+                                        exp = 'ZZZK900002' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_info-transport
+                                        exp = 'ZZZK900001' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_info-status
+                                        exp = 'D' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_info-current_user
+                                        exp = abap_true ).
+    cl_abap_unit_assert=>assert_equals( act = ls_info-task_text
+                                        exp = 'Task ZZZK900002' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_info-trkorr
+                                        exp = 'ZZZK900002' ).
+  ENDMETHOD.
+
+
+  METHOD open_before_released.
+    " The released task is newer, but an open task of the user wins
+    add_task_object( iv_name      = 'ZA'
+                     iv_task      = 'ZZZK900009'
+                     iv_transport = 'ZZZK900008'
+                     iv_status    = 'R' ).
+    add_task_object( iv_name      = 'ZA'
+                     iv_task      = 'ZZZK900002'
+                     iv_transport = 'ZZZK900001' ).
+
+    DATA(ls_info) = lock_row( 'ZA' ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_info-task
+                                        exp = 'ZZZK900002' ).
+  ENDMETHOD.
+
+
+  METHOD newest_task_first.
+    add_task_object( iv_name      = 'ZA'
+                     iv_task      = 'ZZZK900002'
+                     iv_transport = 'ZZZK900001' ).
+    add_task_object( iv_name      = 'ZA'
+                     iv_task      = 'ZZZK900004'
+                     iv_transport = 'ZZZK900003'
+                     iv_status    = 'R' ).
+    add_task_object( iv_name      = 'ZA'
+                     iv_task      = 'ZZZK900006'
+                     iv_transport = 'ZZZK900005'
+                     iv_status    = 'R' ).
+
+    " An open task wins over newer released ones
+    DATA(ls_info) = lock_row( 'ZA' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_info-task
+                                        exp = 'ZZZK900002' ).
+
+    CLEAR mt_task_objects.
+    add_task_object( iv_name      = 'ZA'
+                     iv_task      = 'ZZZK900004'
+                     iv_transport = 'ZZZK900003'
+                     iv_status    = 'R' ).
+    add_task_object( iv_name      = 'ZA'
+                     iv_task      = 'ZZZK900006'
+                     iv_transport = 'ZZZK900005'
+                     iv_status    = 'R' ).
+    ls_info = lock_row( 'ZA' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_info-task
+                                        exp = 'ZZZK900006' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_info-status
+                                        exp = 'R' ).
+  ENDMETHOD.
+
+
+  METHOD request_entry_has_transport.
+    " The object entry of a request itself: transport, no task
+    add_task_object( iv_name      = 'ZA'
+                     iv_task      = ''
+                     iv_transport = 'ZZZK900001'
+                     iv_status    = 'R' ).
+
+    DATA(ls_info) = lock_row( 'ZA' ).
+
+    cl_abap_unit_assert=>assert_initial( ls_info-task ).
+    cl_abap_unit_assert=>assert_equals( act = ls_info-transport
+                                        exp = 'ZZZK900001' ).
+    cl_abap_unit_assert=>assert_equals( act = ls_info-trkorr
+                                        exp = 'ZZZK900001' ).
+  ENDMETHOD.
+
+
+  METHOD limu_entry_is_resolved.
+    " A method entry in the task refers to the class
+    add_task_object( iv_name      = |{ 'ZCL_TASK_REF' WIDTH = 30 }SOME_METHOD|
+                     iv_task      = 'ZZZK900002'
+                     iv_transport = 'ZZZK900001'
+                     iv_pgmid     = 'LIMU'
+                     iv_object    = 'METH' ).
+
+    DATA(lt_info) = lock_info( staged( iv_type = 'CLAS'
+                                       iv_name = 'ZCL_TASK_REF' ) ).
+
+    cl_abap_unit_assert=>assert_equals( act = lt_info[ obj_type = 'CLAS' obj_name = 'ZCL_TASK_REF' ]-task
+                                        exp = 'ZZZK900002' ).
+  ENDMETHOD.
+
+
+  METHOD other_object_no_reference.
+    add_task_object( iv_name      = 'ZB'
+                     iv_task      = 'ZZZK900002'
+                     iv_transport = 'ZZZK900001' ).
+
+    cl_abap_unit_assert=>assert_initial( lock_info( staged( iv_name = 'ZA' ) ) ).
+  ENDMETHOD.
+
+
+  METHOD no_tasks_of_user.
+    cl_abap_unit_assert=>assert_initial( lock_info( staged( iv_name = 'ZA' ) ) ).
+  ENDMETHOD.
+
+
+  METHOD only_missing_objects_read.
+    " Nothing staged that has an object: the transport tables are not touched
+    DATA lt_staged TYPE zif_abapgit_definitions=>ty_stage_tt.
+
+    CLEAR zcl_abapgit_cts_integration=>gr_test_task_objects.
+    APPEND VALUE #( file-path = '/' file-filename = '.abapgit.xml' ) TO lt_staged.
+    cl_abap_unit_assert=>assert_initial( lock_info( lt_staged ) ).
+  ENDMETHOD.
+
+
+  METHOD links_no_reference.
+    DATA lt_info TYPE zcl_abapgit_cts_integration=>tty_lock_info.
+
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>build_lock_links( lt_info )
+                                        exp = | (No Task/Transport Reference)| ).
+
+    " Rows without task and transport (a lock whose task could not be determined) have no reference either
+    lt_info = VALUE #( ( obj_type = 'PROG' obj_name = 'ZA' trkorr = 'ZZZK900002' ) ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>build_lock_links( lt_info )
+                                        exp = | (No Task/Transport Reference)| ).
+
+    " ... and are ignored next to rows with a reference
+    lt_info = VALUE #( ( obj_type = 'PROG' obj_name = 'ZA' trkorr = 'ZZZK900002' )
+                       ( obj_type = 'PROG' obj_name = 'ZB' transport = 'ZZZK900001' task = 'ZZZK900002' ) ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>build_lock_links( lt_info )
+                                        exp = | (ZZZK900001 // ZZZK900002 )| ).
+  ENDMETHOD.
+
+
+  METHOD links_transport_only.
+    DATA(lt_info) = VALUE zcl_abapgit_cts_integration=>tty_lock_info(
+      ( obj_type = 'PROG' obj_name = 'ZA' transport = 'ZZZK900001' )
+      ( obj_type = 'PROG' obj_name = 'ZB' transport = 'ZZZK900003' ) ).
+
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_cts_integration=>build_lock_links( lt_info )
+                                        exp = | (ZZZK900001, ZZZK900003)| ).
+  ENDMETHOD.
+
+
+  METHOD supplement_no_reference.
+    DATA ls_commit TYPE zif_abapgit_services_git=>ty_commit_fields.
+
+    ls_commit-comment = 'Fix'.
+    zcl_abapgit_cts_integration=>supplement_task_info( EXPORTING it_staged = staged( iv_name = 'ZLOCAL' )
+                                                       CHANGING  cs_commit = ls_commit ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                        exp = |Fix (No Task/Transport Reference)| ).
+  ENDMETHOD.
+
+
+  METHOD supplement_file_without_object.
+    DATA lt_staged TYPE zif_abapgit_definitions=>ty_stage_tt.
+    DATA ls_commit TYPE zif_abapgit_services_git=>ty_commit_fields.
+
+    APPEND VALUE #( file-path = '/' file-filename = 'README.md' ) TO lt_staged.
+    ls_commit-comment = 'Docs'.
+    zcl_abapgit_cts_integration=>supplement_task_info( EXPORTING it_staged = lt_staged
+                                                       CHANGING  cs_commit = ls_commit ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                        exp = 'Docs' ).
+  ENDMETHOD.
+
+
+  METHOD supplement_user_task.
+    DATA ls_commit TYPE zif_abapgit_services_git=>ty_commit_fields.
+
+    " Repair task of the user in a local request: the reference the lock lookup used to miss
+    add_task_object( iv_name      = 'ZA'
+                     iv_task      = 'ZZZK900002'
+                     iv_transport = 'ZZZK900001' ).
+    ls_commit-comment = 'Fix'.
+    zcl_abapgit_cts_integration=>supplement_task_info( EXPORTING it_staged = staged( iv_name = 'ZA' )
+                                                       CHANGING  cs_commit = ls_commit ).
+
+    cl_abap_unit_assert=>assert_equals( act = ls_commit-comment
+                                        exp = |Fix (ZZZK900001 // ZZZK900002 )| ).
   ENDMETHOD.
 
 ENDCLASS.

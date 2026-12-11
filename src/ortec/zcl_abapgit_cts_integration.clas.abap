@@ -99,9 +99,55 @@ CLASS zcl_abapgit_cts_integration DEFINITION
            WITH NON-UNIQUE SORTED KEY task COMPONENTS task
            WITH NON-UNIQUE SORTED KEY transport COMPONENTS transport.
 
+    " Object entry of a task or request (E071) with the data of the task/request (E070, E07T).
+    " Entries of a request itself have no task: the request is the transport.
+    TYPES: BEGIN OF ty_task_object,
+             pgmid          TYPE pgmid,
+             object         TYPE trobjtype,
+             obj_name       TYPE trobj_name,
+             task           TYPE trkorr,
+             type           TYPE trfunction,
+             status         TYPE trstatus,
+             transport      TYPE trkorr,
+             user           TYPE tr_as4user,
+             current_user   TYPE abap_bool,
+             task_text      TYPE as4text,
+             transport_text TYPE as4text,
+           END OF ty_task_object.
+    TYPES tty_task_object TYPE STANDARD TABLE OF ty_task_object WITH EMPTY KEY.
+
+    "! Released tasks and requests of the user are used as reference for this many days
+    CONSTANTS c_recent_days TYPE i VALUE 7.
+    "! Comment suffix text when no task or transport reference can be determined
+    CONSTANTS c_no_reference TYPE string VALUE 'No Task/Transport Reference'.
+
+    "! Task/transport reference of every staged object, in this order:
+    "! 1. the task/transport that locks the object (CTS lock),
+    "! 2. an open task/request of the current user that contains the object,
+    "! 3. a task/request of the current user that contains the object and was released recently.
+    "! Objects without any reference are not part of the result.
     CLASS-METHODS get_lock_info
       IMPORTING it_staged           TYPE zif_abapgit_definitions=>ty_stage_tt
       RETURNING VALUE(rt_lock_info) TYPE tty_lock_info.
+
+    "! LIMU entries are resolved to their R3TR object; the list is sorted so that for every object the
+    "! open entry comes before the released ones and newer tasks before older ones
+    CLASS-METHODS resolve_task_objects
+      CHANGING ct_task_objects TYPE tty_task_object.
+
+    "! Supplements the lock info rows with the first matching entry of the (resolved) task objects
+    CLASS-METHODS apply_task_objects
+      IMPORTING it_task_objects TYPE tty_task_object
+      CHANGING  ct_lock_info    TYPE tty_lock_info.
+
+    "! Open and recently released tasks/requests of the current user with their objects
+    CLASS-METHODS read_user_task_objects
+      RETURNING VALUE(rt_task_objects) TYPE tty_task_object.
+
+    "! References for the objects that have none yet, from the tasks/requests of the current user
+    CLASS-METHODS supplement_user_references
+      IMPORTING it_items     TYPE zif_abapgit_definitions=>ty_items_tt
+      CHANGING  ct_lock_info TYPE tty_lock_info.
 
     CLASS-METHODS propose_default_body
       IMPORTING it_lock_info  TYPE tty_lock_info
@@ -112,7 +158,8 @@ CLASS zcl_abapgit_cts_integration DEFINITION
       RETURNING VALUE(r_comment) TYPE string.
 
     "! Comment suffix " (transports // tasks )" for the given lock info:
-    "! distinct transports and distinct tasks, each comma separated
+    "! distinct transports and distinct tasks, each comma separated; only transports: " (transports)";
+    "! none of both: " (No Task/Transport Reference)"
     CLASS-METHODS build_lock_links
       IMPORTING it_lock_info    TYPE tty_lock_info
       RETURNING VALUE(rv_links) TYPE string.
@@ -160,6 +207,9 @@ CLASS zcl_abapgit_cts_integration DEFINITION
     CLASS-DATA gr_test_requests TYPE REF TO trwbo_request_headers.
     "! Test seam, never set in production code. See select_requests.
     CLASS-DATA gv_test_select_subrc TYPE sysubrc.
+    "! Test seam, never set in production code: when bound, read_user_task_objects returns its content
+    "! instead of reading the transport tables.
+    CLASS-DATA gr_test_task_objects TYPE REF TO tty_task_object.
 
 ENDCLASS.
 
@@ -171,8 +221,9 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
   METHOD get_lock_info.
 
     " Collect Requests of Staged Objects
-    DATA lt_items   TYPE zif_abapgit_definitions=>ty_items_tt.
-    DATA lrt_trkorr TYPE RANGE OF trkorr.
+    DATA lt_items        TYPE zif_abapgit_definitions=>ty_items_tt.
+    DATA lrt_trkorr      TYPE RANGE OF trkorr.
+    DATA lt_task_objects TYPE tty_task_object.
 
     CLEAR rt_lock_info.
 
@@ -185,7 +236,7 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
                           origlang  = <ls_staged_object>-status-origlang
                           srcsystem = <ls_staged_object>-status-srcsystem ) ).
 
-    " Determine the transports/tasks for the staged objects that currently hold a lock in an open transport
+    " 1. Determine the transports/tasks for the staged objects that currently hold a lock in an open transport
     TRY.
         DATA(lt_transports) = zcl_abapgit_factory=>get_cts_api( )->get_transports_for_list(
                                   lt_items ).
@@ -200,55 +251,74 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
     " Determine Task and Transport Information
 
     " Retrieve all Tasks and Transports Entries related to our Locks
-    IF rt_lock_info IS INITIAL.
-      RETURN.
+    IF rt_lock_info IS NOT INITIAL.
+
+      " Retrieve all Transports
+      lrt_trkorr = VALUE #( FOR ls_object IN rt_lock_info
+                            ( sign = 'I' option = 'EQ' low = ls_object-trkorr ) ).
+      SELECT DISTINCT 'I'                                                  AS sign,
+                      'EQ'                                                 AS option,
+                      CASE WHEN e070~strkorr IS NULL OR e070~strkorr = ' '
+                             THEN e070~trkorr
+                           ELSE e070~strkorr
+                      END                                                  AS low
+        FROM e070
+        WHERE trkorr IN @lrt_trkorr
+        INTO CORRESPONDING FIELDS OF TABLE @lrt_trkorr.
+
+      " We now have a list of all Transports that hold tasks for objects the staging object list
+
+      " Collect Object/Task/Transport Information for all Objects in the Tasks of the Transports.
+      " Every task of the transports counts: development/correction (S), repair (R), unclassified (X)
+      " and customizing (Q) tasks. A task is a row whose parent request (STRKORR) is in the range.
+      SELECT e071~pgmid,
+             e071~object,
+             e071~obj_name,
+             e071~trkorr                        AS task,
+             e070~trfunction                    AS type,
+             e070~trstatus                      AS status,
+             e070~strkorr                       AS transport,
+             e070~as4user                       AS user,
+             CASE WHEN e070~as4user = @sy-uname
+                    THEN 'X'
+                  ELSE ' '
+             END                                AS current_user,
+             tasktx~as4text                     AS task_text,
+             transptx~as4text                   AS transport_text
+        FROM e071                 AS e071
+             INNER JOIN e070      AS e070     ON e070~trkorr = e071~trkorr
+             LEFT OUTER JOIN e07t AS tasktx   ON  tasktx~trkorr = e070~trkorr
+                                              AND tasktx~langu  = 'E'
+             LEFT OUTER JOIN e07t AS transptx ON  transptx~trkorr = e070~strkorr
+                                              AND transptx~langu  = 'E'
+        WHERE e070~strkorr    IN @lrt_trkorr
+          AND e071~pgmid      IN ( 'R3TR', 'LIMU' )
+        ORDER BY e071~pgmid,
+                 e071~trkorr
+        INTO CORRESPONDING FIELDS OF TABLE @lt_task_objects.
+
+      resolve_task_objects(
+        CHANGING ct_task_objects = lt_task_objects ).
+
+      " Supplement Lock Information Table
+      apply_task_objects(
+        EXPORTING it_task_objects = lt_task_objects
+        CHANGING  ct_lock_info    = rt_lock_info ).
+
     ENDIF.
 
-    " Retrieve all Transports
-    lrt_trkorr = VALUE #( FOR ls_object IN rt_lock_info
-                          ( sign = 'I' option = 'EQ' low = ls_object-trkorr ) ).
-    SELECT DISTINCT 'I'                                                  AS sign,
-                    'EQ'                                                 AS option,
-                    CASE WHEN e070~strkorr IS NULL OR e070~strkorr = ' '
-                           THEN e070~trkorr
-                         ELSE e070~strkorr
-                    END                                                  AS low
-      FROM e070
-      WHERE trkorr IN @lrt_trkorr
-      INTO CORRESPONDING FIELDS OF TABLE @lrt_trkorr.
+    " 2./3. Objects without a reference: tasks/requests of the current user that contain them
+    supplement_user_references(
+      EXPORTING it_items     = lt_items
+      CHANGING  ct_lock_info = rt_lock_info ).
 
-    " We now have a list of all Transports that hold tasks for objects the staging object list
+  ENDMETHOD.
 
-    " Collect Object/Task/Transport Information for all Objects in the Tasks of the Transports
-    SELECT e071~pgmid,
-           e071~object,
-           e071~obj_name,
-           e071~trkorr                        AS task,
-           e070~trfunction                    AS type,
-           e070~trstatus                      AS status,
-           e070~strkorr                       AS transport,
-           e070~as4user                       AS user,
-           CASE WHEN e070~as4user = @sy-uname
-                  THEN 'X'
-                ELSE ' '
-           END                                AS current_user,
-           tasktx~as4text                     AS task_text,
-           transptx~as4text                   AS transport_text
-      FROM e071                 AS e071
-           INNER JOIN e070      AS e070     ON e070~trkorr = e071~trkorr
-           LEFT OUTER JOIN e07t AS tasktx   ON  tasktx~trkorr = e070~trkorr
-                                            AND tasktx~langu  = 'E'
-           LEFT OUTER JOIN e07t AS transptx ON  transptx~trkorr = e070~strkorr
-                                            AND transptx~langu  = 'E'
-      WHERE e070~strkorr    IN @lrt_trkorr
-        AND e070~trfunction  = 'S'               " Tasks Only
-        AND e071~pgmid      IN ( 'R3TR', 'LIMU' )
-      ORDER BY e071~pgmid,
-               e071~trkorr
-      INTO TABLE @DATA(lt_ott_list).
+
+  METHOD resolve_task_objects.
 
     " Tasks may contain LIMU Objects, that we need to resolve
-    LOOP AT lt_ott_list ASSIGNING FIELD-SYMBOL(<ls_ott>).
+    LOOP AT ct_task_objects ASSIGNING FIELD-SYMBOL(<ls_ott>).
 
       IF <ls_ott>-pgmid = 'R3TR'.
         " When we reach the first R3TR, we can abort, since all LIMUs are collected at the beginning due to the ORDER BY
@@ -276,20 +346,24 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
     ENDLOOP.
 
     " The only LIMUs that remain are unresolvable: We will ignore them
-    SORT lt_ott_list BY
+    SORT ct_task_objects BY
       pgmid    ASCENDING
       object   ASCENDING
       obj_name ASCENDING
       status   ASCENDING   " Open before Released
       task     DESCENDING. " Newest task before older ones (Assuming that we want texts from the latest closed task if we can't find an open one
 
-    " Supplement Lock Information Table
-    LOOP AT rt_lock_info ASSIGNING FIELD-SYMBOL(<ls_lock_info>).
+  ENDMETHOD.
+
+
+  METHOD apply_task_objects.
+
+    LOOP AT ct_lock_info ASSIGNING FIELD-SYMBOL(<ls_lock_info>).
 
       " According to the sort order of the OTT List, we grab the first hit, which retrieves a task in the following order:
       "  1. Latest Open Task containing the object (or part of it)
       "  2. Latest Released Task containing the object (or part of it)
-      READ TABLE lt_ott_list ASSIGNING <ls_ott>
+      READ TABLE it_task_objects ASSIGNING FIELD-SYMBOL(<ls_ott>)
            BINARY SEARCH
            WITH KEY pgmid    = 'R3TR'
                     object   = <ls_lock_info>-obj_type
@@ -308,6 +382,110 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
       <ls_lock_info>-user           = <ls_ott>-user.
       <ls_lock_info>-current_user   = <ls_ott>-current_user.
 
+    ENDLOOP.
+
+  ENDMETHOD.
+
+
+  METHOD read_user_task_objects.
+
+    DATA lv_from TYPE d.
+
+    IF gr_test_task_objects IS BOUND.
+      rt_task_objects = gr_test_task_objects->*.
+      RETURN.
+    ENDIF.
+
+    lv_from = sy-datum - c_recent_days.
+
+    " Tasks (S, R, X, Q) and requests (K, W) of the current user: open ones (D, L) and recently released ones
+    SELECT e071~pgmid,
+           e071~object,
+           e071~obj_name,
+           e071~trkorr                        AS task,
+           e070~trfunction                    AS type,
+           e070~trstatus                      AS status,
+           e070~strkorr                       AS transport,
+           e070~as4user                       AS user,
+           'X'                                AS current_user,
+           tasktx~as4text                     AS task_text,
+           transptx~as4text                   AS transport_text
+      FROM e071                 AS e071
+           INNER JOIN e070      AS e070     ON e070~trkorr = e071~trkorr
+           LEFT OUTER JOIN e07t AS tasktx   ON  tasktx~trkorr = e070~trkorr
+                                            AND tasktx~langu  = 'E'
+           LEFT OUTER JOIN e07t AS transptx ON  transptx~trkorr = e070~strkorr
+                                            AND transptx~langu  = 'E'
+      WHERE e070~as4user    = @sy-uname
+        AND e070~trfunction IN ( 'S', 'R', 'X', 'Q', 'K', 'W' )
+        AND (    e070~trstatus IN ( 'D', 'L' )
+              OR (     e070~trstatus IN ( 'R', 'N', 'O' )
+                   AND e070~as4date  >= @lv_from ) )
+        AND e071~pgmid      IN ( 'R3TR', 'LIMU' )
+      ORDER BY e071~pgmid,
+               e071~trkorr
+      INTO CORRESPONDING FIELDS OF TABLE @rt_task_objects.
+
+    " An entry of a request itself has no task: the request is the transport
+    LOOP AT rt_task_objects ASSIGNING FIELD-SYMBOL(<ls_task_object>) WHERE transport IS INITIAL.
+      <ls_task_object>-transport      = <ls_task_object>-task.
+      <ls_task_object>-transport_text = <ls_task_object>-task_text.
+      CLEAR: <ls_task_object>-task,
+             <ls_task_object>-task_text.
+    ENDLOOP.
+
+  ENDMETHOD.
+
+
+  METHOD supplement_user_references.
+
+    DATA lt_missing      TYPE SORTED TABLE OF ty_object WITH UNIQUE KEY obj_type obj_name.
+    DATA lt_found        TYPE tty_lock_info.
+    DATA lt_task_objects TYPE tty_task_object.
+
+    " Objects without a task or transport reference yet
+    LOOP AT it_items INTO DATA(ls_item) WHERE obj_type IS NOT INITIAL.
+      READ TABLE ct_lock_info ASSIGNING FIELD-SYMBOL(<ls_lock_info>)
+           WITH TABLE KEY obj_type = ls_item-obj_type
+                          obj_name = ls_item-obj_name.
+      IF sy-subrc = 0 AND ( <ls_lock_info>-task IS NOT INITIAL OR <ls_lock_info>-transport IS NOT INITIAL ).
+        CONTINUE.
+      ENDIF.
+      INSERT VALUE #( obj_type = ls_item-obj_type
+                      obj_name = ls_item-obj_name ) INTO TABLE lt_missing.
+    ENDLOOP.
+
+    IF lt_missing IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    lt_task_objects = read_user_task_objects( ).
+    IF lt_task_objects IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    resolve_task_objects(
+      CHANGING ct_task_objects = lt_task_objects ).
+
+    lt_found = VALUE #( FOR ls_missing IN lt_missing
+                        ( obj_type = ls_missing-obj_type
+                          obj_name = ls_missing-obj_name ) ).
+    apply_task_objects(
+      EXPORTING it_task_objects = lt_task_objects
+      CHANGING  ct_lock_info    = lt_found ).
+
+    " Keep only what was found: the object's own lock row is completed or added
+    LOOP AT lt_found INTO DATA(ls_found) WHERE task IS NOT INITIAL OR transport IS NOT INITIAL.
+      READ TABLE ct_lock_info ASSIGNING <ls_lock_info>
+           WITH TABLE KEY obj_type = ls_found-obj_type
+                          obj_name = ls_found-obj_name.
+      IF sy-subrc = 0.
+        ls_found-trkorr = <ls_lock_info>-trkorr.
+        MODIFY TABLE ct_lock_info FROM ls_found.
+      ELSE.
+        ls_found-trkorr = COND #( WHEN ls_found-task IS NOT INITIAL THEN ls_found-task ELSE ls_found-transport ).
+        INSERT ls_found INTO TABLE ct_lock_info.
+      ENDIF.
     ENDLOOP.
 
   ENDMETHOD.
@@ -870,7 +1048,15 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
       it_staged = it_staged ).
 
     IF lt_lock_info IS INITIAL.
-      RETURN.
+      " Staged objects without any reference (e.g. local objects) say so; only files without objects add nothing
+      DATA(lv_has_objects) = abap_false.
+      LOOP AT it_staged TRANSPORTING NO FIELDS WHERE status-obj_type IS NOT INITIAL.
+        lv_has_objects = abap_true.
+        EXIT.
+      ENDLOOP.
+      IF lv_has_objects = abap_false.
+        RETURN.
+      ENDIF.
     ENDIF.
 
     " Supplement Information to Comment
@@ -1101,13 +1287,14 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
     DATA lv_tr_links   TYPE string.
     DATA lv_ta_links   TYPE string.
 
-    " Collect Distinct Transports
-    LOOP AT it_lock_info INTO DATA(ls_lock_info).
+    " Collect Distinct Transports (rows without a reference are ignored)
+    LOOP AT it_lock_info INTO DATA(ls_lock_info) WHERE transport IS NOT INITIAL.
       INSERT ls_lock_info-transport INTO TABLE lt_transports.
     ENDLOOP.
 
     " Collect Distinct Tasks
     lt_tasks = it_lock_info.
+    DELETE lt_tasks WHERE task IS INITIAL.
     SORT lt_tasks
          BY task.
     DELETE ADJACENT DUPLICATES FROM lt_tasks
@@ -1131,7 +1318,13 @@ CLASS ZCL_ABAPGIT_CTS_INTEGRATION IMPLEMENTATION.
     ENDLOOP.
     SHIFT lv_ta_links LEFT DELETING LEADING ', '.
 
-    rv_links = | ({ lv_tr_links } // { lv_ta_links } )|.
+    IF lv_tr_links IS INITIAL AND lv_ta_links IS INITIAL.
+      rv_links = | ({ c_no_reference })|.
+    ELSEIF lv_ta_links IS INITIAL.
+      rv_links = | ({ lv_tr_links })|.
+    ELSE.
+      rv_links = | ({ lv_tr_links } // { lv_ta_links } )|.
+    ENDIF.
 
   ENDMETHOD.
 ENDCLASS.
