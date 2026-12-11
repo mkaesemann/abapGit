@@ -398,6 +398,7 @@ CLASS zcl_abapgit_gui_page_sett_repo IMPLEMENTATION.
       iv_key = zcl_abapgit_ortec_git_switch=>cs_info-serial_stats_settings-name
       iv_val = boolc( zcl_abapgit_ortec_git_switch=>get_repo_use_serial_stats( mi_repo->ms_data-url ) = abap_true ) ) ##TYPE.
 
+
   ENDMETHOD.
 
 

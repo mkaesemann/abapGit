@@ -276,6 +276,7 @@ CLASS zcl_abapgit_gui_page_sett_pers IMPLEMENTATION.
       iv_key = c_id-default_git_email
       iv_val = |{ ms_settings-default_git_email }| ).
 
+
   ENDMETHOD.
 
 
