@@ -230,9 +230,10 @@ CLASS zcl_abapgit_gui_page_sett_pers IMPLEMENTATION.
     ro_form_data->set(
       iv_key = c_id-show_default_repo
       iv_val = boolc( ms_settings-show_default_repo = abap_true ) ) ##TYPE.
+    " Checkbox: boolc like the others (a blank for unchecked), else Back asks to save without a change
     ro_form_data->set(
       iv_key = zcl_abapgit_user_branch=>cs_info-settings-name
-      iv_val = |{ zcl_abapgit_user_branch=>get_use_user_branch( ) }| ).
+      iv_val = boolc( zcl_abapgit_user_branch=>get_use_user_branch( ) = abap_true ) ) ##TYPE.
 
     " UI
     ro_form_data->set(

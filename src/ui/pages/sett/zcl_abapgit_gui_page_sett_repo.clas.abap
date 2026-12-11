@@ -383,17 +383,20 @@ CLASS zcl_abapgit_gui_page_sett_repo IMPLEMENTATION.
       iv_key = c_id-original_system
       iv_val = ls_dot-original_system ).
 
+    " Checkboxes: the form normalizer returns a blank (not an empty string) for an
+    " unchecked box, so use boolc like the standard checkboxes above. Otherwise
+    " Back asks to save unsaved changes although nothing was changed.
     ro_form_data->set(
       iv_key = zcl_abapgit_ortec_git_switch=>cs_info-settings-name
-      iv_val = |{ zcl_abapgit_ortec_git_switch=>get_use_repo_cache( mi_repo->ms_data-url ) }| ).
+      iv_val = boolc( zcl_abapgit_ortec_git_switch=>get_use_repo_cache( mi_repo->ms_data-url ) = abap_true ) ) ##TYPE.
 
     ro_form_data->set(
       iv_key = zcl_abapgit_ortec_git_switch=>cs_info-serial_batch_settings-name
-      iv_val = |{ zcl_abapgit_ortec_git_switch=>get_repo_use_serial_batch( mi_repo->ms_data-url ) }| ).
+      iv_val = boolc( zcl_abapgit_ortec_git_switch=>get_repo_use_serial_batch( mi_repo->ms_data-url ) = abap_true ) ) ##TYPE.
 
     ro_form_data->set(
       iv_key = zcl_abapgit_ortec_git_switch=>cs_info-serial_stats_settings-name
-      iv_val = |{ zcl_abapgit_ortec_git_switch=>get_repo_use_serial_stats( mi_repo->ms_data-url ) }| ).
+      iv_val = boolc( zcl_abapgit_ortec_git_switch=>get_repo_use_serial_stats( mi_repo->ms_data-url ) = abap_true ) ) ##TYPE.
 
   ENDMETHOD.
 
