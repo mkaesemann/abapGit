@@ -4,7 +4,64 @@ CLASS zcl_abapgit_ortec_git_stage DEFINITION
   CREATE PUBLIC .
 
   PUBLIC SECTION.
-    CONSTANTS c_default_window_size TYPE i VALUE 150.
+    "! Files per page when the user has not chosen a page size
+    CONSTANTS c_default_window_size TYPE i VALUE 200.
+    " Stored page size choices besides an explicit number of files
+    CONSTANTS:
+      BEGIN OF c_page_size,
+        default   TYPE i VALUE 0,
+        all       TYPE i VALUE -1,
+        list_size TYPE i VALUE -2,
+      END OF c_page_size.
+    " Transport filter of the stage list
+    CONSTANTS:
+      BEGIN OF c_transport_filter,
+        all        TYPE string VALUE '',
+        assigned   TYPE string VALUE 'assigned',
+        unassigned TYPE string VALUE 'unassigned',
+      END OF c_transport_filter.
+
+    "! Number of files per page for a stored page size choice
+    "! @parameter iv_page_size | Choice (C_PAGE_SIZE or a number of files)
+    "! @parameter iv_list_size | Personal setting "List Size" (0 = all)
+    "! @parameter iv_total | Number of files of the stage
+    CLASS-METHODS resolve_window_size
+      IMPORTING
+        !iv_page_size  TYPE i
+        !iv_list_size  TYPE i
+        !iv_total      TYPE i
+      RETURNING
+        VALUE(rv_size) TYPE i.
+
+    "! Page size choice from user input; anything invalid becomes C_PAGE_SIZE-DEFAULT
+    CLASS-METHODS normalize_page_size
+      IMPORTING
+        !iv_value           TYPE csequence
+      RETURNING
+        VALUE(rv_page_size) TYPE i.
+
+    "! Transport filter from user input; anything unknown becomes C_TRANSPORT_FILTER-ALL
+    CLASS-METHODS normalize_transport_filter
+      IMPORTING
+        !iv_value        TYPE csequence
+      RETURNING
+        VALUE(rv_filter) TYPE string.
+
+    "! Page size choice of the current user (C_PAGE_SIZE-DEFAULT if none or unreadable)
+    CLASS-METHODS get_page_size
+      RETURNING
+        VALUE(rv_page_size) TYPE i.
+
+    CLASS-METHODS set_page_size
+      IMPORTING
+        !iv_page_size TYPE i
+      RAISING
+        zcx_abapgit_exception.
+
+    "! Number of files the last RENDER_VIRTUAL_LIST showed over all pages (after filters)
+    CLASS-METHODS get_filtered_total
+      RETURNING
+        VALUE(rv_total) TYPE i.
 
     CLASS-METHODS is_virtual_active
       IMPORTING
@@ -37,6 +94,11 @@ CLASS zcl_abapgit_ortec_git_stage DEFINITION
         !iv_last_action  TYPE string OPTIONAL
         !iv_jump_action  TYPE string OPTIONAL
         !iv_filter_value TYPE string OPTIONAL
+        !iv_transport_filter        TYPE string OPTIONAL
+        !iv_page_size               TYPE i DEFAULT c_page_size-default
+        !iv_list_size               TYPE i DEFAULT 0
+        !iv_page_size_action        TYPE string OPTIONAL
+        !iv_transport_filter_action TYPE string OPTIONAL
       RETURNING
         VALUE(ri_html)   TYPE REF TO zif_abapgit_html
       RAISING
@@ -48,43 +110,71 @@ CLASS zcl_abapgit_ortec_git_stage DEFINITION
       RETURNING
         VALUE(ri_html)  TYPE REF TO zif_abapgit_html.
 
-    CLASS-METHODS has_stage_cache
-      IMPORTING
-        !iv_repo_key    TYPE string
-      RETURNING
-        VALUE(rv_valid) TYPE abap_bool.
-
-    CLASS-METHODS cache_stage_files
-      IMPORTING
-        !iv_repo_key TYPE string
-        !is_files    TYPE zif_abapgit_definitions=>ty_stage_files.
-
-    CLASS-METHODS restore_stage_files
-      IMPORTING
-        !iv_repo_key    TYPE string
-      RETURNING
-        VALUE(rs_files) TYPE zif_abapgit_definitions=>ty_stage_files.
-
+    "! Drops the transports, users and search rows of the previous file set
     CLASS-METHODS reset_caches.
   PROTECTED SECTION.
   PRIVATE SECTION.
+    " Search row of one file: upper-case search fields, transport and user
+    TYPES:
+      BEGIN OF ty_filter_row,
+        path       TYPE string,
+        filename   TYPE string,
+        trkorr     TYPE trkorr,
+        obj_type   TYPE string,
+        obj_name   TYPE string,
+        devclass   TYPE string,
+        path_u     TYPE string,
+        filename_u TYPE string,
+        changed_by TYPE string,
+      END OF ty_filter_row.
+    TYPES ty_filter_rows TYPE HASHED TABLE OF ty_filter_row WITH UNIQUE KEY path filename.
     TYPES:
       BEGIN OF ty_filter_cache_s,
         repo_key   TYPE string,
         valid      TYPE abap_bool,
         transports TYPE zif_abapgit_cts_api=>ty_transport_list,
         changed_by TYPE zcl_abapgit_cts_integration=>ty_changed_by_tt,
+        rows       TYPE ty_filter_rows,
       END OF ty_filter_cache_s.
-    TYPES:
-      BEGIN OF ty_stage_cache_meta_s,
-        repo_key TYPE string,
-        valid    TYPE abap_bool,
-      END OF ty_stage_cache_meta_s.
 
     " Survives across filter round-trips; keyed by repo_key to auto-invalidate on repo switch.
     CLASS-DATA gs_filter_cache TYPE ty_filter_cache_s.
-    CLASS-DATA gs_stage_cache_meta TYPE ty_stage_cache_meta_s.
-    CONSTANTS c_stage_cache_max_files TYPE i VALUE 5000.
+    CLASS-DATA gv_filtered_total TYPE i.
+
+    CLASS-METHODS build_filter_row
+      IMPORTING
+        !is_item          TYPE zif_abapgit_definitions=>ty_item
+        !iv_path          TYPE string
+        !iv_filename      TYPE string
+        !iv_with_devclass TYPE abap_bool
+      RETURNING
+        VALUE(rs_row)     TYPE ty_filter_row.
+
+    CLASS-METHODS row_matches
+      IMPORTING
+        !is_row              TYPE ty_filter_row
+        !iv_pattern          TYPE string
+        !iv_transport_filter TYPE string
+      RETURNING
+        VALUE(rv_match)      TYPE abap_bool.
+
+    CLASS-METHODS render_list_options
+      IMPORTING
+        !iv_transport_filter        TYPE string
+        !iv_page_size               TYPE i
+        !iv_list_size               TYPE i
+        !iv_page_size_action        TYPE string
+        !iv_transport_filter_action TYPE string
+      RETURNING
+        VALUE(rv_html)              TYPE string.
+
+    CLASS-METHODS render_option
+      IMPORTING
+        !iv_value      TYPE csequence
+        !iv_text       TYPE csequence
+        !iv_selected   TYPE csequence
+      RETURNING
+        VALUE(rv_html) TYPE string.
 
     CLASS-METHODS find_changed_by
       IMPORTING
@@ -592,6 +682,8 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     DATA ls_window TYPE zif_abapgit_definitions=>ty_stage_files.
     DATA ls_status LIKE LINE OF it_files-status.
     DATA ls_item TYPE zif_abapgit_definitions=>ty_item.
+    DATA ls_row TYPE ty_filter_row.
+    DATA lv_filtering TYPE abap_bool.
     DATA lv_pattern TYPE string.
     DATA lv_total_count TYPE i.
     DATA lv_offset TYPE i.
@@ -606,64 +698,56 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     DATA lt_trkorr TYPE zif_abapgit_cts_api=>ty_trkorr_tt.
     DATA lv_json TYPE string.
     DATA lv_event_html TYPE string.
-    DATA lt_filter_transports TYPE zif_abapgit_cts_api=>ty_transport_list.
-    DATA lt_filter_changed_by TYPE zcl_abapgit_cts_integration=>ty_changed_by_tt.
-    DATA ls_filter_transport LIKE LINE OF lt_filter_transports.
-    DATA ls_filter_changed_by LIKE LINE OF lt_filter_changed_by.
     DATA lo_dot TYPE REF TO zcl_abapgit_dot_abapgit.
 
     FIELD-SYMBOLS <ls_local> LIKE LINE OF it_files-local.
     FIELD-SYMBOLS <ls_remote> LIKE LINE OF it_files-remote.
+    FIELD-SYMBOLS <ls_row> TYPE ty_filter_row.
 
-    " Update the cross-request ms_files cache on every full render (not on filter renders).
-    IF iv_filter_value IS INITIAL.
-      cache_stage_files( iv_repo_key = ii_repo->get_key( ) is_files = it_files ).
-    ENDIF.
+    lv_filtering = boolc( iv_filter_value IS NOT INITIAL OR iv_transport_filter IS NOT INITIAL ).
 
-    IF iv_filter_value IS INITIAL.
+    IF lv_filtering = abap_false.
       ls_filtered = it_files.
     ELSE.
-      lv_pattern = '*' && to_upper( iv_filter_value ) && '*'.
+      IF iv_filter_value IS NOT INITIAL.
+        lv_pattern = '*' && to_upper( iv_filter_value ) && '*'.
+      ENDIF.
       lo_dot = ii_repo->get_dot_abapgit( ).
 
-      " Use cached transport/changed-by when valid for this repo to avoid repeated DB round-trips.
-      IF gs_filter_cache-valid = abap_true AND gs_filter_cache-repo_key = ii_repo->get_key( ).
-        lt_filter_transports = gs_filter_cache-transports.
-        lt_filter_changed_by = gs_filter_cache-changed_by.
-      ELSE.
-        lt_filter_transports = find_transports( ii_repo = ii_repo it_files = it_files ).
-        DATA(lt_filter_trkorr_pf) = VALUE zif_abapgit_cts_api=>ty_trkorr_tt(
-          FOR ls_t IN lt_filter_transports ( ls_t-trkorr ) ).
-        SORT lt_filter_trkorr_pf.
-        DELETE ADJACENT DUPLICATES FROM lt_filter_trkorr_pf.
-        zcl_abapgit_factory=>get_cts_api( )->prefetch_descriptions( lt_filter_trkorr_pf ).
-        lt_filter_changed_by = find_changed_by(
+      " Transports and users of all files are read once per file set (RESET_CACHES)
+      " and repository; further filter round trips only scan the cached search rows.
+      IF gs_filter_cache-valid = abap_false OR gs_filter_cache-repo_key <> ii_repo->get_key( ).
+        CLEAR gs_filter_cache.
+        gs_filter_cache-transports = find_transports( ii_repo = ii_repo it_files = it_files ).
+        LOOP AT gs_filter_cache-transports INTO DATA(ls_cache_transport).
+          APPEND ls_cache_transport-trkorr TO lt_trkorr.
+        ENDLOOP.
+        SORT lt_trkorr.
+        DELETE ADJACENT DUPLICATES FROM lt_trkorr.
+        zcl_abapgit_factory=>get_cts_api( )->prefetch_descriptions( lt_trkorr ).
+        CLEAR lt_trkorr.
+        gs_filter_cache-changed_by = find_changed_by(
           ii_repo       = ii_repo
           it_files      = it_files
-          it_transports = lt_filter_transports ).
+          it_transports = gs_filter_cache-transports ).
         gs_filter_cache-repo_key = ii_repo->get_key( ).
-        gs_filter_cache-transports = lt_filter_transports.
-        gs_filter_cache-changed_by = lt_filter_changed_by.
-        gs_filter_cache-valid = abap_true.
+        gs_filter_cache-valid    = abap_true.
       ENDIF.
 
       LOOP AT it_files-local ASSIGNING <ls_local>.
-        CLEAR: ls_filter_transport, ls_filter_changed_by.
-        READ TABLE lt_filter_transports INTO ls_filter_transport
-          WITH KEY obj_type = <ls_local>-item-obj_type obj_name = <ls_local>-item-obj_name.
-        READ TABLE lt_filter_changed_by INTO ls_filter_changed_by
-          WITH TABLE KEY item = <ls_local>-item path = <ls_local>-file-path filename = <ls_local>-file-filename.
+        READ TABLE gs_filter_cache-rows ASSIGNING <ls_row>
+          WITH TABLE KEY path = <ls_local>-file-path filename = <ls_local>-file-filename.
         IF sy-subrc <> 0.
-          READ TABLE lt_filter_changed_by INTO ls_filter_changed_by
-            WITH KEY item = <ls_local>-item.
+          ls_row = build_filter_row(
+            is_item          = <ls_local>-item
+            iv_path          = <ls_local>-file-path
+            iv_filename      = <ls_local>-file-filename
+            iv_with_devclass = abap_true ).
+          INSERT ls_row INTO TABLE gs_filter_cache-rows ASSIGNING <ls_row>.
         ENDIF.
-        IF to_upper( <ls_local>-item-obj_type ) CP lv_pattern
-            OR to_upper( <ls_local>-item-obj_name ) CP lv_pattern
-            OR to_upper( <ls_local>-item-devclass ) CP lv_pattern
-            OR to_upper( <ls_local>-file-path ) CP lv_pattern
-            OR to_upper( <ls_local>-file-filename ) CP lv_pattern
-            OR to_upper( ls_filter_transport-trkorr ) CP lv_pattern
-            OR to_upper( ls_filter_changed_by-name ) CP lv_pattern.
+        IF row_matches( is_row              = <ls_row>
+                        iv_pattern          = lv_pattern
+                        iv_transport_filter = iv_transport_filter ) = abap_true.
           APPEND <ls_local> TO ls_filtered-local.
           READ TABLE it_files-status INTO ls_status
             WITH TABLE KEY path = <ls_local>-file-path filename = <ls_local>-file-filename.
@@ -674,32 +758,30 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
       ENDLOOP.
 
       LOOP AT it_files-remote ASSIGNING <ls_remote>.
-        CLEAR: ls_item, ls_filter_transport, ls_filter_changed_by.
-        TRY.
-            zcl_abapgit_filename_logic=>file_to_object(
-              EXPORTING
-                iv_filename = <ls_remote>-filename
-                iv_path     = <ls_remote>-path
-                io_dot      = lo_dot
-              IMPORTING
-                es_item     = ls_item ).
-          CATCH zcx_abapgit_exception ##NO_HANDLER.
-        ENDTRY.
-        READ TABLE lt_filter_transports INTO ls_filter_transport
-          WITH KEY obj_type = ls_item-obj_type obj_name = ls_item-obj_name.
-        READ TABLE lt_filter_changed_by INTO ls_filter_changed_by
-          WITH TABLE KEY item = ls_item path = <ls_remote>-path filename = <ls_remote>-filename.
+        READ TABLE gs_filter_cache-rows ASSIGNING <ls_row>
+          WITH TABLE KEY path = <ls_remote>-path filename = <ls_remote>-filename.
         IF sy-subrc <> 0.
-          READ TABLE lt_filter_changed_by INTO ls_filter_changed_by
-            WITH KEY item = ls_item.
+          CLEAR ls_item.
+          TRY.
+              zcl_abapgit_filename_logic=>file_to_object(
+                EXPORTING
+                  iv_filename = <ls_remote>-filename
+                  iv_path     = <ls_remote>-path
+                  io_dot      = lo_dot
+                IMPORTING
+                  es_item     = ls_item ).
+            CATCH zcx_abapgit_exception ##NO_HANDLER.
+          ENDTRY.
+          ls_row = build_filter_row(
+            is_item          = ls_item
+            iv_path          = <ls_remote>-path
+            iv_filename      = <ls_remote>-filename
+            iv_with_devclass = abap_false ).
+          INSERT ls_row INTO TABLE gs_filter_cache-rows ASSIGNING <ls_row>.
         ENDIF.
-
-        IF to_upper( <ls_remote>-path ) CP lv_pattern
-            OR to_upper( <ls_remote>-filename ) CP lv_pattern
-            OR to_upper( ls_item-obj_type ) CP lv_pattern
-            OR to_upper( ls_item-obj_name ) CP lv_pattern
-            OR to_upper( ls_filter_transport-trkorr ) CP lv_pattern
-            OR to_upper( ls_filter_changed_by-name ) CP lv_pattern.
+        IF row_matches( is_row              = <ls_row>
+                        iv_pattern          = lv_pattern
+                        iv_transport_filter = iv_transport_filter ) = abap_true.
           APPEND <ls_remote> TO ls_filtered-remote.
           READ TABLE it_files-status INTO ls_status
             WITH TABLE KEY path = <ls_remote>-path filename = <ls_remote>-filename.
@@ -711,10 +793,16 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     ENDIF.
 
     lv_total_count = lines( ls_filtered-local ) + lines( ls_filtered-remote ).
-    IF iv_total_count IS NOT INITIAL AND iv_filter_value IS INITIAL.
+    IF iv_total_count IS NOT INITIAL AND lv_filtering = abap_false.
       lv_total_count = iv_total_count.
     ENDIF.
+    gv_filtered_total = lv_total_count.
+
     lv_offset = nmax( val1 = 0 val2 = iv_offset ).
+    " A smaller result than before (filter, page size) shows its last page instead of nothing
+    IF iv_window_size > 0 AND lv_total_count > 0 AND lv_offset >= lv_total_count.
+      lv_offset = ( ( lv_total_count - 1 ) DIV iv_window_size ) * iv_window_size.
+    ENDIF.
     lv_end = nmin( val1 = lv_offset + iv_window_size val2 = lv_total_count ).
 
     " Page number (1-based) and total pages for the navigation display
@@ -757,10 +845,10 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
       ENDLOOP.
     ENDIF.
 
-    IF iv_filter_value IS NOT INITIAL.
+    IF lv_filtering = abap_true.
       " Reuse pre-pass data; transport descriptions were already prefetched above.
-      lt_transports = lt_filter_transports.
-      lt_changed_by = lt_filter_changed_by.
+      lt_transports = gs_filter_cache-transports.
+      lt_changed_by = gs_filter_cache-changed_by.
     ELSE.
       lt_transports = find_transports( ii_repo = ii_repo it_files = ls_window ).
       lt_trkorr = VALUE zif_abapgit_cts_api=>ty_trkorr_tt(
@@ -782,6 +870,14 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     CREATE OBJECT ri_html TYPE zcl_abapgit_html.
     ri_html->add( '<div id="stageVirtualPager" class="stage-virtual-pager margin-v5" style="display:flex;justify-content:space-between;align-items:center;">' ).
     ri_html->add( '<span id="stageVirtualInfo" class="pad-sides"></span>' ).
+    IF iv_page_size_action IS NOT INITIAL OR iv_transport_filter_action IS NOT INITIAL.
+      ri_html->add( render_list_options(
+        iv_transport_filter        = iv_transport_filter
+        iv_page_size               = iv_page_size
+        iv_list_size               = iv_list_size
+        iv_page_size_action        = iv_page_size_action
+        iv_transport_filter_action = iv_transport_filter_action ) ).
+    ENDIF.
     ri_html->add( '<span class="stage-virtual-nav">' ).
 
     " ── First ───────────────────────────────────────────────────────────
@@ -843,6 +939,16 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
       ri_html->add( |<form id="stageVirtualJumpForm" method="post" action="sapevent:{ iv_jump_action }" style="display:none">| ).
       ri_html->add( '<input id="stageVirtualJumpOffset" type="hidden" name="pageOffset" value="0">' ).
       ri_html->add( '<input id="stageVirtualJumpQuery" type="hidden" name="pageQuery" value="">' ).
+      ri_html->add( '</form>' ).
+    ENDIF.
+    IF iv_page_size_action IS NOT INITIAL.
+      ri_html->add( |<form id="stagePageSizeForm" method="post" action="sapevent:{ iv_page_size_action }" style="display:none">| ).
+      ri_html->add( '<input id="stagePageSizeValue" type="hidden" name="pageSize" value="">' ).
+      ri_html->add( '</form>' ).
+    ENDIF.
+    IF iv_transport_filter_action IS NOT INITIAL.
+      ri_html->add( |<form id="stageTransportFilterForm" method="post" action="sapevent:{ iv_transport_filter_action }" style="display:none">| ).
+      ri_html->add( '<input id="stageTransportFilterValue" type="hidden" name="transportFilter" value="">' ).
       ri_html->add( '</form>' ).
     ENDIF.
     ri_html->add( '<script>' ).
@@ -907,7 +1013,8 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     ri_html->add( '    }' ).
     ri_html->add( '    function getDebounceMs() {' ).
     ri_html->add( '      var t = pageMeta.total || rows.length;' ).
-    ri_html->add( '      if (t < 500) { return 300; } if (t < 2000) { return 600; } if (t < 5000) { return 1000; } return 1500;' ).
+    " The server filters cached search rows, so the delay only has to bridge typing pauses
+    ri_html->add( '      if (t < 2000) { return 300; } if (t < 10000) { return 500; } return 800;' ).
     ri_html->add( '    }' ).
     ri_html->add( '    function applyFilter() {' ).
     ri_html->add( '      var val = filterInput ? filterInput.value : "";' ).
@@ -1122,6 +1229,24 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     ri_html->add( '        if (!form || !fOffset || !fQuery) { return; } fOffset.value = offset; fQuery.value = query; form.submit();' ).
     ri_html->add( '      };' ).
     ri_html->add( '    }' ).
+    " Page size and transport filter: post the choice through the server-rendered forms
+    ri_html->add( '    var pageSizeSelect = id("stagePageSize");' ).
+    ri_html->add( '    if (pageSizeSelect) { pageSizeSelect.onchange = function() {' ).
+    ri_html->add( '      var value = pageSizeSelect.value, current = pageSizeSelect.getAttribute("data-current") || "";' ).
+    ri_html->add( '      if (value === "custom") {' ).
+    ri_html->add( '        var input = prompt("Files per page:", pageMeta.windowSize || "");' ).
+    ri_html->add( '        var n = input === null ? NaN : parseInt(input, 10);' ).
+    ri_html->add( '        if (isNaN(n) || n < 1) { pageSizeSelect.value = current; return; }' ).
+    ri_html->add( '        value = String(n);' ).
+    ri_html->add( '      }' ).
+    ri_html->add( '      var form = id("stagePageSizeForm"), field = id("stagePageSizeValue");' ).
+    ri_html->add( '      if (form && field) { field.value = value; form.submit(); }' ).
+    ri_html->add( '    }; }' ).
+    ri_html->add( '    var transportSelect = id("stageTransportFilter");' ).
+    ri_html->add( '    if (transportSelect) { transportSelect.onchange = function() {' ).
+    ri_html->add( '      var form = id("stageTransportFilterForm"), field = id("stageTransportFilterValue");' ).
+    ri_html->add( '      if (form && field) { field.value = transportSelect.value; form.submit(); }' ).
+    ri_html->add( '    }; }' ).
     ri_html->add( '    render();' ).
     ri_html->add( '    try {' ).
     ri_html->add( '      var rp = sessionStorage.getItem("ortec.stage.refocusPos");' ).
@@ -1141,47 +1266,233 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
   ENDMETHOD.
 
 
-  METHOD has_stage_cache.
-
-    IF gs_stage_cache_meta-valid <> abap_true.
-      RETURN.
-    ENDIF.
-    IF gs_stage_cache_meta-repo_key <> iv_repo_key.
-      RETURN.
-    ENDIF.
-    rv_valid = abap_true.
-
-  ENDMETHOD.
-
-
-  METHOD cache_stage_files.
-
-    DATA lv_file_count TYPE i.
-
-    lv_file_count = lines( is_files-local ) + lines( is_files-remote ).
-    IF lv_file_count > c_stage_cache_max_files.
-      RETURN. " Too large — skip to avoid out-of-memory risk.
-    ENDIF.
-
-    EXPORT stage_files = is_files TO MEMORY ID 'ORTEC_STAGE_FILES'.
-    gs_stage_cache_meta-repo_key = iv_repo_key.
-    gs_stage_cache_meta-valid    = abap_true.
-
-  ENDMETHOD.
-
-
-  METHOD restore_stage_files.
-
-    IMPORT stage_files = rs_files FROM MEMORY ID 'ORTEC_STAGE_FILES'.
-
-  ENDMETHOD.
-
   METHOD reset_caches.
 
     " The caches are only valid for the file set they were built from: drop them
     " whenever the stage page (re)loads its files (open, refresh, branch switch)
-    CLEAR: gs_filter_cache, gs_stage_cache_meta.
-    FREE MEMORY ID 'ORTEC_STAGE_FILES'.
+    CLEAR: gs_filter_cache, gv_filtered_total.
+
+  ENDMETHOD.
+
+
+  METHOD build_filter_row.
+
+    DATA ls_transport LIKE LINE OF gs_filter_cache-transports.
+    DATA ls_changed_by LIKE LINE OF gs_filter_cache-changed_by.
+
+    READ TABLE gs_filter_cache-transports INTO ls_transport
+      WITH KEY obj_type = is_item-obj_type obj_name = is_item-obj_name.
+    READ TABLE gs_filter_cache-changed_by INTO ls_changed_by
+      WITH TABLE KEY item = is_item path = iv_path filename = iv_filename.
+    IF sy-subrc <> 0.
+      " Recorded under another path (object moved to another folder)
+      READ TABLE gs_filter_cache-changed_by INTO ls_changed_by WITH KEY item = is_item.
+    ENDIF.
+
+    rs_row-path       = iv_path.
+    rs_row-filename   = iv_filename.
+    rs_row-trkorr     = ls_transport-trkorr.
+    rs_row-obj_type   = to_upper( is_item-obj_type ).
+    rs_row-obj_name   = to_upper( is_item-obj_name ).
+    IF iv_with_devclass = abap_true.
+      rs_row-devclass = to_upper( is_item-devclass ).
+    ENDIF.
+    rs_row-path_u     = to_upper( iv_path ).
+    rs_row-filename_u = to_upper( iv_filename ).
+    rs_row-changed_by = to_upper( ls_changed_by-name ).
+
+  ENDMETHOD.
+
+
+  METHOD row_matches.
+
+    CASE iv_transport_filter.
+      WHEN c_transport_filter-assigned.
+        IF is_row-trkorr IS INITIAL.
+          RETURN.
+        ENDIF.
+      WHEN c_transport_filter-unassigned.
+        IF is_row-trkorr IS NOT INITIAL.
+          RETURN.
+        ENDIF.
+    ENDCASE.
+
+    IF iv_pattern IS INITIAL.
+      rv_match = abap_true.
+      RETURN.
+    ENDIF.
+
+    rv_match = boolc( is_row-obj_type CP iv_pattern
+                   OR is_row-obj_name CP iv_pattern
+                   OR ( is_row-devclass IS NOT INITIAL AND is_row-devclass CP iv_pattern )
+                   OR is_row-path_u CP iv_pattern
+                   OR is_row-filename_u CP iv_pattern
+                   OR ( is_row-trkorr IS NOT INITIAL AND is_row-trkorr CP iv_pattern )
+                   OR ( is_row-changed_by IS NOT INITIAL AND is_row-changed_by CP iv_pattern ) ).
+
+  ENDMETHOD.
+
+
+  METHOD resolve_window_size.
+
+    CASE iv_page_size.
+      WHEN c_page_size-all.
+        rv_size = iv_total.
+      WHEN c_page_size-list_size.
+        IF iv_list_size > 0.
+          rv_size = iv_list_size.
+        ELSEIF iv_list_size = 0.
+          rv_size = iv_total.
+        ELSE.
+          rv_size = c_default_window_size.
+        ENDIF.
+      WHEN OTHERS.
+        IF iv_page_size > 0.
+          rv_size = iv_page_size.
+        ELSE.
+          rv_size = c_default_window_size.
+        ENDIF.
+    ENDCASE.
+
+    " An empty stage still has one (empty) page
+    IF rv_size < 1.
+      rv_size = 1.
+    ENDIF.
+
+  ENDMETHOD.
+
+
+  METHOD normalize_page_size.
+
+    DATA lv_value TYPE i.
+
+    TRY.
+        lv_value = condense( iv_value ).
+      CATCH cx_sy_conversion_error cx_sy_arithmetic_error.
+        rv_page_size = c_page_size-default.
+        RETURN.
+    ENDTRY.
+
+    IF lv_value > 0 OR lv_value = c_page_size-all OR lv_value = c_page_size-list_size.
+      rv_page_size = lv_value.
+    ELSE.
+      rv_page_size = c_page_size-default.
+    ENDIF.
+
+  ENDMETHOD.
+
+
+  METHOD normalize_transport_filter.
+
+    CASE iv_value.
+      WHEN c_transport_filter-assigned OR c_transport_filter-unassigned.
+        rv_filter = iv_value.
+      WHEN OTHERS.
+        rv_filter = c_transport_filter-all.
+    ENDCASE.
+
+  ENDMETHOD.
+
+
+  METHOD get_page_size.
+
+    TRY.
+        rv_page_size = normalize_page_size(
+          |{ zcl_abapgit_persistence_ortec=>get_instance( )->get_stage_page_size( ) }| ).
+      CATCH zcx_abapgit_exception.
+        rv_page_size = c_page_size-default.
+    ENDTRY.
+
+  ENDMETHOD.
+
+
+  METHOD set_page_size.
+
+    zcl_abapgit_persistence_ortec=>get_instance( )->set_stage_page_size(
+      normalize_page_size( |{ iv_page_size }| ) ).
+
+  ENDMETHOD.
+
+
+  METHOD get_filtered_total.
+
+    rv_total = gv_filtered_total.
+
+  ENDMETHOD.
+
+
+  METHOD render_option.
+
+    rv_html = |<option value="{ iv_value }"|.
+    IF iv_value = iv_selected.
+      rv_html = rv_html && ` selected`.
+    ENDIF.
+    rv_html = rv_html && |>{ iv_text }</option>|.
+
+  ENDMETHOD.
+
+
+  METHOD render_list_options.
+
+    DATA lv_current TYPE string.
+    DATA lv_list_text TYPE string.
+
+    rv_html = '<span class="stage-virtual-options">'.
+
+    IF iv_transport_filter_action IS NOT INITIAL.
+      rv_html = rv_html
+        && '<label for="stageTransportFilter">Transport</label>&nbsp;'
+        && '<select id="stageTransportFilter" title="Show all files, only files with a transport, or only files without one">'
+        && render_option( iv_value    = c_transport_filter-all
+                          iv_text     = 'All files'
+                          iv_selected = iv_transport_filter )
+        && render_option( iv_value    = c_transport_filter-assigned
+                          iv_text     = 'With transport'
+                          iv_selected = iv_transport_filter )
+        && render_option( iv_value    = c_transport_filter-unassigned
+                          iv_text     = 'Without transport'
+                          iv_selected = iv_transport_filter )
+        && '</select>'.
+    ENDIF.
+
+    IF iv_page_size_action IS NOT INITIAL.
+      IF iv_page_size = c_page_size-default.
+        lv_current = |{ c_default_window_size }|.
+      ELSE.
+        lv_current = |{ iv_page_size }|.
+      ENDIF.
+      IF iv_list_size > 0.
+        lv_list_text = |List Size ({ iv_list_size })|.
+      ELSEIF iv_list_size = 0.
+        lv_list_text = 'List Size (all)'.
+      ELSE.
+        lv_list_text = 'List Size'.
+      ENDIF.
+
+      rv_html = rv_html
+        && '&nbsp;&nbsp;<label for="stagePageSize">Files per page</label>&nbsp;'
+        && |<select id="stagePageSize" data-current="{ lv_current }">|
+        && render_option( iv_value = '100' iv_text = '100' iv_selected = lv_current )
+        && render_option( iv_value = '200' iv_text = '200' iv_selected = lv_current )
+        && render_option( iv_value = '500' iv_text = '500' iv_selected = lv_current )
+        && render_option( iv_value = '1000' iv_text = '1000' iv_selected = lv_current ).
+      " A custom number is shown as its own entry
+      IF iv_page_size > 0 AND iv_page_size <> 100 AND iv_page_size <> 200
+          AND iv_page_size <> 500 AND iv_page_size <> 1000.
+        rv_html = rv_html && render_option( iv_value = lv_current iv_text = lv_current iv_selected = lv_current ).
+      ENDIF.
+      rv_html = rv_html
+        && render_option( iv_value    = |{ c_page_size-all }|
+                          iv_text     = 'All'
+                          iv_selected = lv_current )
+        && render_option( iv_value    = |{ c_page_size-list_size }|
+                          iv_text     = lv_list_text
+                          iv_selected = lv_current )
+        && render_option( iv_value = 'custom' iv_text = 'Custom...' iv_selected = lv_current )
+        && '</select>'.
+    ENDIF.
+
+    rv_html = rv_html && '</span>'.
 
   ENDMETHOD.
 ENDCLASS.

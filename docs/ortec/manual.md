@@ -32,7 +32,7 @@ overview, requirements and installation see the [README](../../README.md); for b
 | Adaptive batch serialization, incl. prefetch and the BRF+/Smart Form result caches | off | Repo Settings > Repository > ORTEC > "Use Adaptive Batch Serialization" | the repository (remote URL), all users |
 | Serialization statistics | off | Repo Settings > Repository > ORTEC > "Collect Serialization Statistics" | the repository, only for you |
 | User-specific branch | off | Settings > Personal > Startup > "Use User-specific Branch" | you, all repositories |
-| Stage page list (paging, filters, Transport column) | always on | page size: Settings > Personal > "List Size" | everybody |
+| Stage page list (paging, filters, Transport column) | always on | page size: "Files per page" on the stage page (default 200) | everybody |
 | Patch page navigation sidebar | always on | - | everybody |
 | Commit message proposals and transport/task references | always on | - | everybody |
 | Branch picker | always on | - | everybody |
@@ -145,12 +145,18 @@ The ORTEC stage page replaces the file list of the standard stage page. It is al
 shows "Commit Selected (1)". The "Changed by" column has the "me" filter.*
 
 **List and paging.** The list shows "Showing x-y of n files" and the buttons First, Prev, Next and Last. Click the page
-number to jump to a page or to search a file by name. The page size is the personal setting "List Size"
-(Settings > Personal > User Interface); with 0 all files are shown on one page.
+number to jump to a page or to search a file by name.
+
+"Files per page" sets the page size: 100, 200, 500, 1000, "All", "List Size" (the personal setting
+Settings > Personal > User Interface > "List Size"; 0 there means all files) or "Custom..." for any other number.
+Without a choice the page shows 200 files. The choice is stored per user and applies to all repositories. "All" can
+take long for repositories with many thousands of changed files.
 
 **Filters.**
 
 - "Filter Objects" filters the list by object name, user or transport.
+- "Transport" shows "All files", only the files "With transport" (locked in a transport request) or only the files
+  "Without transport".
 - "Changed by (me)": the "me" link filters the list to the files you changed; click it again to remove the filter. It is
   also available in the command palette.
 - Stage > My Changes and Stage > By Transport open the stage page already narrowed to your changes or to selected

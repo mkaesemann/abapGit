@@ -24,9 +24,10 @@ CLASS zcl_abapgit_gui_page_stage DEFINITION
                  stage_page_last TYPE string VALUE 'stage_page_last',
                  stage_page_jump TYPE string VALUE 'stage_page_jump',
                  stage_virtual_filter TYPE string VALUE 'stage_virtual_filter',
+                 stage_page_size TYPE string VALUE 'stage_page_size',
+                 stage_transport_filter TYPE string VALUE 'stage_transport_filter',
                END OF c_action.
     CONSTANTS c_large_repo_threshold TYPE i VALUE 3000.
-    CONSTANTS c_virtual_window_size TYPE i VALUE 150.
     " Default: use ORTEC stage renderer for all stage operations.
     " Set to abap_true to restore the standard abapGit stage page.
     CONSTANTS c_use_standard_stage TYPE abap_bool VALUE abap_false.
@@ -69,6 +70,9 @@ CLASS zcl_abapgit_gui_page_stage DEFINITION
     DATA mo_popup_picklist TYPE REF TO zcl_abapgit_gui_picklist.
     DATA mv_load_all TYPE abap_bool.
     DATA mv_virtual_offset TYPE i.
+    " ORTEC: ms_files holds every changed file (no object name pre-filter applied)
+    DATA mv_files_complete TYPE abap_bool.
+    DATA mv_transport_filter TYPE string.
 
     METHODS render_list
       RETURNING
@@ -130,6 +134,12 @@ CLASS zcl_abapgit_gui_page_stage DEFINITION
     METHODS get_virtual_window_size
       RETURNING
         VALUE(rv_size) TYPE i .
+    METHODS get_list_size
+      RETURNING
+        VALUE(rv_size) TYPE i .
+    METHODS get_virtual_total
+      RETURNING
+        VALUE(rv_count) TYPE i .
     METHODS render_scripts
       RETURNING
         VALUE(ri_html) TYPE REF TO zif_abapgit_html
@@ -305,6 +315,7 @@ CLASS zcl_abapgit_gui_page_stage IMPLEMENTATION.
 
     ms_files = zcl_abapgit_stage_logic=>get_stage_logic( )->get( ii_repo_online = mi_repo_online
                                                                  ii_obj_filter  = li_obj_filter ).
+    mv_files_complete = boolc( mv_filter_value IS INITIAL OR mv_load_all = abap_true ).
 
     IF mv_filter_value IS NOT INITIAL AND mv_load_all = abap_false.
       lv_pattern = '*' && to_upper( mv_filter_value ) && '*'.
@@ -383,15 +394,31 @@ CLASS zcl_abapgit_gui_page_stage IMPLEMENTATION.
 
   METHOD get_virtual_window_size.
 
+    " ORTEC: the stage list has its own page size (default 200); "List Size" is one choice
+    rv_size = zcl_abapgit_ortec_git_stage=>resolve_window_size(
+      iv_page_size = zcl_abapgit_ortec_git_stage=>get_page_size( )
+      iv_list_size = get_list_size( )
+      iv_total     = count_changed_files( ) ).
+
+  ENDMETHOD.
+
+
+  METHOD get_list_size.
+
     TRY.
         rv_size = zcl_abapgit_persist_factory=>get_settings( )->read( )->get_max_lines( ).
       CATCH zcx_abapgit_exception ##NO_HANDLER.
     ENDTRY.
 
-    IF rv_size = 0.
-      rv_size = count_changed_files( ).
-    ELSEIF rv_size < 0.
-      rv_size = c_virtual_window_size.
+  ENDMETHOD.
+
+
+  METHOD get_virtual_total.
+
+    " ORTEC: number of files over all pages after the filters of the last render
+    rv_count = zcl_abapgit_ortec_git_stage=>get_filtered_total( ).
+    IF rv_count <= 0.
+      rv_count = count_changed_files( ).
     ENDIF.
 
   ENDMETHOD.
@@ -828,15 +855,33 @@ CLASS zcl_abapgit_gui_page_stage IMPLEMENTATION.
       WHEN c_action-stage_virtual_filter.
 
         mv_filter_value = ii_event->form_data( )->get( 'filterValue' ).
-        IF zcl_abapgit_ortec_git_stage=>has_stage_cache( mi_repo->get_key( ) ) = abap_true.
-          ms_files = zcl_abapgit_ortec_git_stage=>restore_stage_files( mi_repo->get_key( ) ).
-        ELSE.
-          mv_load_all = abap_true.
+        " ORTEC: the virtual list filters the complete file set itself; reload only a
+        " pre-filtered set, so typing does not recompute the stage and its transports
+        mv_load_all = abap_true.
+        IF mv_files_complete = abap_false.
           init_files( ).
         ENDIF.
-
-        mv_load_all = abap_true.
         mv_virtual_offset = 0.
+        rs_handled-state = zcl_abapgit_gui=>c_event_state-re_render.
+
+      WHEN c_action-stage_transport_filter.
+
+        mv_transport_filter = zcl_abapgit_ortec_git_stage=>normalize_transport_filter(
+          ii_event->form_data( )->get( 'transportFilter' ) ).
+        mv_load_all = abap_true.
+        IF mv_files_complete = abap_false.
+          init_files( ).
+        ENDIF.
+        mv_virtual_offset = 0.
+        rs_handled-state = zcl_abapgit_gui=>c_event_state-re_render.
+
+      WHEN c_action-stage_page_size.
+
+        zcl_abapgit_ortec_git_stage=>set_page_size( zcl_abapgit_ortec_git_stage=>normalize_page_size(
+          ii_event->form_data( )->get( 'pageSize' ) ) ).
+        " Stay on the page that contains the first file shown so far
+        DATA(lv_new_window_size) = get_virtual_window_size( ).
+        mv_virtual_offset = ( mv_virtual_offset DIV lv_new_window_size ) * lv_new_window_size.
         rs_handled-state = zcl_abapgit_gui=>c_event_state-re_render.
 
       WHEN c_action-stage_page_prev.
@@ -851,7 +896,7 @@ CLASS zcl_abapgit_gui_page_stage IMPLEMENTATION.
 
       WHEN c_action-stage_page_next.
 
-        DATA(lv_stage_file_count_next) = lines( ms_files-local ) + lines( ms_files-remote ).
+        DATA(lv_stage_file_count_next) = get_virtual_total( ).
         IF mv_virtual_offset + get_virtual_window_size( ) < lv_stage_file_count_next.
           mv_virtual_offset = mv_virtual_offset + get_virtual_window_size( ).
         ENDIF.
@@ -859,8 +904,10 @@ CLASS zcl_abapgit_gui_page_stage IMPLEMENTATION.
 
       WHEN c_action-stage_page_last.
 
-        DATA(lv_stage_file_count_last) = lines( ms_files-local ) + lines( ms_files-remote ).
-        DATA(lv_last_offset) = lv_stage_file_count_last - get_virtual_window_size( ).
+        " First row of the last page, so the page boundaries stay the same as with Next
+        DATA(lv_stage_file_count_last) = get_virtual_total( ).
+        DATA(lv_last_offset) = ( ( lv_stage_file_count_last - 1 ) DIV get_virtual_window_size( ) )
+                               * get_virtual_window_size( ).
         mv_virtual_offset = nmax( val1 = 0 val2 = lv_last_offset ).
         rs_handled-state = zcl_abapgit_gui=>c_event_state-re_render.
 
@@ -1041,25 +1088,23 @@ CLASS zcl_abapgit_gui_page_stage IMPLEMENTATION.
     IF is_large_repo_gate_active( ) = abap_true AND c_use_standard_stage = abap_true.
       ri_html->add( render_large_repo_warning( ) ).
     ELSEIF is_virtual_stage_active( ) = abap_true.
-      IF mv_load_all = abap_true AND mv_filter_value IS NOT INITIAL.
-        " ORTEC: filtered render of the complete set (e.g. "My Changes"): the unfiltered
-        " render, which usually fills the cache, never happens, so remember the set here
-        zcl_abapgit_ortec_git_stage=>cache_stage_files(
-          iv_repo_key = mi_repo->get_key( )
-          is_files    = ms_files ).
-      ENDIF.
       ri_html->add( zcl_abapgit_ortec_git_stage=>render_virtual_list(
-        ii_repo         = mi_repo
-        it_files        = ms_files
-        iv_window_size  = get_virtual_window_size( )
-        iv_offset       = mv_virtual_offset
-        iv_total_count  = count_changed_files( )
-        iv_first_action = c_action-stage_page_first
-        iv_prev_action  = c_action-stage_page_prev
-        iv_next_action  = c_action-stage_page_next
-        iv_last_action  = c_action-stage_page_last
-        iv_jump_action  = c_action-stage_page_jump
-        iv_filter_value = mv_filter_value ) ).
+        ii_repo                    = mi_repo
+        it_files                   = ms_files
+        iv_window_size             = get_virtual_window_size( )
+        iv_offset                  = mv_virtual_offset
+        iv_total_count             = count_changed_files( )
+        iv_first_action            = c_action-stage_page_first
+        iv_prev_action             = c_action-stage_page_prev
+        iv_next_action             = c_action-stage_page_next
+        iv_last_action             = c_action-stage_page_last
+        iv_jump_action             = c_action-stage_page_jump
+        iv_filter_value            = mv_filter_value
+        iv_transport_filter        = mv_transport_filter
+        iv_page_size               = zcl_abapgit_ortec_git_stage=>get_page_size( )
+        iv_list_size               = get_list_size( )
+        iv_page_size_action        = c_action-stage_page_size
+        iv_transport_filter_action = c_action-stage_transport_filter ) ).
     ELSE.
       ri_html->add( render_list( ) ).
     ENDIF.

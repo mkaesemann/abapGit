@@ -94,6 +94,7 @@ CLASS ltcl_git_stage DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT F
         iv_offset      TYPE i DEFAULT 0
         iv_total_count TYPE i OPTIONAL
         iv_filter      TYPE string OPTIONAL
+        iv_transport   TYPE string OPTIONAL
         iv_with_nav    TYPE abap_bool DEFAULT abap_true
       RETURNING
         VALUE(rv_html) TYPE string
@@ -101,8 +102,12 @@ CLASS ltcl_git_stage DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT F
         zcx_abapgit_exception.
 
     METHODS virtual_active FOR TESTING.
-    METHODS stage_cache FOR TESTING.
-    METHODS stage_cache_too_large FOR TESTING.
+    METHODS window_size_resolution FOR TESTING.
+    METHODS normalize_inputs FOR TESTING.
+    METHODS transport_filter FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS list_options FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS offset_beyond_result FOR TESTING RAISING zcx_abapgit_exception.
+    METHODS search_rows_reused FOR TESTING RAISING zcx_abapgit_exception.
     METHODS jump_offset_guards FOR TESTING.
     METHODS jump_offset_search FOR TESTING.
     METHODS json_escaping FOR TESTING.
@@ -127,8 +132,7 @@ CLASS ltcl_git_stage IMPLEMENTATION.
     CREATE OBJECT mo_repo.
     CREATE OBJECT mo_cts.
     zcl_abapgit_injector=>set_cts_api( mo_cts ).
-    CLEAR: zcl_abapgit_ortec_git_stage=>gs_filter_cache,
-           zcl_abapgit_ortec_git_stage=>gs_stage_cache_meta.
+    zcl_abapgit_ortec_git_stage=>reset_caches( ).
 
     add_local( iv_type = 'PROG' iv_name = 'ZTEST_STAGE_A' iv_filename = 'ztest_stage_a.prog.abap' ).
     add_local( iv_type = 'CLAS' iv_name = 'ZCL_TEST_STAGE_B' iv_filename = 'zcl_test_stage_b.clas.abap' ).
@@ -148,9 +152,7 @@ CLASS ltcl_git_stage IMPLEMENTATION.
   METHOD teardown.
     DATA li_cts TYPE REF TO zif_abapgit_cts_api.
     zcl_abapgit_injector=>set_cts_api( li_cts ).
-    CLEAR: zcl_abapgit_ortec_git_stage=>gs_filter_cache,
-           zcl_abapgit_ortec_git_stage=>gs_stage_cache_meta.
-    FREE MEMORY ID 'ORTEC_STAGE_FILES'.
+    zcl_abapgit_ortec_git_stage=>reset_caches( ).
   ENDMETHOD.
 
 
@@ -200,14 +202,16 @@ CLASS ltcl_git_stage IMPLEMENTATION.
         iv_next_action  = 'next'
         iv_last_action  = 'last'
         iv_jump_action  = 'jump'
-        iv_filter_value = iv_filter )->render( ).
+        iv_filter_value = iv_filter
+        iv_transport_filter = iv_transport )->render( ).
     ELSE.
       rv_html = zcl_abapgit_ortec_git_stage=>render_virtual_list(
         ii_repo         = mo_repo
         it_files        = ms_files
         iv_window_size  = iv_window_size
         iv_offset       = iv_offset
-        iv_filter_value = iv_filter )->render( ).
+        iv_filter_value = iv_filter
+        iv_transport_filter = iv_transport )->render( ).
     ENDIF.
   ENDMETHOD.
 
@@ -222,37 +226,163 @@ CLASS ltcl_git_stage IMPLEMENTATION.
   ENDMETHOD.
 
 
-  METHOD stage_cache.
-    DATA ls_restored TYPE zif_abapgit_definitions=>ty_stage_files.
-
-    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_stage=>has_stage_cache( 'K1' ) exp = abap_false ).
-
-    zcl_abapgit_ortec_git_stage=>cache_stage_files( iv_repo_key = 'K1' is_files = ms_files ).
-
-    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_stage=>has_stage_cache( 'K1' ) exp = abap_true ).
-    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_stage=>has_stage_cache( 'K2' ) exp = abap_false ).
-    ls_restored = zcl_abapgit_ortec_git_stage=>restore_stage_files( 'K1' ).
-    cl_abap_unit_assert=>assert_equals( act = ls_restored exp = ms_files ).
-
-    " Reloading the stage files drops the cached set, so it can never go stale
-    zcl_abapgit_ortec_git_stage=>reset_caches( ).
-    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_stage=>has_stage_cache( 'K1' ) exp = abap_false ).
-    CLEAR ls_restored.
-    ls_restored = zcl_abapgit_ortec_git_stage=>restore_stage_files( 'K1' ).
-    cl_abap_unit_assert=>assert_initial( ls_restored ).
+  METHOD window_size_resolution.
+    " Nothing chosen: 200 files per page
+    cl_abap_unit_assert=>assert_equals( exp = 200 act = zcl_abapgit_ortec_git_stage=>resolve_window_size(
+      iv_page_size = zcl_abapgit_ortec_git_stage=>c_page_size-default iv_list_size = 0 iv_total = 20000 ) ).
+    " Explicit number
+    cl_abap_unit_assert=>assert_equals( exp = 500 act = zcl_abapgit_ortec_git_stage=>resolve_window_size(
+      iv_page_size = 500 iv_list_size = 0 iv_total = 20000 ) ).
+    " All files on one page
+    cl_abap_unit_assert=>assert_equals( exp = 20000 act = zcl_abapgit_ortec_git_stage=>resolve_window_size(
+      iv_page_size = zcl_abapgit_ortec_git_stage=>c_page_size-all iv_list_size = 50 iv_total = 20000 ) ).
+    " "List Size": its value, 0 = all files, negative = default
+    cl_abap_unit_assert=>assert_equals( exp = 50 act = zcl_abapgit_ortec_git_stage=>resolve_window_size(
+      iv_page_size = zcl_abapgit_ortec_git_stage=>c_page_size-list_size iv_list_size = 50 iv_total = 20000 ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 20000 act = zcl_abapgit_ortec_git_stage=>resolve_window_size(
+      iv_page_size = zcl_abapgit_ortec_git_stage=>c_page_size-list_size iv_list_size = 0 iv_total = 20000 ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 200 act = zcl_abapgit_ortec_git_stage=>resolve_window_size(
+      iv_page_size = zcl_abapgit_ortec_git_stage=>c_page_size-list_size iv_list_size = -5 iv_total = 20000 ) ).
+    " "List Size" 0 alone no longer puts every file on one page
+    cl_abap_unit_assert=>assert_equals( exp = 200 act = zcl_abapgit_ortec_git_stage=>resolve_window_size(
+      iv_page_size = zcl_abapgit_ortec_git_stage=>c_page_size-default iv_list_size = 0 iv_total = 20000 ) ).
+    " Unknown negative choice and an empty stage
+    cl_abap_unit_assert=>assert_equals( exp = 200 act = zcl_abapgit_ortec_git_stage=>resolve_window_size(
+      iv_page_size = -7 iv_list_size = 0 iv_total = 20000 ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = zcl_abapgit_ortec_git_stage=>resolve_window_size(
+      iv_page_size = zcl_abapgit_ortec_git_stage=>c_page_size-all iv_list_size = 0 iv_total = 0 ) ).
   ENDMETHOD.
 
 
-  METHOD stage_cache_too_large.
-    DATA ls_big TYPE zif_abapgit_definitions=>ty_stage_files.
-    DATA ls_local LIKE LINE OF ls_big-local.
+  METHOD normalize_inputs.
+    cl_abap_unit_assert=>assert_equals( exp = 300 act = zcl_abapgit_ortec_git_stage=>normalize_page_size( ' 300 ' ) ).
+    cl_abap_unit_assert=>assert_equals( exp = -1 act = zcl_abapgit_ortec_git_stage=>normalize_page_size( '-1' ) ).
+    cl_abap_unit_assert=>assert_equals( exp = -2 act = zcl_abapgit_ortec_git_stage=>normalize_page_size( '-2' ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 0 act = zcl_abapgit_ortec_git_stage=>normalize_page_size( '-3' ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 0 act = zcl_abapgit_ortec_git_stage=>normalize_page_size( '' ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 0 act = zcl_abapgit_ortec_git_stage=>normalize_page_size( 'custom' ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 0 act = zcl_abapgit_ortec_git_stage=>normalize_page_size( '99999999999' ) ).
 
-    DO 5001 TIMES.
-      APPEND ls_local TO ls_big-local.
-    ENDDO.
-    zcl_abapgit_ortec_git_stage=>cache_stage_files( iv_repo_key = 'K1' is_files = ls_big ).
+    cl_abap_unit_assert=>assert_equals( exp = 'assigned'
+      act = zcl_abapgit_ortec_git_stage=>normalize_transport_filter( 'assigned' ) ).
+    cl_abap_unit_assert=>assert_equals( exp = 'unassigned'
+      act = zcl_abapgit_ortec_git_stage=>normalize_transport_filter( 'unassigned' ) ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_git_stage=>normalize_transport_filter( 'other' ) ).
+  ENDMETHOD.
 
-    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_stage=>has_stage_cache( 'K1' ) exp = abap_false ).
+
+  METHOD transport_filter.
+    DATA lv_html TYPE string.
+
+    " B (local) and C (remote) are in a transport, A (local) and D (remote) are not
+    lv_html = render( iv_window_size = 10 iv_transport = zcl_abapgit_ortec_git_stage=>c_transport_filter-assigned ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*total: 2,*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*"objName":"ZCL_TEST_STAGE_B"*"objName":"ZCL_TEST_STAGE_C"*' ).
+    cl_abap_unit_assert=>assert_char_np( act = lv_html exp = '*ztest_stage_a*' ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_stage=>get_filtered_total( ) exp = 2 ).
+
+    lv_html = render( iv_window_size = 10 iv_transport = zcl_abapgit_ortec_git_stage=>c_transport_filter-unassigned ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*total: 2,*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*ztest_stage_a.prog.abap*ztest_stage_d.prog.xml*' ).
+    cl_abap_unit_assert=>assert_char_np( act = lv_html exp = '*ZCL_TEST_STAGE_B*' ).
+
+    " Combined with a text filter
+    lv_html = render( iv_window_size = 10
+                      iv_filter      = 'stage_c'
+                      iv_transport   = zcl_abapgit_ortec_git_stage=>c_transport_filter-unassigned ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*total: 0,*' ).
+    lv_html = render( iv_window_size = 10
+                      iv_filter      = 'stage_c'
+                      iv_transport   = zcl_abapgit_ortec_git_stage=>c_transport_filter-assigned ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*total: 1,*' ).
+
+    " All renders above read the transports once
+    cl_abap_unit_assert=>assert_equals( act = mo_cts->mv_list_calls exp = 1 ).
+  ENDMETHOD.
+
+
+  METHOD list_options.
+    DATA lv_html TYPE string.
+
+    " Without actions: no options, no forms (callers that do not support them)
+    lv_html = render( ).
+    cl_abap_unit_assert=>assert_char_np( act = lv_html exp = '*stagePageSize*' ).
+    cl_abap_unit_assert=>assert_char_np( act = lv_html exp = '*stageTransportFilter*' ).
+
+    " Default choice: 200 is selected
+    lv_html = zcl_abapgit_ortec_git_stage=>render_virtual_list(
+      ii_repo                    = mo_repo
+      it_files                   = ms_files
+      iv_window_size             = 200
+      iv_list_size               = 0
+      iv_page_size_action        = 'size'
+      iv_transport_filter_action = 'tf' )->render( ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*<select id="stagePageSize" data-current="200">*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*<option value="200" selected>200</option>*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*<option value="-1">All</option>*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*<option value="-2">List Size (all)</option>*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*<option value="custom">Custom...</option>*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*<option value="" selected>All files</option>*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*action="sapevent:size"*name="pageSize"*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*action="sapevent:tf"*name="transportFilter"*' ).
+
+    " Custom number, "List Size" value and the chosen transport filter
+    lv_html = zcl_abapgit_ortec_git_stage=>render_virtual_list(
+      ii_repo                    = mo_repo
+      it_files                   = ms_files
+      iv_window_size             = 300
+      iv_page_size               = 300
+      iv_list_size               = 50
+      iv_transport_filter        = zcl_abapgit_ortec_git_stage=>c_transport_filter-unassigned
+      iv_page_size_action        = 'size'
+      iv_transport_filter_action = 'tf' )->render( ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*<option value="300" selected>300</option>*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*<option value="-2">List Size (50)</option>*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*<option value="unassigned" selected>Without transport</option>*' ).
+    cl_abap_unit_assert=>assert_char_np( act = lv_html exp = '*<option value="200" selected>*' ).
+
+    " "All" chosen
+    lv_html = zcl_abapgit_ortec_git_stage=>render_virtual_list(
+      ii_repo             = mo_repo
+      it_files            = ms_files
+      iv_window_size      = 4
+      iv_page_size        = zcl_abapgit_ortec_git_stage=>c_page_size-all
+      iv_page_size_action = 'size' )->render( ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*<option value="-1" selected>All</option>*' ).
+    cl_abap_unit_assert=>assert_char_np( act = lv_html exp = '*stageTransportFilter*' ).
+  ENDMETHOD.
+
+
+  METHOD offset_beyond_result.
+    DATA lv_html TYPE string.
+
+    " Offset 3 with a result of 2 files (window 1): the last page (offset 1) is shown
+    lv_html = render( iv_window_size = 1
+                      iv_offset      = 3
+                      iv_transport   = zcl_abapgit_ortec_git_stage=>c_transport_filter-assigned ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*offset: 1,*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*>2&nbsp;/&nbsp;2</span>*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*"objName":"ZCL_TEST_STAGE_C"*' ).
+  ENDMETHOD.
+
+
+  METHOD search_rows_reused.
+    DATA lv_html TYPE string.
+
+    render( iv_filter = 'stage' ).
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_git_stage=>gs_filter_cache-rows ) exp = 4 ).
+
+    " A file that was not part of the first filter run gets its search row on demand
+    add_remote( 'zcl_test_stage_e.clas.abap' ).
+    lv_html = render( iv_filter = 'stage_e' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*total: 1,*' ).
+    cl_abap_unit_assert=>assert_equals( act = lines( zcl_abapgit_ortec_git_stage=>gs_filter_cache-rows ) exp = 5 ).
+    cl_abap_unit_assert=>assert_equals( act = mo_cts->mv_list_calls exp = 1 ).
+
+    " Reloading the stage files drops the rows
+    zcl_abapgit_ortec_git_stage=>reset_caches( ).
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_git_stage=>gs_filter_cache ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_stage=>get_filtered_total( ) exp = 0 ).
   ENDMETHOD.
 
 
@@ -351,10 +481,9 @@ CLASS ltcl_git_stage IMPLEMENTATION.
     cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*"defaultMethod":"A"*' ).
     " The "me" filter link is exposed to the command palette (class "command")
     cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*id="stageFilterByMe" class="command" title="Filter changed by ">me</a>*' ).
-    " Full render refreshes the cross-request stage cache
-    cl_abap_unit_assert=>assert_equals(
-      act = zcl_abapgit_ortec_git_stage=>has_stage_cache( '000000000077' )
-      exp = abap_true ).
+    " The unfiltered first page reads transports for its window only and builds no search rows
+    cl_abap_unit_assert=>assert_initial( zcl_abapgit_ortec_git_stage=>gs_filter_cache ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_git_stage=>get_filtered_total( ) exp = 4 ).
   ENDMETHOD.
 
 
@@ -409,10 +538,6 @@ CLASS ltcl_git_stage IMPLEMENTATION.
     cl_abap_unit_assert=>assert_char_np( act = lv_html exp = '*"objName":"ZTEST_STAGE_A"*' ).
     cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*total: 1,*' ).
     cl_abap_unit_assert=>assert_equals( act = mo_cts->mv_list_calls exp = 1 ).
-    " Filter renders do not overwrite the stage cache
-    cl_abap_unit_assert=>assert_equals(
-      act = zcl_abapgit_ortec_git_stage=>has_stage_cache( '000000000077' )
-      exp = abap_false ).
 
     " Second filter round-trip reuses the cached transports: no new CTS call
     lv_html = render( iv_filter = 'ES4K9Z0001' ).
@@ -672,6 +797,9 @@ CLASS ltcl_git_stage IMPLEMENTATION.
     " Patch label counts only the objects marked "add" (the patch page lists nothing else)
     cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*state[key] === methods.add*' ).
     cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*Patch <b>Selected</b> (" + m + ")"*' ).
+    " Page size and transport filter post through their server-rendered forms
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*id("stagePageSizeForm")*form.submit()*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*id("stageTransportFilterForm")*form.submit()*' ).
   ENDMETHOD.
 
 ENDCLASS.

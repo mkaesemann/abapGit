@@ -360,13 +360,25 @@ CLASS ltcl_serial_batch_setting IMPLEMENTATION.
 
     mi_user = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user ).
     cl_abap_unit_assert=>assert_initial( mi_user->get_settings( ) ).
+    cl_abap_unit_assert=>assert_equals( act = mi_user->get_stage_page_size( ) exp = 0 ).
 
+    " Stage page size first: saving the other user settings afterwards keeps it
+    mi_user->set_stage_page_size( 500 ).
     ls_settings-use_user_branch = abap_true.
     mi_user->set_settings( ls_settings ).
 
     FREE mi_user.
     mi_user = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user ).
 
+    cl_abap_unit_assert=>assert_equals(
+      act = mi_user->get_settings( )-use_user_branch
+      exp = abap_true ).
+    cl_abap_unit_assert=>assert_equals( act = mi_user->get_stage_page_size( ) exp = 500 ).
+
+    mi_user->set_stage_page_size( -1 ).
+    FREE mi_user.
+    mi_user = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user ).
+    cl_abap_unit_assert=>assert_equals( act = mi_user->get_stage_page_size( ) exp = -1 ).
     cl_abap_unit_assert=>assert_equals(
       act = mi_user->get_settings( )-use_user_branch
       exp = abap_true ).

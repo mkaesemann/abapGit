@@ -102,6 +102,20 @@ CLASS zcl_abapgit_persistence_ortec DEFINITION
       IMPORTING is_user_settings TYPE ty_user_settings
       RAISING   zcx_abapgit_exception.
 
+    "! Reads the number of files per page of the stage list chosen by the user.
+    "! @parameter rv_page_size |
+    "! 0 when nothing was chosen, -1 for all files, -2 for the "List Size" setting,
+    "! otherwise the number of files.
+    METHODS get_stage_page_size
+      RETURNING VALUE(rv_page_size) TYPE i.
+
+    "! Persists the number of files per page of the stage list for the user.
+    "! @parameter iv_page_size |
+    "! Same values as returned by GET_STAGE_PAGE_SIZE.
+    METHODS set_stage_page_size
+      IMPORTING iv_page_size TYPE i
+      RAISING   zcx_abapgit_exception.
+
     METHODS get_db_explanation
       IMPORTING is_data        TYPE zif_abapgit_persistence=>ty_content
       CHANGING  cv_descr       TYPE string
@@ -128,8 +142,9 @@ CLASS zcl_abapgit_persistence_ortec DEFINITION
     TYPES ty_shared_repo_configs TYPE STANDARD TABLE OF ty_shared_repo_config WITH DEFAULT KEY.
     TYPES:
       BEGIN OF ty_user,
-        repo_config TYPE ty_repo_configs,
-        settings    TYPE ty_user_settings,
+        repo_config     TYPE ty_repo_configs,
+        settings        TYPE ty_user_settings,
+        stage_page_size TYPE i,
       END OF ty_user.
 
     DATA mv_user TYPE sy-uname.
@@ -469,6 +484,21 @@ CLASS ZCL_ABAPGIT_PERSISTENCE_ORTEC IMPLEMENTATION.
   METHOD set_settings.
 
     ms_user-settings = is_user_settings.
+    update( ).
+
+  ENDMETHOD.
+
+
+  METHOD get_stage_page_size.
+
+    rv_page_size = ms_user-stage_page_size.
+
+  ENDMETHOD.
+
+
+  METHOD set_stage_page_size.
+
+    ms_user-stage_page_size = iv_page_size.
     update( ).
 
   ENDMETHOD.
