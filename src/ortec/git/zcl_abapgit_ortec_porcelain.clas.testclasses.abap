@@ -7,11 +7,13 @@ CLASS ltcl_porcelain DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT F
     "Dummy Repo
     CONSTANTS c_repo2 TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key VALUE 'ZAOG_PORC_01'.
 
+    CLASS-DATA gi_environment TYPE REF TO if_osql_test_environment.
+
+    CLASS-METHODS class_setup.
+    CLASS-METHODS class_teardown.
+
     METHODS setup.
     METHODS teardown.
-
-    METHODS cleanup_repo
-      IMPORTING iv_repo TYPE zcl_abapgit_ortec_obj_store=>ty_repo_key.
 
     METHODS one_blob_one_path    FOR TESTING RAISING cx_static_check.
     METHODS same_blob_two_paths  FOR TESTING RAISING cx_static_check.
@@ -57,13 +59,28 @@ CLASS ltcl_porcelain DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT F
 ENDCLASS.
 
 CLASS ltcl_porcelain IMPLEMENTATION.
+  METHOD class_setup.
+    " The git cache tables and ZABAPGIT are ABAP SQL test doubles, so the
+    " COMMIT WORK issued by the object store and state writes never
+    " reaches live rows.
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' ) ( 'ZAOG_OBJ_PIDX' ) ( 'ZAOG_PACK_IDX' ) ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_PACK_META' ) ( 'ZAOG_FETCH_SESS' ) ( 'ZABAPGIT' ) ) ).
+  ENDMETHOD.
+
+  METHOD class_teardown.
+    gi_environment->destroy( ).
+  ENDMETHOD.
+
   METHOD setup.
-    cleanup_repo( c_repo2 ).
+    gi_environment->clear_doubles( ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
     DELETE TABLE zcl_abapgit_ortec_porcelain=>gt_pull_cache WITH TABLE KEY repo_key = c_repo2.
   ENDMETHOD.
 
   METHOD teardown.
-    cleanup_repo( c_repo2 ).
+    zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
     DELETE TABLE zcl_abapgit_ortec_porcelain=>gt_pull_cache WITH TABLE KEY repo_key = c_repo2.
   ENDMETHOD.
 
@@ -137,19 +154,6 @@ CLASS ltcl_porcelain IMPLEMENTATION.
     ls_cached = zcl_abapgit_ortec_porcelain=>get_cached_pull( iv_repo_key = c_repo2
                                                               iv_commit   = ls_result-commit ).
     cl_abap_unit_assert=>assert_initial( ls_cached ).
-  ENDMETHOD.
-
-  METHOD cleanup_repo.
-    " See zcl_abapgit_ortec_fastpath.clas.testclasses.abap's ltcl_fastpath=>
-    " cleanup_repo: DELETE + bare ROLLBACK WORK is unsafe once the SUT can
-    " issue its own COMMIT WORK (which zcl_abapgit_ortec_obj_store=>
-    " store_object and zcl_abapgit_ortec_mat_state's writes do) - always
-    " ROLLBACK, then DELETE, then COMMIT.
-    ROLLBACK WORK. "#EC CI_ROLLBACK
-    DELETE FROM zaog_commit_hist WHERE repo_key = iv_repo.
-    DELETE FROM zaog_obj_store WHERE repo_key = iv_repo.
-    DELETE FROM zaog_repo_state WHERE repo_key = iv_repo.
-    COMMIT WORK.
   ENDMETHOD.
 
   METHOD one_blob_one_path.
@@ -832,8 +836,8 @@ ENDCLASS.
 "! Drives PULL_BY_BRANCH, PULL_BY_COMMIT, PUSH and the private tree/blob
 "! helpers through the class's own test seam (GV_TEST_REMOTE answer queue,
 "! GR_TEST_ACTIVE) plus the transport injector and the progress singleton.
-"! Repository state/history tables are OSQL doubles; ZAOG_OBJ_STORE is real
-"! but only ever written under the dedicated test key MC_REPO.
+"! All git cache tables (object store, repository state, history, fetch
+"! sessions, raw packs) and ZABAPGIT are OSQL doubles.
 CLASS ltcl_porcelain_seam DEFINITION FINAL
   FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
 
@@ -943,14 +947,10 @@ ENDCLASS.
 CLASS ltcl_porcelain_seam IMPLEMENTATION.
 
   METHOD class_setup.
-    DATA lt_tables TYPE if_osql_test_environment=>ty_t_sobjnames.
-    APPEND 'ZAOG_REPO_STATE' TO lt_tables.
-    APPEND 'ZAOG_COMMIT_HIST' TO lt_tables.
-    APPEND 'ZAOG_FETCH_SESS' TO lt_tables.
-    APPEND 'ZAOG_RAW_PACK' TO lt_tables.
-    APPEND 'ZAOG_PACK_IDX' TO lt_tables.
-    APPEND 'ZAOG_PACK_META' TO lt_tables.
-    gi_environment = cl_osql_test_environment=>create( lt_tables ).
+    gi_environment = cl_osql_test_environment=>create( VALUE #(
+      ( 'ZAOG_OBJ_STORE' ) ( 'ZAOG_REPO_STATE' ) ( 'ZAOG_COMMIT_HIST' ) ( 'ZAOG_OBJ_INDEX' )
+      ( 'ZAOG_OBJ_COVER' ) ( 'ZAOG_OBJ_PIDX' ) ( 'ZAOG_PACK_IDX' ) ( 'ZAOG_RAW_PACK' )
+      ( 'ZAOG_PACK_META' ) ( 'ZAOG_FETCH_SESS' ) ( 'ZABAPGIT' ) ) ).
   ENDMETHOD.
 
   METHOD class_teardown.
@@ -999,11 +999,8 @@ CLASS ltcl_porcelain_seam IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD cleanup_store.
-    " The SUT commits (backfill, persistence), so delete and commit
-    " explicitly and drop the store's session read cache.
-    ROLLBACK WORK. "#EC CI_ROLLBACK
-    DELETE FROM zaog_obj_store WHERE repo_key = mc_repo.
-    COMMIT WORK.
+    " The git cache tables are test doubles (emptied in SETUP); only the
+    " store's session read cache has to be dropped.
     zcl_abapgit_ortec_obj_store=>invalidate_cache( ).
   ENDMETHOD.
 
