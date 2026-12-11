@@ -145,7 +145,13 @@ CLASS zcl_abapgit_gui_page_db_entry IMPLEMENTATION.
     rs_content-value    = io_form_data->get( 'VALUE' ).
     rs_content-data_str = io_form_data->get( 'XMLDATA' ).
 
-    IF rs_content-data_str(1) <> '<' AND rs_content-data_str+1(1) = '<'. " Hmmm ???
+    " Never write an empty record: a form submit without body (e.g. in WebGUI)
+    " must end in a message, not in a dump and not in a wiped DB entry
+    IF rs_content-data_str IS INITIAL.
+      zcx_abapgit_exception=>raise( 'No data received from the form. Nothing was saved.' ).
+    ENDIF.
+
+    IF strlen( rs_content-data_str ) > 1 AND rs_content-data_str(1) <> '<' AND rs_content-data_str+1(1) = '<'. " Hmmm ???
       rs_content-data_str = rs_content-data_str+1.
     ENDIF.
 
