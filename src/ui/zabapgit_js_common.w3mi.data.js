@@ -1076,6 +1076,7 @@ function StageHelper(params) {
   this.user            = params.user;
   this.ids             = params.ids;
   this.selectedCount   = 0;
+  this.addCount        = 0; // rows marked "add" - the only ones listed on the patch page
   this.filteredCount   = 0;
   this.lastFilterValue = "";
   this.focusFilterKey  = params.focusFilterKey;
@@ -1356,6 +1357,7 @@ StageHelper.prototype.updateRow = function(row, newStatus) {
   }
 
   this.selectedCount += this.getStatusImpact(newStatus) - this.getStatusImpact(oldStatus);
+  this.addCount      += (newStatus === this.STATUS.add ? 1 : 0) - (oldStatus === this.STATUS.add ? 1 : 0);
 };
 
 // Update Status cell (render set of commands)
@@ -1403,12 +1405,16 @@ StageHelper.prototype.updateMenu = function() {
   };
   this.dom.commitBtn.innerHTML = commitLabels[display];
 
+  // The patch page lists only the objects marked "add": count those, not all selected rows
   var patchLabels = {
     "default" : this.patchAllLabel,
-    "selected": "Patch <b>Selected</b> (" + this.selectedCount + ")",
+    "selected": "Patch <b>Selected</b> (" + this.addCount + ")",
     "filtered": "Patch <b>Filtered</b> (" + this.filteredCount + ")"
   };
-  this.dom.patchBtn.innerHTML = patchLabels[display];
+  var patchDisplay = (display === "selected" && this.addCount === 0)
+    ? (this.lastFilterValue ? "filtered" : "default")
+    : display;
+  this.dom.patchBtn.innerHTML = patchLabels[patchDisplay];
 };
 
 // Submit stage state to the server

@@ -889,6 +889,9 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     " Click the WebGUI-transformed real anchor; never launch the private URI from JavaScript.
     ri_html->add( '    function submitEvent(eventId) { var link = id(eventId); if (!link) { return false; } if (typeof link.click === "function") { link.click(); } else if (link.onclick) { link.onclick(); } return false; }' ).
     ri_html->add( '    function selectedCount() { var n = 0, key; for (key in state) { if (state.hasOwnProperty(key)) { n++; } } return n; }' ).
+    " The patch page lists only the objects marked "add": count those for the Patch label
+    ri_html->add( '    function addCount() { var n = 0, key; for (key in state) { if (state.hasOwnProperty(key) && state[key] === methods.add) { n++; } } return n; }' ).
+    ri_html->add( '    var patchAllLabel = null;' ).
     ri_html->add( '    function methodText(method) { if (method === methods.add) { return "add"; } if (method === methods.remove) { return "remove"; } if (method === methods.ignore) { return "ignore"; } return method || ""; }' ).
     ri_html->add( '    function rowText(row) { return [row.objType, row.objName, row.displayName, row.changedBy, row.transport].join(" ").toUpperCase(); }' ).
     ri_html->add( '    function submitVirtualFilter() {' ).
@@ -917,6 +920,11 @@ CLASS zcl_abapgit_ortec_git_stage IMPLEMENTATION.
     ri_html->add( '      var selectedButton = id(gStageParams.ids.commitSelectedBtn);' ).
     ri_html->add( '      var filteredButton = id(gStageParams.ids.commitFilteredBtn);' ).
     ri_html->add( '      var allButton = id(gStageParams.ids.commitAllBtn);' ).
+    ri_html->add( '      var patchButton = id(gStageParams.ids.patchBtn), m = addCount();' ).
+    ri_html->add( '      if (patchButton) {' ).
+    ri_html->add( '        if (patchAllLabel === null) { patchAllLabel = patchButton.innerHTML; }' ).
+    ri_html->add( '        patchButton.innerHTML = m > 0 ? "Patch <b>Selected</b> (" + m + ")" : patchAllLabel;' ).
+    ri_html->add( '      }' ).
     ri_html->add( '      if (n > 0) {' ).
     ri_html->add( '        /* Items selected: show Commit Selected only */' ).
     ri_html->add( '        if (selectedButton) { selectedButton.style.display = ""; }' ).

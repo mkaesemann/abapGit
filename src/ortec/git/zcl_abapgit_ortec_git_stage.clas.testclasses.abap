@@ -660,6 +660,9 @@ CLASS ltcl_git_stage IMPLEMENTATION.
     lv_html = zcl_abapgit_ortec_git_stage=>render_virtual_adapter_script( )->render( ).
     cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*window.OrtecStageVirtualReady = true;*' ).
     cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*function submitVirtualFilter()*' ).
+    " Patch label counts only the objects marked "add" (the patch page lists nothing else)
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*state[key] === methods.add*' ).
+    cl_abap_unit_assert=>assert_char_cp( act = lv_html exp = '*Patch <b>Selected</b> (" + m + ")"*' ).
   ENDMETHOD.
 
 ENDCLASS.
