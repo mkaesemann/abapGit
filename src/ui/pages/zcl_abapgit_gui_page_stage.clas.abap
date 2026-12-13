@@ -776,10 +776,12 @@ CLASS zcl_abapgit_gui_page_stage IMPLEMENTATION.
 
   METHOD stage_selected.
 
-    ro_stage = lcl_selected=>get_instance( )->stage_selected(
-                     ii_event  = ii_event
-                     it_status = ms_files-status
-                     it_local  = ms_files-local ).
+    " ORTEC: indexed lookups instead of LCL_SELECTED, which scans the status per selected file
+    " (TIME_OUT with ~14,000 selected files in the OS4 repository)
+    ro_stage = zcl_abapgit_ortec_stage_select=>stage_selected(
+                 io_files  = ii_event->form_data( )
+                 it_status = ms_files-status
+                 it_local  = ms_files-local ).
 
   ENDMETHOD.
 
