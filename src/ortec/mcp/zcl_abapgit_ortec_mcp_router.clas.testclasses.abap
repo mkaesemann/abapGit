@@ -20,6 +20,10 @@ CLASS ltd_service DEFINITION FINAL FOR TESTING.
     DATA ms_patch TYPE zif_abapgit_ortec_mcp=>ty_patch_request.
     DATA ms_unstage TYPE zif_abapgit_ortec_mcp=>ty_unstage_request.
     DATA ms_commit TYPE zif_abapgit_ortec_mcp=>ty_commit_request.
+    DATA ms_delete TYPE zif_abapgit_ortec_mcp=>ty_delete_branch_request.
+    DATA ms_rename TYPE zif_abapgit_ortec_mcp=>ty_rename_branch_request.
+    DATA ms_tag TYPE zif_abapgit_ortec_mcp=>ty_tag_request.
+    DATA ms_delete_tag TYPE zif_abapgit_ortec_mcp=>ty_delete_tag_request.
 
     " Failure to simulate on the next call
     DATA mv_api_status TYPE i.
@@ -161,6 +165,40 @@ CLASS ltd_service IMPLEMENTATION.
     fail( ).
   ENDMETHOD.
 
+  METHOD zif_abapgit_ortec_mcp_service~delete_branch.
+    mv_called = `delete_branch`.
+    mv_key    = iv_key.
+    ms_delete = is_request.
+    fail( ).
+  ENDMETHOD.
+
+  METHOD zif_abapgit_ortec_mcp_service~rename_branch.
+    mv_called = `rename_branch`.
+    mv_key    = iv_key.
+    ms_rename = is_request.
+    fail( ).
+  ENDMETHOD.
+
+  METHOD zif_abapgit_ortec_mcp_service~list_tags.
+    mv_called = `list_tags`.
+    mv_key    = iv_key.
+    fail( ).
+  ENDMETHOD.
+
+  METHOD zif_abapgit_ortec_mcp_service~create_tag.
+    mv_called = `create_tag`.
+    mv_key    = iv_key.
+    ms_tag    = is_request.
+    fail( ).
+  ENDMETHOD.
+
+  METHOD zif_abapgit_ortec_mcp_service~delete_tag.
+    mv_called     = `delete_tag`.
+    mv_key        = iv_key.
+    ms_delete_tag = is_request.
+    fail( ).
+  ENDMETHOD.
+
 ENDCLASS.
 
 
@@ -204,6 +242,8 @@ CLASS ltcl_router DEFINITION FINAL FOR TESTING
     METHODS diff_defaults FOR TESTING.
     METHODS stage_patch_context FOR TESTING.
     METHODS branches_get_and_post FOR TESTING.
+    METHODS branch_delete_and_rename FOR TESTING.
+    METHODS tags_get_post_and_delete FOR TESTING.
     METHODS commit_defaults FOR TESTING.
     METHODS stage_scope_and_unknown_keys FOR TESTING.
     METHODS checkout_and_unstage FOR TESTING.
@@ -268,7 +308,7 @@ CLASS ltcl_router IMPLEMENTATION.
     " Every key, empty values and JSON booleans (section 10.2)
     cl_abap_unit_assert=>assert_equals(
       act = ls_response-body
-      exp = `{"api_version":"1.0.0","abapgit_version":"","system_id":"","client":"","user":"","language":"",`
+      exp = `{"api_version":"1.1.0","abapgit_version":"","system_id":"","client":"","user":"","language":"",`
          && `"user_branch_active":false}` ).
   ENDMETHOD.
 
@@ -422,6 +462,59 @@ CLASS ltcl_router IMPLEMENTATION.
           iv_body = `{"name":"feature/x","switch":false,"shared":true}` ).
     cl_abap_unit_assert=>assert_false( mo_service->ms_branch-switch ).
     cl_abap_unit_assert=>assert_true( mo_service->ms_branch-shared ).
+  ENDMETHOD.
+
+  METHOD branch_delete_and_rename.
+    post( iv_path = |{ c_repo }/delete-branch|
+          iv_body = `{"name":"feature/x","expected_sha1":"abc","force":true}` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->mv_called
+                                        exp = `delete_branch` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->mv_key
+                                        exp = `000000000042` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->ms_delete-name
+                                        exp = `feature/x` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->ms_delete-expected_sha1
+                                        exp = `abc` ).
+    cl_abap_unit_assert=>assert_true( mo_service->ms_delete-force ).
+
+    post( iv_path = |{ c_repo }/rename-branch|
+          iv_body = `{"name":"feature/x","new_name":"feature/y"}` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->mv_called
+                                        exp = `rename_branch` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->ms_rename-new_name
+                                        exp = `feature/y` ).
+
+    " Changing a ref needs POST
+    assert_error( is_response = get( |{ c_repo }/delete-branch| )
+                  iv_status   = 405
+                  iv_code     = `method_not_allowed` ).
+    assert_error( is_response = get( |{ c_repo }/rename-branch| )
+                  iv_status   = 405
+                  iv_code     = `method_not_allowed` ).
+  ENDMETHOD.
+
+  METHOD tags_get_post_and_delete.
+    get( |{ c_repo }/tags| ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->mv_called
+                                        exp = `list_tags` ).
+
+    post( iv_path = |{ c_repo }/tags|
+          iv_body = `{"name":"v1.0.0","message":"Release","tagger_name":"A","tagger_email":"a@b.c"}` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->mv_called
+                                        exp = `create_tag` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->ms_tag-name
+                                        exp = `v1.0.0` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->ms_tag-message
+                                        exp = `Release` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->ms_tag-tagger_email
+                                        exp = `a@b.c` ).
+
+    post( iv_path = |{ c_repo }/delete-tag|
+          iv_body = `{"name":"v1.0.0","expected_sha1":"abc"}` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->mv_called
+                                        exp = `delete_tag` ).
+    cl_abap_unit_assert=>assert_equals( act = mo_service->ms_delete_tag-expected_sha1
+                                        exp = `abc` ).
   ENDMETHOD.
 
   METHOD commit_defaults.

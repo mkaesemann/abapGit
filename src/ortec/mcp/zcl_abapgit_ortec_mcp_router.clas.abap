@@ -268,9 +268,13 @@ CLASS zcl_abapgit_ortec_mcp_router IMPLEMENTATION.
 
   METHOD dispatch_repo.
 
-    DATA ls_checkout TYPE zif_abapgit_ortec_mcp=>ty_checkout_request.
-    DATA ls_stage    TYPE zif_abapgit_ortec_mcp=>ty_stage_request.
-    DATA ls_unstage  TYPE zif_abapgit_ortec_mcp=>ty_unstage_request.
+    DATA ls_checkout   TYPE zif_abapgit_ortec_mcp=>ty_checkout_request.
+    DATA ls_stage      TYPE zif_abapgit_ortec_mcp=>ty_stage_request.
+    DATA ls_unstage    TYPE zif_abapgit_ortec_mcp=>ty_unstage_request.
+    DATA ls_delete     TYPE zif_abapgit_ortec_mcp=>ty_delete_branch_request.
+    DATA ls_rename     TYPE zif_abapgit_ortec_mcp=>ty_rename_branch_request.
+    DATA ls_tag        TYPE zif_abapgit_ortec_mcp=>ty_tag_request.
+    DATA ls_delete_tag TYPE zif_abapgit_ortec_mcp=>ty_delete_tag_request.
 
     CASE iv_action.
       WHEN ``.
@@ -288,6 +292,38 @@ CLASS zcl_abapgit_ortec_mcp_router IMPLEMENTATION.
                           iv_method  = `GET` ).
           rs_response = ok( mi_service->list_branches( iv_key ) ).
         ENDIF.
+      WHEN `delete-branch`.
+        require_method( is_request = is_request
+                        iv_method  = `POST` ).
+        to_abap( EXPORTING ii_json      = parse_body( is_request )
+                 IMPORTING es_container = ls_delete ).
+        rs_response = ok( mi_service->delete_branch( iv_key     = iv_key
+                                                     is_request = ls_delete ) ).
+      WHEN `rename-branch`.
+        require_method( is_request = is_request
+                        iv_method  = `POST` ).
+        to_abap( EXPORTING ii_json      = parse_body( is_request )
+                 IMPORTING es_container = ls_rename ).
+        rs_response = ok( mi_service->rename_branch( iv_key     = iv_key
+                                                     is_request = ls_rename ) ).
+      WHEN `tags`.
+        IF to_upper( is_request-method ) = `POST`.
+          to_abap( EXPORTING ii_json      = parse_body( is_request )
+                   IMPORTING es_container = ls_tag ).
+          rs_response = ok( mi_service->create_tag( iv_key     = iv_key
+                                                    is_request = ls_tag ) ).
+        ELSE.
+          require_method( is_request = is_request
+                          iv_method  = `GET` ).
+          rs_response = ok( mi_service->list_tags( iv_key ) ).
+        ENDIF.
+      WHEN `delete-tag`.
+        require_method( is_request = is_request
+                        iv_method  = `POST` ).
+        to_abap( EXPORTING ii_json      = parse_body( is_request )
+                 IMPORTING es_container = ls_delete_tag ).
+        rs_response = ok( mi_service->delete_tag( iv_key     = iv_key
+                                                  is_request = ls_delete_tag ) ).
       WHEN `checkout`.
         require_method( is_request = is_request
                         iv_method  = `POST` ).

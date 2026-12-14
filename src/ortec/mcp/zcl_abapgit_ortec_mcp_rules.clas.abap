@@ -80,6 +80,41 @@ CLASS zcl_abapgit_ortec_mcp_rules DEFINITION
         VALUE(rv_branch) TYPE string
       RAISING
         zcx_abapgit_ortec_mcp.
+    "! Full tag name (refs/tags/...); 400 bad_request for an empty or invalid name
+    CLASS-METHODS normalize_tag
+      IMPORTING
+        !iv_name      TYPE string
+      RETURNING
+        VALUE(rv_tag) TYPE string
+      RAISING
+        zcx_abapgit_ortec_mcp.
+    "! 400 bad_request for an expected_sha1 that is no commit id, 409 iv_code if the ref points to another commit
+    CLASS-METHODS check_expected_sha1
+      IMPORTING
+        !iv_expected TYPE string
+        !iv_actual   TYPE csequence
+        !iv_ref      TYPE string
+        !iv_code     TYPE string
+      RAISING
+        zcx_abapgit_ortec_mcp.
+    "! Before a branch is deleted or renamed: 409 branch_moved, default_branch (the remote HEAD) and branch_in_use
+    "! (the repository branch, or user-specific branches of SAP users unless forced)
+    CLASS-METHODS check_branch_removal
+      IMPORTING
+        !is_branch        TYPE zif_abapgit_git_definitions=>ty_git_branch
+        !iv_expected_sha1 TYPE string
+        !iv_repo_branch   TYPE string
+        !it_users         TYPE string_table
+        !iv_force         TYPE abap_bool
+      RAISING
+        zcx_abapgit_ortec_mcp.
+    "! Tags of the remote ref list: an annotated tag keeps its tag object in tag_sha1 and its commit (the peeled
+    "! ref ^{}) in sha1; sorted by name
+    CLASS-METHODS to_tags
+      IMPORTING
+        !it_refs       TYPE zif_abapgit_git_definitions=>ty_git_branch_list_tt
+      RETURNING
+        VALUE(rt_tags) TYPE zif_abapgit_ortec_mcp=>ty_tags.
     "! user or repository (section 6)
     CLASS-METHODS branch_scope
       IMPORTING
@@ -131,6 +166,12 @@ CLASS zcl_abapgit_ortec_mcp_rules DEFINITION
         !iv_text       TYPE string
       RETURNING
         VALUE(rv_text) TYPE string.
+    "! git check-ref-format, reduced to what an agent can get wrong
+    CLASS-METHODS is_invalid_ref
+      IMPORTING
+        !iv_ref       TYPE string
+      RETURNING
+        VALUE(rv_yes) TYPE abap_bool.
 ENDCLASS.
 
 
@@ -291,18 +332,127 @@ CLASS zcl_abapgit_ortec_mcp_rules IMPLEMENTATION.
     lv_name = zcl_abapgit_git_branch_utils=>normalize_branch_name( lv_name ).
     rv_branch = zcl_abapgit_git_branch_utils=>complete_heads_branch_name( lv_name ).
 
-    " git check-ref-format, reduced to what an agent can get wrong
     IF lv_name IS INITIAL
         OR rv_branch = zif_abapgit_git_definitions=>c_git_branch-heads_prefix
-        OR rv_branch CS '..'
-        OR rv_branch CS '//'
-        OR rv_branch CS '@{'
-        OR find( val  = rv_branch
-                 pcre = `[\x00-\x20\x7f~^:?*\[\\]|/$|\.$|\.lock$|/\.` ) >= 0.
+        OR is_invalid_ref( rv_branch ) = abap_true.
       zcx_abapgit_ortec_mcp=>raise( iv_status = 400
                                     iv_code   = `bad_request`
                                     iv_text   = |Invalid branch name "{ iv_name }"| ).
     ENDIF.
+  ENDMETHOD.
+
+
+  METHOD normalize_tag.
+    DATA lv_name TYPE string.
+
+    lv_name = trim( iv_name ).
+    IF find( val = lv_name
+             sub = zif_abapgit_git_definitions=>c_git_branch-tags_prefix ) = 0.
+      rv_tag = lv_name.
+    ELSE.
+      rv_tag = zif_abapgit_git_definitions=>c_git_branch-tags_prefix && lv_name.
+    ENDIF.
+
+    IF lv_name IS INITIAL
+        OR rv_tag = zif_abapgit_git_definitions=>c_git_branch-tags_prefix
+        OR is_invalid_ref( rv_tag ) = abap_true.
+      zcx_abapgit_ortec_mcp=>raise( iv_status = 400
+                                    iv_code   = `bad_request`
+                                    iv_text   = |Invalid tag name "{ iv_name }"| ).
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD is_invalid_ref.
+    rv_yes = xsdbool( iv_ref CS '..'
+                   OR iv_ref CS '//'
+                   OR iv_ref CS '@{'
+                   OR find( val  = iv_ref
+                            pcre = `[\x00-\x20\x7f~^:?*\[\\]|/$|\.$|\.lock$|/\.` ) >= 0 ).
+  ENDMETHOD.
+
+
+  METHOD check_expected_sha1.
+    IF iv_expected IS INITIAL.
+      RETURN.
+    ENDIF.
+    IF is_sha1( iv_expected ) = abap_false.
+      zcx_abapgit_ortec_mcp=>raise( iv_status = 400
+                                    iv_code   = `bad_request`
+                                    iv_text   = `expected_sha1 must be 40 lowercase hexadecimal characters` ).
+    ENDIF.
+    IF iv_expected <> iv_actual.
+      zcx_abapgit_ortec_mcp=>raise( iv_status = 409
+                                    iv_code   = iv_code
+                                    iv_text   = |{ iv_ref } points to { iv_actual }, not to { iv_expected }. | &&
+                                                |List the refs again and check what changed.| ).
+    ENDIF.
+  ENDMETHOD.
+
+
+  METHOD check_branch_removal.
+
+    check_expected_sha1( iv_expected = iv_expected_sha1
+                         iv_actual   = is_branch-sha1
+                         iv_ref      = is_branch-name
+                         iv_code     = `branch_moved` ).
+
+    IF is_branch-is_head = abap_true.
+      zcx_abapgit_ortec_mcp=>raise( iv_status = 409
+                                    iv_code   = `default_branch`
+                                    iv_text   = |{ is_branch-name } is the default branch of the remote repository| ).
+    ENDIF.
+
+    IF iv_repo_branch IS NOT INITIAL AND is_branch-name = iv_repo_branch.
+      zcx_abapgit_ortec_mcp=>raise(
+        iv_status = 409
+        iv_code   = `branch_in_use`
+        iv_text   = |{ is_branch-name } is the branch of the repository in this system. | &&
+                    |Switch the repository to another branch first.| ).
+    ENDIF.
+
+    IF it_users IS NOT INITIAL AND iv_force = abap_false.
+      zcx_abapgit_ortec_mcp=>raise(
+        iv_status = 409
+        iv_code   = `branch_in_use`
+        iv_text   = |{ is_branch-name } is the user-specific branch of { concat_lines_of( table = it_users
+                                                                                         sep   = `, ` ) }. | &&
+                    |Set force to true to delete it anyway; these users then work on the repository branch.| ).
+    ENDIF.
+
+  ENDMETHOD.
+
+
+  METHOD to_tags.
+
+    DATA ls_ref  LIKE LINE OF it_refs.
+    DATA ls_peel LIKE LINE OF it_refs.
+    DATA ls_tag  LIKE LINE OF rt_tags.
+    DATA lv_peel TYPE string.
+
+    LOOP AT it_refs INTO ls_ref.
+      IF find( val = ls_ref-name
+               sub = zif_abapgit_git_definitions=>c_git_branch-peel ) >= 0.
+        CONTINUE.
+      ENDIF.
+
+      CLEAR ls_tag.
+      ls_tag-name         = ls_ref-name.
+      ls_tag-display_name = ls_ref-display_name.
+      ls_tag-sha1         = ls_ref-sha1.
+
+      lv_peel = ls_ref-name && zif_abapgit_git_definitions=>c_git_branch-peel.
+      READ TABLE it_refs INTO ls_peel WITH KEY name_key COMPONENTS name = lv_peel.
+      IF sy-subrc = 0.
+        ls_tag-annotated = abap_true.
+        ls_tag-tag_sha1  = ls_ref-sha1.
+        ls_tag-sha1      = ls_peel-sha1.
+      ENDIF.
+      APPEND ls_tag TO rt_tags.
+    ENDLOOP.
+
+    SORT rt_tags BY name.
+
   ENDMETHOD.
 
 

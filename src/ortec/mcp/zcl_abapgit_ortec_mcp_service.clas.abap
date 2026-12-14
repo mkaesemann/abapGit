@@ -151,6 +151,23 @@ CLASS zcl_abapgit_ortec_mcp_service DEFINITION
         VALUE(rt_branches) TYPE zif_abapgit_git_definitions=>ty_git_branch_list_tt
       RAISING
         zcx_abapgit_exception.
+    METHODS get_tags
+      IMPORTING
+        !ii_repo       TYPE REF TO zif_abapgit_repo_online
+      RETURNING
+        VALUE(rt_tags) TYPE zif_abapgit_ortec_mcp=>ty_tags
+      RAISING
+        zcx_abapgit_exception.
+    "! Existing remote branch; 404 branch_not_found
+    METHODS find_branch
+      IMPORTING
+        !ii_repo         TYPE REF TO zif_abapgit_repo_online
+        !iv_branch       TYPE string
+      RETURNING
+        VALUE(rs_branch) TYPE zif_abapgit_git_definitions=>ty_git_branch
+      RAISING
+        zcx_abapgit_ortec_mcp
+        zcx_abapgit_exception.
     METHODS create_scope
       IMPORTING
         !ii_repo        TYPE REF TO zif_abapgit_repo_online
@@ -392,6 +409,27 @@ CLASS zcl_abapgit_ortec_mcp_service IMPLEMENTATION.
 
     rt_branches = zcl_abapgit_git_factory=>get_git_transport( )->branches( ii_repo->get_url( ) )->get_branches_only( ).
     DELETE rt_branches WHERE name = zif_abapgit_git_definitions=>c_head_name.
+
+  ENDMETHOD.
+
+
+  METHOD get_tags.
+    rt_tags = zcl_abapgit_ortec_mcp_rules=>to_tags(
+      zcl_abapgit_git_factory=>get_git_transport( )->branches( ii_repo->get_url( ) )->get_tags_only( ) ).
+  ENDMETHOD.
+
+
+  METHOD find_branch.
+
+    DATA lt_branches TYPE zif_abapgit_git_definitions=>ty_git_branch_list_tt.
+
+    lt_branches = get_branches( ii_repo ).
+    READ TABLE lt_branches INTO rs_branch WITH KEY name_key COMPONENTS name = iv_branch.
+    IF sy-subrc <> 0.
+      zcx_abapgit_ortec_mcp=>raise( iv_status = 404
+                                    iv_code   = `branch_not_found`
+                                    iv_text   = |Branch { iv_branch } does not exist in the repository| ).
+    ENDIF.
 
   ENDMETHOD.
 
@@ -1166,6 +1204,244 @@ CLASS zcl_abapgit_ortec_mcp_service IMPLEMENTATION.
       COMMIT WORK.
       rs_result-switched = abap_true.
     ENDIF.
+
+  ENDMETHOD.
+
+
+  METHOD zif_abapgit_ortec_mcp_service~create_tag.
+
+    DATA li_repo  TYPE REF TO zif_abapgit_repo_online.
+    DATA lt_tags  TYPE zif_abapgit_ortec_mcp=>ty_tags.
+    DATA ls_tag   TYPE zif_abapgit_git_definitions=>ty_git_tag.
+    DATA lv_name  TYPE string.
+    DATA lv_email TYPE string.
+
+    li_repo = get_online_repo( iv_key ).
+    check_switched_origin( li_repo ).
+    ls_tag-name = zcl_abapgit_ortec_mcp_rules=>normalize_tag( is_request-name ).
+
+    IF is_request-from_sha1 IS NOT INITIAL
+        AND zcl_abapgit_ortec_mcp_rules=>is_sha1( is_request-from_sha1 ) = abap_false.
+      zcx_abapgit_ortec_mcp=>raise( iv_status = 400
+                                    iv_code   = `bad_request`
+                                    iv_text   = `from_sha1 must be 40 lowercase hexadecimal characters` ).
+    ENDIF.
+
+    IF is_request-message IS INITIAL.
+      ls_tag-type = zif_abapgit_git_definitions=>c_git_branch_type-lightweight_tag.
+    ELSE.
+      ls_tag-type = zif_abapgit_git_definitions=>c_git_branch_type-annotated_tag.
+      zcl_abapgit_ortec_mcp_rules=>normalize_message( EXPORTING iv_message = is_request-message
+                                                                iv_body    = is_request-body
+                                                      IMPORTING ev_message = ls_tag-message
+                                                                ev_body    = ls_tag-body ).
+      ls_tag-tagger_name  = is_request-tagger_name.
+      ls_tag-tagger_email = is_request-tagger_email.
+      IF ls_tag-tagger_name IS INITIAL OR ls_tag-tagger_email IS INITIAL.
+        " Tagger as the committer on the commit page
+        get_committer( EXPORTING ii_repo  = li_repo
+                       IMPORTING ev_name  = lv_name
+                                 ev_email = lv_email ).
+        IF ls_tag-tagger_name IS INITIAL.
+          ls_tag-tagger_name = lv_name.
+        ENDIF.
+        IF ls_tag-tagger_email IS INITIAL.
+          ls_tag-tagger_email = lv_email.
+        ENDIF.
+      ENDIF.
+      IF ls_tag-tagger_name IS INITIAL OR ls_tag-tagger_email IS INITIAL.
+        zcx_abapgit_ortec_mcp=>raise( iv_status = 400
+                                      iv_code   = `bad_request`
+                                      iv_text   = `An annotated tag needs tagger_name and tagger_email` ).
+      ENDIF.
+    ENDIF.
+
+    set_git_credentials( li_repo ).
+    lt_tags = get_tags( li_repo ).
+    IF line_exists( lt_tags[ name = ls_tag-name ] ).
+      zcx_abapgit_ortec_mcp=>raise( iv_status = 409
+                                    iv_code   = `tag_exists`
+                                    iv_text   = |Tag { ls_tag-name } already exists| ).
+    ENDIF.
+
+    ls_tag-sha1 = is_request-from_sha1.
+    IF ls_tag-sha1 IS INITIAL.
+      ls_tag-sha1 = li_repo->get_current_remote( ).
+    ENDIF.
+
+    zcl_abapgit_git_porcelain=>create_tag( iv_url = li_repo->get_url( )
+                                           is_tag = ls_tag ).
+
+    rs_result-tag       = ls_tag-name.
+    rs_result-sha1      = ls_tag-sha1.
+    rs_result-annotated = xsdbool( ls_tag-type = zif_abapgit_git_definitions=>c_git_branch_type-annotated_tag ).
+
+  ENDMETHOD.
+
+
+  METHOD zif_abapgit_ortec_mcp_service~delete_branch.
+
+    DATA li_repo   TYPE REF TO zif_abapgit_repo_online.
+    DATA ls_branch TYPE zif_abapgit_git_definitions=>ty_git_branch.
+    DATA lt_users  TYPE string_table.
+    DATA lv_branch TYPE string.
+
+    li_repo = get_online_repo( iv_key ).
+    check_switched_origin( li_repo ).
+    lv_branch = zcl_abapgit_ortec_mcp_rules=>normalize_branch( is_request-name ).
+
+    set_git_credentials( li_repo ).
+    ls_branch = find_branch( ii_repo   = li_repo
+                             iv_branch = lv_branch ).
+
+    lt_users = zcl_abapgit_persistence_ortec=>get_user_branch_users( iv_url    = li_repo->get_url( )
+                                                                   iv_branch = lv_branch ).
+    zcl_abapgit_ortec_mcp_rules=>check_branch_removal(
+      is_branch        = ls_branch
+      iv_expected_sha1 = is_request-expected_sha1
+      iv_repo_branch   = li_repo->zif_abapgit_repo~ms_data-branch_name
+      it_users         = lt_users
+      iv_force         = is_request-force ).
+
+    zcl_abapgit_git_porcelain=>delete_branch( iv_url    = li_repo->get_url( )
+                                              is_branch = ls_branch ).
+
+    " Users of the deleted branch work on the repository branch again
+    rs_result-cleared_user_branches = zcl_abapgit_persistence_ortec=>move_user_branches(
+                                        iv_url        = li_repo->get_url( )
+                                        iv_branch     = lv_branch
+                                        iv_new_branch = `` ).
+    COMMIT WORK.
+
+    rs_result-branch = lv_branch.
+    rs_result-sha1   = ls_branch-sha1.
+
+  ENDMETHOD.
+
+
+  METHOD zif_abapgit_ortec_mcp_service~delete_tag.
+
+    DATA li_repo TYPE REF TO zif_abapgit_repo_online.
+    DATA lt_tags TYPE zif_abapgit_ortec_mcp=>ty_tags.
+    DATA ls_api  LIKE LINE OF lt_tags.
+    DATA ls_tag  TYPE zif_abapgit_git_definitions=>ty_git_tag.
+    DATA lv_name TYPE string.
+
+    li_repo = get_online_repo( iv_key ).
+    check_switched_origin( li_repo ).
+    lv_name = zcl_abapgit_ortec_mcp_rules=>normalize_tag( is_request-name ).
+
+    set_git_credentials( li_repo ).
+    lt_tags = get_tags( li_repo ).
+    READ TABLE lt_tags INTO ls_api WITH KEY name = lv_name.
+    IF sy-subrc <> 0.
+      zcx_abapgit_ortec_mcp=>raise( iv_status = 404
+                                    iv_code   = `tag_not_found`
+                                    iv_text   = |Tag { lv_name } does not exist in the repository| ).
+    ENDIF.
+    zcl_abapgit_ortec_mcp_rules=>check_expected_sha1( iv_expected = is_request-expected_sha1
+                                                      iv_actual   = ls_api-sha1
+                                                      iv_ref      = lv_name
+                                                      iv_code     = `tag_moved` ).
+
+    " The ref holds the tag object of an annotated tag, else the commit
+    ls_tag-name = lv_name.
+    IF ls_api-annotated = abap_true.
+      ls_tag-sha1 = ls_api-tag_sha1.
+    ELSE.
+      ls_tag-sha1 = ls_api-sha1.
+    ENDIF.
+    zcl_abapgit_git_porcelain=>delete_tag( iv_url = li_repo->get_url( )
+                                           is_tag = ls_tag ).
+
+    rs_result-tag  = lv_name.
+    rs_result-sha1 = ls_api-sha1.
+
+  ENDMETHOD.
+
+
+  METHOD zif_abapgit_ortec_mcp_service~list_tags.
+
+    DATA li_repo TYPE REF TO zif_abapgit_repo_online.
+
+    li_repo = get_online_repo( iv_key ).
+    set_git_credentials( li_repo ).
+    rs_result-tags = get_tags( li_repo ).
+
+  ENDMETHOD.
+
+
+  METHOD zif_abapgit_ortec_mcp_service~rename_branch.
+
+    DATA li_repo     TYPE REF TO zif_abapgit_repo_online.
+    DATA ls_branch   TYPE zif_abapgit_git_definitions=>ty_git_branch.
+    DATA lt_branches TYPE zif_abapgit_git_definitions=>ty_git_branch_list_tt.
+    DATA lt_none     TYPE string_table.
+    DATA ls_meta     TYPE zif_abapgit_persistence=>ty_repo_xml.
+    DATA ls_mask     TYPE zif_abapgit_persistence=>ty_repo_meta_mask.
+    DATA lv_branch   TYPE string.
+    DATA lv_new      TYPE string.
+    DATA lx_error    TYPE REF TO zcx_abapgit_exception.
+
+    li_repo = get_online_repo( iv_key ).
+    check_switched_origin( li_repo ).
+    lv_branch = zcl_abapgit_ortec_mcp_rules=>normalize_branch( is_request-name ).
+    lv_new    = zcl_abapgit_ortec_mcp_rules=>normalize_branch( is_request-new_name ).
+    IF lv_new = lv_branch.
+      zcx_abapgit_ortec_mcp=>raise( iv_status = 400
+                                    iv_code   = `bad_request`
+                                    iv_text   = `new_name must differ from name` ).
+    ENDIF.
+
+    set_git_credentials( li_repo ).
+    ls_branch = find_branch( ii_repo   = li_repo
+                             iv_branch = lv_branch ).
+    lt_branches = get_branches( li_repo ).
+    IF line_exists( lt_branches[ KEY name_key COMPONENTS name = lv_new ] ).
+      zcx_abapgit_ortec_mcp=>raise( iv_status = 409
+                                    iv_code   = `branch_exists`
+                                    iv_text   = |Branch { lv_new } already exists| ).
+    ENDIF.
+    " The repository branch and user-specific branches move along, so they do not block a rename
+    zcl_abapgit_ortec_mcp_rules=>check_branch_removal( is_branch        = ls_branch
+                                                       iv_expected_sha1 = is_request-expected_sha1
+                                                       iv_repo_branch   = ``
+                                                       it_users         = lt_none
+                                                       iv_force         = abap_false ).
+
+    zcl_abapgit_git_porcelain=>create_branch( iv_url  = li_repo->get_url( )
+                                              iv_name = lv_new
+                                              iv_from = ls_branch-sha1 ).
+
+    IF li_repo->zif_abapgit_repo~ms_data-branch_name = lv_branch.
+      ls_meta-branch_name = lv_new.
+      ls_mask-branch_name = abap_true.
+      zcl_abapgit_persist_factory=>get_repo( )->update_metadata( iv_key         = li_repo->zif_abapgit_repo~get_key( )
+                                                                 is_meta        = ls_meta
+                                                                 is_change_mask = ls_mask ).
+      rs_result-shared_switched = abap_true.
+    ENDIF.
+    rs_result-moved_user_branches = zcl_abapgit_persistence_ortec=>move_user_branches(
+                                      iv_url        = li_repo->get_url( )
+                                      iv_branch     = lv_branch
+                                      iv_new_branch = lv_new ).
+    COMMIT WORK.
+
+    rs_result-old_branch = lv_branch.
+    rs_result-branch     = lv_new.
+    rs_result-sha1       = ls_branch-sha1.
+
+    TRY.
+        zcl_abapgit_git_porcelain=>delete_branch( iv_url    = li_repo->get_url( )
+                                                  is_branch = ls_branch ).
+      CATCH zcx_abapgit_exception INTO lx_error.
+        zcx_abapgit_ortec_mcp=>raise(
+          iv_status   = 422
+          iv_code     = `abapgit_error`
+          iv_text     = |{ lv_new } was created and the repository now uses it, but deleting { lv_branch } failed: | &&
+                        |{ lx_error->get_text( ) } Delete it with delete-branch.|
+          ix_previous = lx_error ).
+    ENDTRY.
 
   ENDMETHOD.
 

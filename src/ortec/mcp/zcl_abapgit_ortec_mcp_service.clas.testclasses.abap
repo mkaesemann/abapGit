@@ -792,6 +792,9 @@ CLASS ltcl_endpoints DEFINITION FINAL FOR TESTING
     METHODS scope_checked_first FOR TESTING RAISING cx_static_check.
     METHODS remote_needs_credentials FOR TESTING RAISING cx_static_check.
     METHODS bad_from_sha1_is_400 FOR TESTING RAISING cx_static_check.
+    METHODS ref_changes_check_input FOR TESTING RAISING cx_static_check.
+    METHODS ref_changes_need_origin FOR TESTING RAISING cx_static_check.
+    METHODS ref_changes_need_remote FOR TESTING RAISING cx_static_check.
     METHODS empty_patches_is_400 FOR TESTING RAISING cx_static_check.
     METHODS commit_guards FOR TESTING RAISING cx_static_check.
     METHODS unstage_selections FOR TESTING RAISING cx_static_check.
@@ -1085,6 +1088,136 @@ CLASS ltcl_endpoints IMPLEMENTATION.
         assert_error( ix_error  = lx_error
                       iv_status = 400
                       iv_code   = `bad_request` ).
+    ENDTRY.
+  ENDMETHOD.
+
+
+  METHOD ref_changes_check_input.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_mcp.
+
+    " Input errors come before the missing git credentials
+    TRY.
+        mi_cut->delete_branch( iv_key     = `42`
+                               is_request = VALUE #( name = `a..b` ) ).
+        cl_abap_unit_assert=>fail( `Invalid branch name accepted for delete` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        assert_error( ix_error  = lx_error
+                      iv_status = 400
+                      iv_code   = `bad_request` ).
+    ENDTRY.
+
+    TRY.
+        mi_cut->rename_branch( iv_key     = `42`
+                               is_request = VALUE #( name     = `feature`
+                                                     new_name = `refs/heads/feature` ) ).
+        cl_abap_unit_assert=>fail( `Rename to the same name accepted` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        assert_error( ix_error  = lx_error
+                      iv_status = 400
+                      iv_code   = `bad_request` ).
+    ENDTRY.
+
+    TRY.
+        mi_cut->create_tag( iv_key     = `42`
+                            is_request = VALUE #( name      = `v1`
+                                                  from_sha1 = `xyz` ) ).
+        cl_abap_unit_assert=>fail( `Invalid from_sha1 accepted for a tag` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        assert_error( ix_error  = lx_error
+                      iv_status = 400
+                      iv_code   = `bad_request` ).
+    ENDTRY.
+
+    TRY.
+        mi_cut->delete_tag( iv_key     = `42`
+                            is_request = VALUE #( name = `v1^{}` ) ).
+        cl_abap_unit_assert=>fail( `Peeled tag name accepted for delete` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        assert_error( ix_error  = lx_error
+                      iv_status = 400
+                      iv_code   = `bad_request` ).
+    ENDTRY.
+  ENDMETHOD.
+
+
+  METHOD ref_changes_need_origin.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_mcp.
+
+    mo_repo->mv_switched_origin = `https://example.org/fork/repo.git@refs/pull/1/head`.
+
+    TRY.
+        mi_cut->delete_branch( iv_key     = `42`
+                               is_request = VALUE #( name = `feature` ) ).
+        cl_abap_unit_assert=>fail( `Branch deletion with a switched origin accepted` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        assert_error( ix_error  = lx_error
+                      iv_status = 409
+                      iv_code   = `switched_origin` ).
+    ENDTRY.
+
+    TRY.
+        mi_cut->rename_branch( iv_key     = `42`
+                               is_request = VALUE #( name     = `feature`
+                                                     new_name = `feature2` ) ).
+        cl_abap_unit_assert=>fail( `Branch rename with a switched origin accepted` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        assert_error( ix_error  = lx_error
+                      iv_status = 409
+                      iv_code   = `switched_origin` ).
+    ENDTRY.
+
+    TRY.
+        mi_cut->create_tag( iv_key     = `42`
+                            is_request = VALUE #( name = `v1` ) ).
+        cl_abap_unit_assert=>fail( `Tag creation with a switched origin accepted` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        assert_error( ix_error  = lx_error
+                      iv_status = 409
+                      iv_code   = `switched_origin` ).
+    ENDTRY.
+
+    TRY.
+        mi_cut->delete_tag( iv_key     = `42`
+                            is_request = VALUE #( name = `v1` ) ).
+        cl_abap_unit_assert=>fail( `Tag deletion with a switched origin accepted` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        assert_error( ix_error  = lx_error
+                      iv_status = 409
+                      iv_code   = `switched_origin` ).
+    ENDTRY.
+  ENDMETHOD.
+
+
+  METHOD ref_changes_need_remote.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_mcp.
+
+    TRY.
+        mi_cut->list_tags( iv_key = `42` ).
+        cl_abap_unit_assert=>fail( `Tags without credentials` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        assert_error( ix_error  = lx_error
+                      iv_status = 401
+                      iv_code   = `git_auth_required` ).
+    ENDTRY.
+
+    TRY.
+        mi_cut->delete_branch( iv_key     = `42`
+                               is_request = VALUE #( name = `feature` ) ).
+        cl_abap_unit_assert=>fail( `Branch deletion without credentials` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        assert_error( ix_error  = lx_error
+                      iv_status = 401
+                      iv_code   = `git_auth_required` ).
+    ENDTRY.
+
+    TRY.
+        mi_cut->delete_tag( iv_key     = `42`
+                            is_request = VALUE #( name = `v1` ) ).
+        cl_abap_unit_assert=>fail( `Tag deletion without credentials` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        assert_error( ix_error  = lx_error
+                      iv_status = 401
+                      iv_code   = `git_auth_required` ).
     ENDTRY.
   ENDMETHOD.
 

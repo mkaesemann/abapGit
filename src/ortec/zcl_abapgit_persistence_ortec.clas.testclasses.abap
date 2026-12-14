@@ -121,6 +121,7 @@ CLASS ltcl_serial_batch_setting DEFINITION
       serial_stats_remain_personal FOR TESTING RAISING zcx_abapgit_exception,
       serial_stats_roundtrip FOR TESTING RAISING zcx_abapgit_exception,
       user_branch_roundtrip FOR TESTING RAISING zcx_abapgit_exception,
+      user_branch_users_moved FOR TESTING RAISING zcx_abapgit_exception,
       user_settings_roundtrip FOR TESTING RAISING zcx_abapgit_exception,
       current_user_is_singleton FOR TESTING RAISING zcx_abapgit_exception,
       other_user_new_instance FOR TESTING RAISING zcx_abapgit_exception,
@@ -350,6 +351,58 @@ CLASS ltcl_serial_batch_setting IMPLEMENTATION.
       act = mi_user->get_repo_user_branch( c_url_a )
       exp = 'refs/heads/second' ).
     cl_abap_unit_assert=>assert_initial( mi_user->get_repo_user_branch( c_url_b ) ).
+
+  ENDMETHOD.
+
+  METHOD user_branch_users_moved.
+
+    DATA lo_user_a TYPE REF TO zcl_abapgit_persistence_ortec.
+    DATA lo_user_b TYPE REF TO zcl_abapgit_persistence_ortec.
+
+    lo_user_a = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user ).
+    lo_user_b = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user_b ).
+    lo_user_a->set_repo_user_branch( iv_url    = c_url_a
+                                     iv_branch = 'refs/heads/feature' ).
+    lo_user_b->set_repo_user_branch( iv_url    = c_url_a
+                                     iv_branch = 'refs/heads/other' ).
+    lo_user_b->set_repo_user_branch( iv_url    = c_url_b
+                                     iv_branch = 'refs/heads/feature' ).
+    " The shared record is no user record
+    lo_user_a->set_repo_use_cache( iv_url       = c_url_a
+                                   iv_use_cache = abap_true ).
+
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_persistence_ortec=>get_user_branch_users( iv_url    = to_upper( c_url_a )
+                                                                  iv_branch = 'refs/heads/feature' )
+      exp = VALUE string_table( ( |{ c_abap_user }| ) ) ).
+
+    " Rename: only the users of this branch of this repository move
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_persistence_ortec=>move_user_branches( iv_url        = c_url_a
+                                                               iv_branch     = 'refs/heads/feature'
+                                                               iv_new_branch = 'refs/heads/renamed' )
+      exp = 1 ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user )->get_repo_user_branch( c_url_a )
+      exp = 'refs/heads/renamed' ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user_b )->get_repo_user_branch( c_url_a )
+      exp = 'refs/heads/other' ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_persistence_ortec=>get_instance( c_abap_user_b )->get_repo_user_branch( c_url_b )
+      exp = 'refs/heads/feature' ).
+
+    " Delete: an initial new branch removes the user-specific branch
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_persistence_ortec=>move_user_branches( iv_url        = c_url_a
+                                                               iv_branch     = 'refs/heads/other'
+                                                               iv_new_branch = `` )
+      exp = 1 ).
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_persistence_ortec=>get_instance( c_abap_user_b )->get_repo_user_branch( c_url_a ) ).
+    cl_abap_unit_assert=>assert_initial(
+      zcl_abapgit_persistence_ortec=>get_user_branch_users( iv_url    = c_url_a
+                                                            iv_branch = 'refs/heads/other' ) ).
 
   ENDMETHOD.
 

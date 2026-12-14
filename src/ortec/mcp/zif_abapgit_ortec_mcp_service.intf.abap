@@ -164,4 +164,58 @@ INTERFACE zif_abapgit_ortec_mcp_service
       zcx_abapgit_ortec_mcp
       zcx_abapgit_exception.
 
+  "! 16 POST /repos/{key}/delete-branch
+  METHODS delete_branch
+    IMPORTING
+      !iv_key          TYPE string
+      !is_request      TYPE zif_abapgit_ortec_mcp=>ty_delete_branch_request
+    RETURNING
+      VALUE(rs_result) TYPE zif_abapgit_ortec_mcp=>ty_delete_branch_response
+    RAISING
+      zcx_abapgit_ortec_mcp
+      zcx_abapgit_exception.
+
+  "! 17 POST /repos/{key}/rename-branch
+  METHODS rename_branch
+    IMPORTING
+      !iv_key          TYPE string
+      !is_request      TYPE zif_abapgit_ortec_mcp=>ty_rename_branch_request
+    RETURNING
+      VALUE(rs_result) TYPE zif_abapgit_ortec_mcp=>ty_rename_branch_response
+    RAISING
+      zcx_abapgit_ortec_mcp
+      zcx_abapgit_exception.
+
+  "! 18 GET /repos/{key}/tags
+  METHODS list_tags
+    IMPORTING
+      !iv_key          TYPE string
+    RETURNING
+      VALUE(rs_result) TYPE zif_abapgit_ortec_mcp=>ty_tags_response
+    RAISING
+      zcx_abapgit_ortec_mcp
+      zcx_abapgit_exception.
+
+  "! 19 POST /repos/{key}/tags
+  METHODS create_tag
+    IMPORTING
+      !iv_key          TYPE string
+      !is_request      TYPE zif_abapgit_ortec_mcp=>ty_tag_request
+    RETURNING
+      VALUE(rs_result) TYPE zif_abapgit_ortec_mcp=>ty_tag_response
+    RAISING
+      zcx_abapgit_ortec_mcp
+      zcx_abapgit_exception.
+
+  "! 20 POST /repos/{key}/delete-tag
+  METHODS delete_tag
+    IMPORTING
+      !iv_key          TYPE string
+      !is_request      TYPE zif_abapgit_ortec_mcp=>ty_delete_tag_request
+    RETURNING
+      VALUE(rs_result) TYPE zif_abapgit_ortec_mcp=>ty_delete_tag_response
+    RAISING
+      zcx_abapgit_ortec_mcp
+      zcx_abapgit_exception.
+
 ENDINTERFACE.

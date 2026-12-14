@@ -30,6 +30,36 @@ CLASS zcl_abapgit_persistence_ortec DEFINITION
                 iv_branch TYPE string
       RAISING   zcx_abapgit_exception.
 
+    "! SAP users whose user-specific branch of the repository is the given branch.
+    "! @parameter iv_url |
+    "! Repository URL.
+    "! @parameter iv_branch |
+    "! Full branch name (refs/heads/...).
+    "! @parameter rt_users |
+    "! User names, sorted.
+    CLASS-METHODS get_user_branch_users
+      IMPORTING iv_url          TYPE zif_abapgit_persistence=>ty_repo-url
+                iv_branch       TYPE string
+      RETURNING VALUE(rt_users) TYPE string_table
+      RAISING   zcx_abapgit_exception.
+
+    "! Moves the user-specific branches of all users from one branch of the repository to another,
+    "! e.g. after a branch was renamed or deleted.
+    "! @parameter iv_url |
+    "! Repository URL.
+    "! @parameter iv_branch |
+    "! Full name of the old branch.
+    "! @parameter iv_new_branch |
+    "! Full name of the new branch; initial removes the user-specific branch (the user works on the repository branch).
+    "! @parameter rv_count |
+    "! Number of changed users.
+    CLASS-METHODS move_user_branches
+      IMPORTING iv_url          TYPE zif_abapgit_persistence=>ty_repo-url
+                iv_branch       TYPE string
+                iv_new_branch   TYPE string
+      RETURNING VALUE(rv_count) TYPE i
+      RAISING   zcx_abapgit_exception.
+
     "! Reads the repository-shared cache usage flag. Missing entries are
     "! normalized to ABAP_FALSE.
     "! @parameter iv_url |
@@ -356,6 +386,58 @@ CLASS ZCL_ABAPGIT_PERSISTENCE_ORTEC IMPLEMENTATION.
     update_repo_config(
         iv_url         = iv_url
         is_repo_config = ls_repo_config ).
+
+  ENDMETHOD.
+
+
+  METHOD get_user_branch_users.
+
+    DATA lt_content TYPE zif_abapgit_persistence=>ty_contents.
+    DATA ls_content LIKE LINE OF lt_content.
+    DATA lo_user    TYPE REF TO zcl_abapgit_persistence_ortec.
+    DATA lv_user    TYPE sy-uname.
+
+    IF iv_branch IS INITIAL.
+      RETURN.
+    ENDIF.
+
+    lt_content = zcl_abapgit_persistence_db=>get_instance( )->list_by_type( c_type_ortec ).
+    LOOP AT lt_content INTO ls_content WHERE value <> c_shared_repo_config.
+      lv_user = ls_content-value.
+      TRY.
+          lo_user = NEW #( iv_user = lv_user ).
+          IF lo_user->get_repo_user_branch( iv_url ) = iv_branch.
+            APPEND |{ lv_user }| TO rt_users.
+          ENDIF.
+        CATCH cx_root ##CATCH_ALL ##NO_HANDLER.
+          " A record that is no user record cannot hold a user-specific branch
+      ENDTRY.
+    ENDLOOP.
+
+    SORT rt_users.
+
+  ENDMETHOD.
+
+
+  METHOD move_user_branches.
+
+    DATA lt_users TYPE string_table.
+    DATA lv_user  TYPE string.
+    DATA lo_user  TYPE REF TO zcl_abapgit_persistence_ortec.
+
+    lt_users = get_user_branch_users( iv_url    = iv_url
+                                      iv_branch = iv_branch ).
+    LOOP AT lt_users INTO lv_user.
+      lo_user = NEW #( iv_user = CONV #( lv_user ) ).
+      lo_user->set_repo_user_branch( iv_url    = iv_url
+                                     iv_branch = iv_new_branch ).
+      rv_count = rv_count + 1.
+    ENDLOOP.
+
+    IF rv_count > 0.
+      " The cached instance of the current user may still hold the old branch
+      CLEAR gi_current_user.
+    ENDIF.
 
   ENDMETHOD.
 

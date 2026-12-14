@@ -370,6 +370,22 @@ Base path: `/sap/bc/zabapgit_api/v1`.
 | 13 | `GET /repos/{key}/index` | `?diff=true&context=3` | index entries; with diff: staged content vs. the `BASE_SHA1` content as unified text | only with `diff` |
 | 14 | `GET /repos/{key}/commit-proposal` | - | proposed message/body/committer from transport tasks of the staged objects | no |
 | 15 | `POST /repos/{key}/commit` | `{message, body, author_name, author_email, committer_name, committer_email, append_transport_refs (default true), dry_run}` | commit sha1, branch, committed files, warnings | yes (push) |
+| 16 | `POST /repos/{key}/delete-branch` | `{name, expected_sha1?, force}` | branch, sha1, cleared_user_branches | yes (push) |
+| 17 | `POST /repos/{key}/rename-branch` | `{name, new_name, expected_sha1?}` | old_branch, branch, sha1, shared_switched, moved_user_branches | yes (push) |
+| 18 | `GET /repos/{key}/tags` | - | `tags[{name, display_name, sha1 (commit), tag_sha1 (annotated tag object), annotated}]` | yes |
+| 19 | `POST /repos/{key}/tags` | `{name, from_sha1?, message?, body?, tagger_name?, tagger_email?}` | tag, sha1, annotated (with `message`; otherwise lightweight) | yes (push) |
+| 20 | `POST /repos/{key}/delete-tag` | `{name, expected_sha1?}` | tag, sha1 | yes (push) |
+
+Endpoints 16 to 20 exist from API version 1.1.0.
+- **Delete branch:** never deletes the remote HEAD (`default_branch`) or the branch the repository uses in this
+  system (`branch_in_use`). A branch that is the user-specific branch of SAP users is refused with `branch_in_use`
+  unless `force` is true; `force` moves these users back to the repository branch.
+- **Rename branch:** creates the new branch at the same commit, moves the repository branch and all user-specific
+  branches of the old branch, commits, and then deletes the old branch. It is not atomic: if the final delete fails,
+  the answer is 422 and the old branch remains.
+- **Staged entries:** entries of a deleted or renamed branch stay in `ZAOG_MCP_INDEX` and show up as stale.
+- **`expected_sha1`:** a compare-and-swap guard. It is checked against the current remote ref (`branch_moved` /
+  `tag_moved`), and the push itself also uses the old value.
 
 `status` file entry:
 
@@ -558,9 +574,9 @@ cheap string compare). `index` inside a file is `{ staged, method, patched, outd
 | 400 | `bad_request`, `invalid_json`, `csrf_check_failed`, `message_required`, `full_scan_not_allowed`, `invalid_selection`, `invalid_transport` | client errors |
 | 401 | `git_auth_required`, `git_auth_failed` | git credentials missing or rejected |
 | 403 | `forbidden` | no `S_TCODE ZABAPGIT`, or the abapGit auth exit refused |
-| 404 | `not_found`, `repo_not_found`, `branch_not_found`, `transport_not_found`, `file_not_found` | |
+| 404 | `not_found`, `repo_not_found`, `branch_not_found`, `tag_not_found`, `transport_not_found`, `file_not_found` | |
 | 405 | `method_not_allowed` | |
-| 409 | `shared_branch_switch`, `switched_origin`, `not_on_branch`, `index_stale`, `remote_changed`, `diff_outdated`, `nothing_staged`, `branch_exists` | state conflicts; the message says what to do |
+| 409 | `shared_branch_switch`, `switched_origin`, `not_on_branch`, `index_stale`, `remote_changed`, `diff_outdated`, `nothing_staged`, `branch_exists`, `branch_moved`, `default_branch`, `branch_in_use`, `tag_exists`, `tag_moved` | state conflicts; the message says what to do |
 | 422 | `abapgit_error`, `offline_repo`, `empty_selection`, `not_patchable` | abapGit rejected the operation (message passed through) |
 | 500 | `internal_error` | unexpected exception (class name + text, no stack) |
 

@@ -3,7 +3,7 @@
 INTERFACE zif_abapgit_ortec_mcp
   PUBLIC.
 
-  CONSTANTS c_api_version TYPE string VALUE `1.0.0`.
+  CONSTANTS c_api_version TYPE string VALUE `1.1.0`.
 
   CONSTANTS:
     BEGIN OF c_scope,
@@ -156,6 +156,39 @@ INTERFACE zif_abapgit_ortec_mcp
       shared    TYPE abap_bool,
     END OF ty_branch_request.
 
+  " expected_sha1: commit the branch must still point to; force: also delete a user-specific branch of SAP users
+  TYPES:
+    BEGIN OF ty_delete_branch_request,
+      name          TYPE string,
+      expected_sha1 TYPE string,
+      force         TYPE abap_bool,
+    END OF ty_delete_branch_request.
+
+  TYPES:
+    BEGIN OF ty_rename_branch_request,
+      name          TYPE string,
+      new_name      TYPE string,
+      expected_sha1 TYPE string,
+    END OF ty_rename_branch_request.
+
+  " message given: annotated tag, else lightweight tag
+  TYPES:
+    BEGIN OF ty_tag_request,
+      name         TYPE string,
+      from_sha1    TYPE string,
+      message      TYPE string,
+      body         TYPE string,
+      tagger_name  TYPE string,
+      tagger_email TYPE string,
+    END OF ty_tag_request.
+
+  " expected_sha1: commit the tag must still point to
+  TYPES:
+    BEGIN OF ty_delete_tag_request,
+      name          TYPE string,
+      expected_sha1 TYPE string,
+    END OF ty_delete_tag_request.
+
   TYPES:
     BEGIN OF ty_commit_request,
       message               TYPE string,
@@ -228,6 +261,49 @@ INTERFACE zif_abapgit_ortec_mcp
       switched     TYPE abap_bool,
       branch_scope TYPE string,
     END OF ty_branch_response.
+
+  TYPES:
+    BEGIN OF ty_delete_branch_response,
+      branch                TYPE string,
+      sha1                  TYPE string,
+      cleared_user_branches TYPE i,
+    END OF ty_delete_branch_response.
+
+  TYPES:
+    BEGIN OF ty_rename_branch_response,
+      old_branch          TYPE string,
+      branch              TYPE string,
+      sha1                TYPE string,
+      shared_switched     TYPE abap_bool,
+      moved_user_branches TYPE i,
+    END OF ty_rename_branch_response.
+
+  " sha1: the commit; tag_sha1: the tag object of an annotated tag
+  TYPES:
+    BEGIN OF ty_tag,
+      name         TYPE string,
+      display_name TYPE string,
+      sha1         TYPE string,
+      tag_sha1     TYPE string,
+      annotated    TYPE abap_bool,
+    END OF ty_tag,
+    ty_tags TYPE STANDARD TABLE OF ty_tag WITH DEFAULT KEY,
+    BEGIN OF ty_tags_response,
+      tags TYPE ty_tags,
+    END OF ty_tags_response.
+
+  TYPES:
+    BEGIN OF ty_tag_response,
+      tag       TYPE string,
+      sha1      TYPE string,
+      annotated TYPE abap_bool,
+    END OF ty_tag_response.
+
+  TYPES:
+    BEGIN OF ty_delete_tag_response,
+      tag  TYPE string,
+      sha1 TYPE string,
+    END OF ty_delete_tag_response.
 
   TYPES:
     BEGIN OF ty_task,

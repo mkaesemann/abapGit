@@ -21,6 +21,10 @@ CLASS ltcl_rules DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL
     METHODS message_required FOR TESTING.
     METHODS paging FOR TESTING.
     METHODS sha1 FOR TESTING.
+    METHODS tag_names FOR TESTING RAISING cx_static_check.
+    METHODS expected_sha1 FOR TESTING.
+    METHODS branch_removal FOR TESTING.
+    METHODS tags_from_refs FOR TESTING.
 
     METHODS decide
       IMPORTING
@@ -49,6 +53,15 @@ CLASS ltcl_rules DEFINITION FOR TESTING RISK LEVEL HARMLESS DURATION SHORT FINAL
     METHODS assert_branch_invalid
       IMPORTING
         iv_name TYPE string.
+    METHODS removal_code
+      IMPORTING
+        is_branch        TYPE zif_abapgit_git_definitions=>ty_git_branch
+        iv_expected      TYPE string OPTIONAL
+        iv_repo_branch   TYPE string OPTIONAL
+        it_users         TYPE string_table OPTIONAL
+        iv_force         TYPE abap_bool DEFAULT abap_false
+      RETURNING
+        VALUE(rv_code)   TYPE string.
 ENDCLASS.
 
 
@@ -373,6 +386,179 @@ CLASS ltcl_rules IMPLEMENTATION.
     cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_mcp_rules=>is_sha1( `608743F4203039CCFB6CC5CCF137C65C6F209D15` ) ).
     cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_mcp_rules=>is_sha1( `608743f4203039ccfb6cc5ccf137c65c6f209d1` ) ).
     cl_abap_unit_assert=>assert_false( zcl_abapgit_ortec_mcp_rules=>is_sha1( `` ) ).
+  ENDMETHOD.
+
+
+  METHOD removal_code.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_mcp.
+
+    TRY.
+        zcl_abapgit_ortec_mcp_rules=>check_branch_removal( is_branch        = is_branch
+                                                           iv_expected_sha1 = iv_expected
+                                                           iv_repo_branch   = iv_repo_branch
+                                                           it_users         = it_users
+                                                           iv_force         = iv_force ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        rv_code = |{ lx_error->mv_status } { lx_error->mv_code }|.
+    ENDTRY.
+  ENDMETHOD.
+
+
+  METHOD tag_names.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_mcp.
+
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_mcp_rules=>normalize_tag( `v1.0.0` )
+                                        exp = `refs/tags/v1.0.0` ).
+    cl_abap_unit_assert=>assert_equals( act = zcl_abapgit_ortec_mcp_rules=>normalize_tag( ` refs/tags/release/1.2 ` )
+                                        exp = `refs/tags/release/1.2` ).
+
+    TRY.
+        zcl_abapgit_ortec_mcp_rules=>normalize_tag( `v1^{}` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_bound( act = lx_error
+                                       msg = `Peeled tag name accepted` ).
+    CLEAR lx_error.
+
+    TRY.
+        zcl_abapgit_ortec_mcp_rules=>normalize_tag( `refs/tags/` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_bound( act = lx_error
+                                       msg = `Empty tag name accepted` ).
+    CLEAR lx_error.
+
+    TRY.
+        zcl_abapgit_ortec_mcp_rules=>normalize_tag( `my tag` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+    ENDTRY.
+    cl_abap_unit_assert=>assert_bound( act = lx_error
+                                       msg = `Tag name with a blank accepted` ).
+    cl_abap_unit_assert=>assert_equals( act = lx_error->mv_status
+                                        exp = 400 ).
+  ENDMETHOD.
+
+
+  METHOD expected_sha1.
+    DATA lx_error TYPE REF TO zcx_abapgit_ortec_mcp.
+
+    " Not given or equal: no error
+    TRY.
+        zcl_abapgit_ortec_mcp_rules=>check_expected_sha1( iv_expected = ``
+                                                          iv_actual   = c_sha_a
+                                                          iv_ref      = `refs/tags/v1`
+                                                          iv_code     = `tag_moved` ).
+        zcl_abapgit_ortec_mcp_rules=>check_expected_sha1( iv_expected = |{ c_sha_a }|
+                                                          iv_actual   = c_sha_a
+                                                          iv_ref      = `refs/tags/v1`
+                                                          iv_code     = `tag_moved` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        cl_abap_unit_assert=>fail( lx_error->mv_text ).
+    ENDTRY.
+
+    TRY.
+        zcl_abapgit_ortec_mcp_rules=>check_expected_sha1( iv_expected = |{ c_sha_b }|
+                                                          iv_actual   = c_sha_a
+                                                          iv_ref      = `refs/tags/v1`
+                                                          iv_code     = `tag_moved` ).
+        cl_abap_unit_assert=>fail( `Moved tag accepted` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        cl_abap_unit_assert=>assert_equals( act = |{ lx_error->mv_status } { lx_error->mv_code }|
+                                            exp = `409 tag_moved` ).
+    ENDTRY.
+
+    TRY.
+        zcl_abapgit_ortec_mcp_rules=>check_expected_sha1( iv_expected = `abc`
+                                                          iv_actual   = c_sha_a
+                                                          iv_ref      = `refs/tags/v1`
+                                                          iv_code     = `tag_moved` ).
+        cl_abap_unit_assert=>fail( `Invalid expected_sha1 accepted` ).
+      CATCH zcx_abapgit_ortec_mcp INTO lx_error.
+        cl_abap_unit_assert=>assert_equals( act = |{ lx_error->mv_status } { lx_error->mv_code }|
+                                            exp = `400 bad_request` ).
+    ENDTRY.
+  ENDMETHOD.
+
+
+  METHOD branch_removal.
+    DATA ls_branch TYPE zif_abapgit_git_definitions=>ty_git_branch.
+    DATA lt_users TYPE string_table.
+
+    ls_branch-name = `refs/heads/feature`.
+    ls_branch-sha1 = c_sha_a.
+    lt_users = VALUE #( ( `DEVELOPER1` ) ( `DEVELOPER2` ) ).
+
+    cl_abap_unit_assert=>assert_equals( act = removal_code( ls_branch )
+                                        exp = `` ).
+    cl_abap_unit_assert=>assert_equals( act = removal_code( is_branch   = ls_branch
+                                                            iv_expected = |{ c_sha_a }| )
+                                        exp = `` ).
+    cl_abap_unit_assert=>assert_equals( act = removal_code( is_branch   = ls_branch
+                                                            iv_expected = |{ c_sha_b }| )
+                                        exp = `409 branch_moved` ).
+    cl_abap_unit_assert=>assert_equals( act = removal_code( is_branch      = ls_branch
+                                                            iv_repo_branch = `refs/heads/feature` )
+                                        exp = `409 branch_in_use` ).
+    " The repository branch cannot be forced away
+    cl_abap_unit_assert=>assert_equals( act = removal_code( is_branch      = ls_branch
+                                                            iv_repo_branch = `refs/heads/feature`
+                                                            iv_force       = abap_true )
+                                        exp = `409 branch_in_use` ).
+    cl_abap_unit_assert=>assert_equals( act = removal_code( is_branch      = ls_branch
+                                                            iv_repo_branch = `refs/heads/main`
+                                                            it_users       = lt_users )
+                                        exp = `409 branch_in_use` ).
+    cl_abap_unit_assert=>assert_equals( act = removal_code( is_branch      = ls_branch
+                                                            iv_repo_branch = `refs/heads/main`
+                                                            it_users       = lt_users
+                                                            iv_force       = abap_true )
+                                        exp = `` ).
+
+    ls_branch-is_head = abap_true.
+    cl_abap_unit_assert=>assert_equals( act = removal_code( is_branch = ls_branch
+                                                            iv_force  = abap_true )
+                                        exp = `409 default_branch` ).
+  ENDMETHOD.
+
+
+  METHOD tags_from_refs.
+    DATA lt_refs TYPE zif_abapgit_git_definitions=>ty_git_branch_list_tt.
+    DATA lt_tags TYPE zif_abapgit_ortec_mcp=>ty_tags.
+    DATA ls_tag LIKE LINE OF lt_tags.
+
+    INSERT VALUE #( name         = `refs/tags/v2`
+                    display_name = `v2`
+                    sha1         = c_sha_a
+                    type         = zif_abapgit_git_definitions=>c_git_branch_type-lightweight_tag ) INTO TABLE lt_refs.
+    INSERT VALUE #( name         = `refs/tags/v1`
+                    display_name = `v1`
+                    sha1         = c_sha_b
+                    type         = zif_abapgit_git_definitions=>c_git_branch_type-annotated_tag ) INTO TABLE lt_refs.
+    INSERT VALUE #( name         = `refs/tags/v1^{}`
+                    display_name = `v1^{}`
+                    sha1         = c_sha_c
+                    type         = zif_abapgit_git_definitions=>c_git_branch_type-lightweight_tag ) INTO TABLE lt_refs.
+
+    lt_tags = zcl_abapgit_ortec_mcp_rules=>to_tags( lt_refs ).
+
+    cl_abap_unit_assert=>assert_equals( act = lines( lt_tags )
+                                        exp = 2 ).
+    READ TABLE lt_tags INTO ls_tag INDEX 1.
+    cl_abap_unit_assert=>assert_equals( act = ls_tag-name
+                                        exp = `refs/tags/v1` ).
+    cl_abap_unit_assert=>assert_true( ls_tag-annotated ).
+    cl_abap_unit_assert=>assert_equals( act = ls_tag-sha1
+                                        exp = |{ c_sha_c }| ).
+    cl_abap_unit_assert=>assert_equals( act = ls_tag-tag_sha1
+                                        exp = |{ c_sha_b }| ).
+
+    READ TABLE lt_tags INTO ls_tag INDEX 2.
+    cl_abap_unit_assert=>assert_equals( act = ls_tag-name
+                                        exp = `refs/tags/v2` ).
+    cl_abap_unit_assert=>assert_false( ls_tag-annotated ).
+    cl_abap_unit_assert=>assert_equals( act = ls_tag-sha1
+                                        exp = |{ c_sha_a }| ).
+    cl_abap_unit_assert=>assert_initial( ls_tag-tag_sha1 ).
   ENDMETHOD.
 
 ENDCLASS.
