@@ -216,18 +216,26 @@ CLASS ltcl_rules IMPLEMENTATION.
 
 
   METHOD git_auth_error.
-    cl_abap_unit_assert=>assert_true(
-      zcl_abapgit_ortec_mcp_rules=>is_git_auth_error( `Unauthorized access. Check your credentials` ) ).
-    cl_abap_unit_assert=>assert_true(
-      zcl_abapgit_ortec_mcp_rules=>is_git_auth_error( `Unauthorized access to resource (HTTP 401). Check your credentials` ) ).
-    cl_abap_unit_assert=>assert_true(
-      zcl_abapgit_ortec_mcp_rules=>is_git_auth_error( `Access to resource forbidden (HTTP 403)` ) ).
-    cl_abap_unit_assert=>assert_true(
-      zcl_abapgit_ortec_mcp_rules=>is_git_auth_error( `Resource access temporarily redirected (HTTP 302). Check the URL` ) ).
-    cl_abap_unit_assert=>assert_false(
-      zcl_abapgit_ortec_mcp_rules=>is_git_auth_error( `Proxy authentication required (HTTP 407). Check your credentials` ) ).
-    cl_abap_unit_assert=>assert_false(
-      zcl_abapgit_ortec_mcp_rules=>is_git_auth_error( `Branch not found` ) ).
+    DATA ls_none TYPE zcl_abapgit_ortec_mcp_rules=>ty_git_error.
+
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_mcp_rules=>git_remote_error( `Unauthorized access. Check your credentials` )
+      exp = VALUE zcl_abapgit_ortec_mcp_rules=>ty_git_error( status = 401 code = `git_auth_failed` ) ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_mcp_rules=>git_remote_error( `Unauthorized access to resource (HTTP 401). Check your credentials` )
+      exp = VALUE zcl_abapgit_ortec_mcp_rules=>ty_git_error( status = 401 code = `git_auth_failed` ) ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_mcp_rules=>git_remote_error( `Access to resource forbidden (HTTP 403)` )
+      exp = VALUE zcl_abapgit_ortec_mcp_rules=>ty_git_error( status = 403 code = `git_forbidden` ) ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_mcp_rules=>git_remote_error( `Resource access temporarily redirected (HTTP 302). Check the URL` )
+      exp = VALUE zcl_abapgit_ortec_mcp_rules=>ty_git_error( status = 422 code = `git_redirected` ) ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_mcp_rules=>git_remote_error( `Proxy authentication required (HTTP 407). Check your credentials` )
+      exp = ls_none ).
+    cl_abap_unit_assert=>assert_equals(
+      act = zcl_abapgit_ortec_mcp_rules=>git_remote_error( `Branch not found` )
+      exp = ls_none ).
   ENDMETHOD.
 
 

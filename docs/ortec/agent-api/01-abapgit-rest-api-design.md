@@ -118,11 +118,12 @@ The API is called by tools, not browsers. The rule below blocks cross-site brows
     clients through `zcl_abapgit_http=>create_by_url`, which sends the cached Basic header.
   - The cache is static data of the stateless ICF session and is gone after the request.
   - Credentials are never written to the database, logs or responses.
-- Rejected credentials: abapGit's headless path never shows a popup (`gui_is_available = false`). It ends with one of these
-  messages, which are all mapped to 401 `git_auth_failed`:
-  - "Unauthorized access. Check your credentials"
-  - "Unauthorized access to resource (HTTP 401)"
-  - the HTTP 403 and 302 variants from `zcl_abapgit_http_client`
+- Rejected credentials: abapGit's headless path never shows a popup (`gui_is_available = false`). Its messages about the
+  remote's answer are mapped by `zcl_abapgit_ortec_mcp_rules=>git_remote_error` (API 1.2; before, all were 401 `git_auth_failed`):
+  - "Unauthorized access. Check your credentials" and "Unauthorized access to resource (HTTP 401)" -> 401 `git_auth_failed`
+  - "Access to resource forbidden (HTTP 403)" -> 403 `git_forbidden`: the credentials are known but may not do this, e.g. a
+    push with a read-only token or a branch policy. Reading may still work.
+  - "Resource access temporarily redirected (HTTP 302)" -> 422 `git_redirected`: e.g. a sign-in page or a moved repository
 - Operations notes:
   - HTTPS only. The MCP server refuses `http://` unless explicitly allowed.
   - The ICF recorder and ICM header logging (when switched on) could capture `X-Git-Password`. Do not enable them for this node.
@@ -574,10 +575,12 @@ cheap string compare). `index` inside a file is `{ staged, method, patched, outd
 | 400 | `bad_request`, `invalid_json`, `csrf_check_failed`, `message_required`, `full_scan_not_allowed`, `invalid_selection`, `invalid_transport` | client errors |
 | 401 | `git_auth_required`, `git_auth_failed` | git credentials missing or rejected |
 | 403 | `forbidden` | no `S_TCODE ZABAPGIT`, or the abapGit auth exit refused |
+| 403 | `git_forbidden` | the git remote refused the operation (HTTP 403), e.g. a push with a read-only token (API 1.2) |
 | 404 | `not_found`, `repo_not_found`, `branch_not_found`, `tag_not_found`, `transport_not_found`, `file_not_found` | |
 | 405 | `method_not_allowed` | |
 | 409 | `shared_branch_switch`, `switched_origin`, `not_on_branch`, `index_stale`, `remote_changed`, `diff_outdated`, `nothing_staged`, `branch_exists`, `branch_moved`, `default_branch`, `branch_in_use`, `tag_exists`, `tag_moved` | state conflicts; the message says what to do |
 | 422 | `abapgit_error`, `offline_repo`, `empty_selection`, `not_patchable` | abapGit rejected the operation (message passed through) |
+| 422 | `git_redirected` | the git remote redirected (HTTP 302), e.g. to a sign-in page or a moved repository (API 1.2) |
 | 500 | `internal_error` | unexpected exception (class name + text, no stack) |
 
 ## 12. Performance

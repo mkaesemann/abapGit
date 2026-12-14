@@ -28,6 +28,13 @@ CLASS zcl_abapgit_ortec_mcp_rules DEFINITION
         reason TYPE string,
       END OF ty_remote_check.
 
+    TYPES:
+      BEGIN OF ty_git_error,
+        "! HTTP status of the API answer; 0 = the message is not about the git remote's answer
+        status TYPE i,
+        code   TYPE string,
+      END OF ty_git_error.
+
     CONSTANTS c_max_limit TYPE i VALUE 5000.
 
     "! Change kind of a status row: added, modified, deleted (local), remote_ahead, diverged; empty if unchanged
@@ -59,12 +66,14 @@ CLASS zcl_abapgit_ortec_mcp_rules DEFINITION
         !iv_remote_sha1   TYPE zif_abapgit_git_definitions=>ty_sha1
       RETURNING
         VALUE(rs_check)   TYPE ty_remote_check.
-    "! abapGit message of rejected git credentials (headless path, section 5.3)
-    CLASS-METHODS is_git_auth_error
+    "! API error for an abapGit message about the git remote's answer (headless path, section 5.3):
+    "! 401 git_auth_failed (credentials rejected), 403 git_forbidden (access refused, e.g. a push with a read-only
+    "! token or a branch policy), 422 git_redirected (e.g. a sign-in page or a moved repository); status 0 otherwise
+    CLASS-METHODS git_remote_error
       IMPORTING
-        !iv_text       TYPE string
+        !iv_text        TYPE string
       RETURNING
-        VALUE(rv_auth) TYPE abap_bool.
+        VALUE(rs_error) TYPE ty_git_error.
     "! The blobs differ only in the final newline (LF or CRLF)
     CLASS-METHODS is_newline_only
       IMPORTING
@@ -300,11 +309,17 @@ CLASS zcl_abapgit_ortec_mcp_rules IMPLEMENTATION.
   ENDMETHOD.
 
 
-  METHOD is_git_auth_error.
-    rv_auth = xsdbool( iv_text CS 'Unauthorized access'
-                    OR iv_text CS '(HTTP 401)'
-                    OR iv_text CS '(HTTP 403)'
-                    OR iv_text CS '(HTTP 302)' ).
+  METHOD git_remote_error.
+    IF iv_text CS 'Unauthorized access' OR iv_text CS '(HTTP 401)'.
+      rs_error = VALUE #( status = 401
+                          code   = `git_auth_failed` ).
+    ELSEIF iv_text CS '(HTTP 403)'.
+      rs_error = VALUE #( status = 403
+                          code   = `git_forbidden` ).
+    ELSEIF iv_text CS '(HTTP 302)'.
+      rs_error = VALUE #( status = 422
+                          code   = `git_redirected` ).
+    ENDIF.
   ENDMETHOD.
 
 

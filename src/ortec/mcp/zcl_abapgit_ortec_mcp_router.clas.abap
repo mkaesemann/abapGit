@@ -405,6 +405,7 @@ CLASS zcl_abapgit_ortec_mcp_router IMPLEMENTATION.
 
     DATA lx_api  TYPE REF TO zcx_abapgit_ortec_mcp.
     DATA lv_text TYPE string.
+    DATA ls_git  TYPE zcl_abapgit_ortec_mcp_rules=>ty_git_error.
 
     lv_text = ix_error->get_text( ).
 
@@ -419,9 +420,10 @@ CLASS zcl_abapgit_ortec_mcp_router IMPLEMENTATION.
                                     iv_code   = `invalid_json`
                                     iv_text   = lv_text ).
     ELSEIF ix_error IS INSTANCE OF zcx_abapgit_exception.
-      IF zcl_abapgit_ortec_mcp_rules=>is_git_auth_error( lv_text ) = abap_true.
-        rs_response = error_response( iv_status = 401
-                                      iv_code   = `git_auth_failed`
+      ls_git = zcl_abapgit_ortec_mcp_rules=>git_remote_error( lv_text ).
+      IF ls_git-status <> 0.
+        rs_response = error_response( iv_status = ls_git-status
+                                      iv_code   = ls_git-code
                                       iv_text   = lv_text ).
       ELSE.
         rs_response = error_response( iv_status = 422

@@ -251,6 +251,8 @@ CLASS ltcl_router DEFINITION FINAL FOR TESTING
     METHODS invalid_query_integer FOR TESTING.
     METHODS api_error_body FOR TESTING.
     METHODS git_auth_error_is_401 FOR TESTING.
+    METHODS git_forbidden_is_403 FOR TESTING.
+    METHODS git_redirect_is_422 FOR TESTING.
     METHODS abapgit_error_is_422 FOR TESTING.
     METHODS dump_is_500 FOR TESTING.
 ENDCLASS.
@@ -308,7 +310,7 @@ CLASS ltcl_router IMPLEMENTATION.
     " Every key, empty values and JSON booleans (section 10.2)
     cl_abap_unit_assert=>assert_equals(
       act = ls_response-body
-      exp = `{"api_version":"1.1.0","abapgit_version":"","system_id":"","client":"","user":"","language":"",`
+      exp = `{"api_version":"1.2.0","abapgit_version":"","system_id":"","client":"","user":"","language":"",`
          && `"user_branch_active":false}` ).
   ENDMETHOD.
 
@@ -632,6 +634,21 @@ CLASS ltcl_router IMPLEMENTATION.
     assert_error( is_response = get( |{ c_repo }/branches| )
                   iv_status   = 401
                   iv_code     = `git_auth_failed` ).
+  ENDMETHOD.
+
+  METHOD git_forbidden_is_403.
+    mo_service->mv_abapgit_text = `Access to resource forbidden (HTTP 403)`.
+    assert_error( is_response = post( iv_path = |{ c_repo }/commit|
+                                      iv_body = `{"message":"m"}` )
+                  iv_status   = 403
+                  iv_code     = `git_forbidden` ).
+  ENDMETHOD.
+
+  METHOD git_redirect_is_422.
+    mo_service->mv_abapgit_text = `Resource access temporarily redirected (HTTP 302). Check the URL`.
+    assert_error( is_response = get( |{ c_repo }/branches| )
+                  iv_status   = 422
+                  iv_code     = `git_redirected` ).
   ENDMETHOD.
 
   METHOD abapgit_error_is_422.
